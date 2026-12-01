@@ -475,8 +475,13 @@ pub(crate) fn removal_note() -> String {
 /// Called once a second by the sweep; does its work on a thread of its own
 /// (hundreds of thousands of pages), once after each burst of loads.
 /// `VICTORY_LIBRARY_TRIM=0`: the pages stay until Windows takes them.
+/// `VICTORY_LIBRARY_TRIM_SLICE_MB=<mb>` (0, the default: one call over the
+/// whole view) lets them go that many MB per call, with a millisecond
+/// between calls, so the working-set lock is let go between slices (stall
+/// study, 2026-12-01: whether one call over ~1.5 GB parks the process).
 pub(crate) fn trim() {
     static ON: OnceLock<bool> = OnceLock::new();
+    static SLICE_MB: OnceLock<usize> = OnceLock::new();
     let (at, len) = (VIEW[0].load(Ordering::Relaxed), VIEW[1].load(Ordering::Relaxed));
     if at == 0
         || TRIMMED.load(Ordering::Relaxed)
@@ -490,22 +495,44 @@ pub(crate) fn trim() {
     {
         return;
     }
+    let slice = crate::live_once!("VICTORY_LIBRARY_TRIM_SLICE_MB", SLICE_MB, |live| {
+        crate::live::var_os(&live, "VICTORY_LIBRARY_TRIM_SLICE_MB")
+            .and_then(|v| v.to_str()?.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+    })
+    .saturating_mul(1 << 20);
     let work = move || {
         // Said at info, with the walk of `procmem` (same target, so one log
         // filter shows both): one call over the whole view takes the
         // process's working set lock while it drops the pages, and how long
         // that is was never measured (stall study, 2026-12-01).
-        tracing::info!(target: "victory_gpu::procmem", mb = len >> 20, "pipeline library: the mapped file's pages are let go from memory (VirtualUnlock) begins");
+        tracing::info!(
+            target: "victory_gpu::procmem",
+            mb = len >> 20,
+            slice_mb = slice >> 20,
+            "pipeline library: the mapped file's pages are let go from memory (VirtualUnlock) begins"
+        );
         let began = std::time::Instant::now();
-        // SAFETY: the view lives as long as the library, which is never
-        // dropped. Unlocking pages that are not locked fails, as expected,
-        // and takes them out of the working set: the documented way to let
-        // pages of a mapped file go.
-        unsafe { windows_sys::Win32::System::Memory::VirtualUnlock(at as *const _, len) };
+        let (mut calls, mut longest) = (0u32, std::time::Duration::ZERO);
+        for (from, bytes) in slices(at, len, slice) {
+            if calls > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let call = std::time::Instant::now();
+            // SAFETY: a range inside the view, which lives as long as the
+            // library, which is never dropped. Unlocking pages that are not
+            // locked fails, as expected, and takes them out of the working
+            // set: the documented way to let pages of a mapped file go.
+            unsafe { windows_sys::Win32::System::Memory::VirtualUnlock(from as *const _, bytes) };
+            longest = longest.max(call.elapsed());
+            calls += 1;
+        }
         tracing::info!(
             target: "victory_gpu::procmem",
             mb = len >> 20,
             ms = began.elapsed().as_millis() as u64,
+            calls,
+            longest_call_ms = longest.as_millis() as u64,
             "pipeline library: the mapped file's pages are let go from memory (VirtualUnlock) ends"
         );
         TRIMMED_BYTES.fetch_add(len as u64, Ordering::Relaxed);
@@ -515,6 +542,13 @@ pub(crate) fn trim() {
     if std::thread::Builder::new().name("victory-library-trim".into()).spawn(work).is_err() {
         TRIMMED.store(false, Ordering::Relaxed);
     }
+}
+
+/// The ranges `trim` lets go: the whole view when `slice` is 0, else pieces
+/// of `slice` bytes (rounded up to 64 KiB) and the rest.
+fn slices(at: usize, len: usize, slice: usize) -> impl Iterator<Item = (usize, usize)> {
+    let step = if slice == 0 { len.max(1) } else { slice.next_multiple_of(64 << 10) };
+    (0..len).step_by(step).map(move |off| (at + off, step.min(len - off)))
 }
 
 struct Library {
@@ -1727,6 +1761,22 @@ pub(crate) fn note_used(key: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Slice 0 is one call over the whole view; else pieces that cover the
+    /// view exactly, the last one shorter.
+    #[test]
+    fn the_trim_slices_cover_the_view() {
+        let at = 0x1_0000_0000;
+        assert_eq!(slices(at, 1490 << 20, 0).collect::<Vec<_>>(), [(at, 1490 << 20)]);
+        let parts: Vec<_> = slices(at, (1490 << 20) + 4096, 64 << 20).collect();
+        assert_eq!(parts.len(), 24);
+        assert_eq!(parts[0], (at, 64 << 20));
+        assert_eq!(parts[23], (at + (23 * 64 << 20), (1490 - 23 * 64 << 20) + 4096));
+        assert_eq!(parts.iter().map(|p| p.1).sum::<usize>(), (1490 << 20) + 4096);
+        assert!(parts.windows(2).all(|w| w[0].0 + w[0].1 == w[1].0), "no gap, no overlap");
+        assert_eq!(slices(at, 0, 0).count(), 0, "no view, no call");
+        assert_eq!(slices(at, 100 << 10, 1).next(), Some((at, 64 << 10)), "rounded up to 64 KiB");
+    }
 
     /// A size the host cannot give is refused, not fatal; others are zeros.
     #[test]
