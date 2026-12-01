@@ -9025,9 +9025,20 @@ impl Shadow {
     /// refresh may leave title zeros unwritten there. Not once shaders were declared to write the
     /// copy, nor while they store in it undeclared ([`Shadow::keep_stores`]): the card's side may
     /// then hold other bytes than the CPU's. Not with the upload checker (it looks at every byte).
+    ///
+    /// Once declared writes or undeclared stores stop the skipping for good, the first refresh
+    /// after clears the copy's bits ([`Shadow::uav_made`]): the memory line's "blocks still as
+    /// made" then counts only copies that can still skip. (`written` and `keep_stores` are set in
+    /// many places; this is the one every refresh that could skip passes.)
     fn zero_skip_now(&self) -> Option<&[AtomicU64]> {
         let bits = self.zero_known.as_deref()?;
-        (self.card.is_some() && !self.written() && !self.stores_kept() && !crate::host::upcheck::on()).then_some(bits)
+        if self.written() || self.stores_kept() {
+            if bits.iter().any(|w| w.load(Ordering::Relaxed) != 0) {
+                self.uav_made();
+            }
+            return None;
+        }
+        (self.card.is_some() && !crate::host::upcheck::on()).then_some(bits)
     }
 
     /// The CPU side's bytes at offsets `[from, to)` are written or go to the card's side: their
