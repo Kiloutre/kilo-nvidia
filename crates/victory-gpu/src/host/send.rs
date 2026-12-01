@@ -944,6 +944,15 @@ pub(super) fn take(
         let copy_runs = plan.copy_runs(copy);
         if !copy_runs.is_empty() {
             let from = shadow.card_data() as usize;
+            if from == 0 {
+                // No CPU mirror (`VICTORY_MIRROR_LAZY`): from title memory, here, through the
+                // reads that take pages that are not there as zeros.
+                for &(a, to, n) in copy_runs {
+                    // SAFETY: inside the memory, which has room for every run.
+                    unsafe { shadow.card_read(a, (memory.data + to as usize) as *mut u8, n) };
+                }
+                continue;
+            }
             scratch.0.moves.extend(copy_runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
         }
     }
@@ -955,7 +964,21 @@ pub(super) fn take(
         let from = shadow.card_data() as usize;
         let to = memory.data + copies[dirty_idx].pairs.0 as usize + rel_bytes as usize;
         let mut to = to as *mut [u32; 2];
+        // Without a CPU mirror: each short run read from title memory first.
+        let mut title = [0u32; SHORT / 4];
         for &(a, b) in ranges[start..end].iter().filter(|&&(a, b)| short(a, b - a)) {
+            if from == 0 {
+                // SAFETY: `title` has room for a short run.
+                unsafe { shadow.card_read(a, title.as_mut_ptr().cast(), b - a) };
+                for (k, offset) in (a..b).step_by(4).enumerate() {
+                    // SAFETY: inside the memory, as below.
+                    unsafe {
+                        to.write([offset as u32, title[k]]);
+                        to = to.add(1);
+                    }
+                }
+                continue;
+            }
             for offset in (a..b).step_by(4) {
                 // SAFETY: inside the copy's mapping (its CPU side, which
                 // the thread that asked, and waits, alone writes in these

@@ -7335,6 +7335,16 @@ fn late_line(frames: f64) {
             if file_mib != 0 {
                 tracing::info!(file_mib, "CPU mirrors in temporary file-backed memory");
             }
+            if crate::shadow::mirror_lazy() {
+                let l = &crate::shadow::LAZY_CPU;
+                tracing::info!(
+                    without_mib = l[0].load(Ordering::Relaxed) >> 20,
+                    made_late = l[1].load(Ordering::Relaxed),
+                    made_late_mib = l[2].load(Ordering::Relaxed) >> 20,
+                    missing = l[3].load(Ordering::Relaxed),
+                    "copies in the card's memory with no CPU mirror (VICTORY_MIRROR_LAZY): without_mib of them alive;                      mirrors made late when shaders first may write a copy, in all"
+                );
+            }
             let t: Vec<f64> = send::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
             tracing::info!(
                 "bytes of submissions' own sent up per frame (VICTORY_SEND_OWN): {:.1} MB in {:.0} runs, {:.0} words in scatters; {:.2} ms \
@@ -8190,6 +8200,14 @@ impl Host {
             }
             None => 0,
         };
+        // Copies shaders may write in this submission have their CPU mirror before what changed
+        // is taken, so that all of a mirror made now goes up with it, ahead of the submission's
+        // lists (`Shadow::mirror_now`; `Shadow::writing` made it already for declared ranges).
+        if crate::shadow::mirror_lazy() {
+            for shadow in declared.iter().map(|d| &d.0).chain(looked.iter(&declared).map(|l| &l.0)) {
+                shadow.mirror_now();
+            }
+        }
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
         let mut dirty = crate::shadow::card_dirty(sent_as);
         gathering.end();
@@ -8323,7 +8341,7 @@ impl Host {
                                     list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                                 }
                             } else {
-                                let upload = self.snapshot_private_ranges(list, &shadow.buffer, shadow.card_data(), ranges);
+                                let upload = self.snapshot_card_ranges(list, shadow, ranges);
                                 fallback_uploads.push(upload);
                             }
                         }
@@ -8722,15 +8740,35 @@ impl Host {
     /// caller keeps the destination and the returned upload alive through retirement.
     unsafe fn snapshot_private_ranges(&self, list: &ID3D12GraphicsCommandList, destination: &ID3D12Resource,
         source: *const u8, ranges: &[(usize, usize)]) -> ID3D12Resource {
+        // SAFETY: the caller's: the ranges are inside the mirror.
+        unsafe { self.snapshot_ranges_with(list, destination, ranges, |a, to, n| std::ptr::copy_nonoverlapping(source.add(a), to, n)) }
+    }
+
+    /// [`Host::snapshot_private_ranges`] of a copy in the card's memory, whose CPU side may be
+    /// title memory itself (no mirror: `crate::shadow::mirror_lazy`).
+    ///
+    /// # Safety
+    /// As [`Host::snapshot_private_ranges`].
+    unsafe fn snapshot_card_ranges(&self, list: &ID3D12GraphicsCommandList, shadow: &crate::shadow::Shadow,
+        ranges: &[(usize, usize)]) -> ID3D12Resource {
+        // SAFETY: the caller's; without a mirror the bytes are read from title memory.
+        unsafe { self.snapshot_ranges_with(list, &shadow.buffer, ranges, |a, to, n| shadow.card_read(a, to, n)) }
+    }
+
+    /// # Safety
+    /// As [`Host::snapshot_private_ranges`]; `read(at, to, n)` writes `n` bytes at `to`.
+    unsafe fn snapshot_ranges_with(&self, list: &ID3D12GraphicsCommandList, destination: &ID3D12Resource,
+        ranges: &[(usize, usize)], read: impl Fn(usize, *mut u8, usize)) -> ID3D12Resource {
         let bytes = ranges.iter().map(|&(a, b)| b - a).sum::<usize>();
         let (upload, mapped) = self.upload_buffer(bytes as u64).unwrap_or_else(|| {
             fail(format_args!("could not snapshot {bytes} dirty bytes from a private CPU mirror"))
         });
         let mut offset = 0;
         for &(a, b) in ranges {
-            // SAFETY: the ranges are inside the mirror and the new mapping fits their sum.
+            // SAFETY: the ranges are inside the mirror (or, without one, read from title memory)
+            // and the new mapping fits their sum.
             unsafe {
-                std::ptr::copy_nonoverlapping(source.add(a), mapped.add(offset), b - a);
+                read(a, mapped.add(offset), b - a);
                 list.CopyBufferRegion(destination, a as u64, &upload, offset as u64, (b - a) as u64);
             }
             offset += b - a;
