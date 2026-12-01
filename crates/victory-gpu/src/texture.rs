@@ -3254,6 +3254,25 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     there
 }
 
+/// Whether `GetCopyableFootprints` gave a size a staging buffer can be made
+/// for: it gives 0 for nothing to copy and `u64::MAX` for a description it
+/// rejects, and a buffer of either size was asked for (and its footprints
+/// read) before.
+fn copyable_total(total: u64) -> bool {
+    total != 0 && total != u64::MAX
+}
+
+#[cfg(test)]
+mod copyable_total_tests {
+    #[test]
+    fn zero_and_rejected_footprints_are_not_staged() {
+        assert!(!super::copyable_total(0));
+        assert!(!super::copyable_total(u64::MAX));
+        assert!(super::copyable_total(1));
+        assert!(super::copyable_total(64 << 20));
+    }
+}
+
 /// The staging state of a title texture, made on first use.
 fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> Option<Arc<Staging>> {
     let texture = &copy.texture;
@@ -3308,6 +3327,10 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
             None,
             Some(&mut total),
         );
+    }
+    if !copyable_total(total) {
+        once!(?desc, total, "texture contents with no copyable footprint not uploaded");
+        return None;
     }
     // On the card's way (`VICTORY_GPU_DETILE`): the dispatches, if every
     // subresource can be detiled so, and the buffer they write. Only full
