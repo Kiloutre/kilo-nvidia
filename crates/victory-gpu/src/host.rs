@@ -1598,9 +1598,9 @@ fn say_separation_switches() {
         tracing::info!("memory separation: placement switches set: {}", set.join(", "));
     }
     tracing::info!(
-        "memory separation: effective defaults: VICTORY_SPARSE_WINDOWS={} VICTORY_MIRROR_LAZY={} (=0 turns each off; lazy also needs file mirrors, own sends, no VICTORY_SEND_CHANGED, which the copies line reports)",
+        "memory separation: effective defaults: VICTORY_SPARSE_WINDOWS={} VICTORY_MIRROR_LAZY={} (sparse: =0 turns it off; lazy: off unless =1, and then also needs own sends and no VICTORY_SEND_CHANGED, which the copies line reports)",
         crate::sparse::windows_on(),
-        std::env::var_os("VICTORY_MIRROR_LAZY").is_none_or(|v| v != "0")
+        std::env::var_os("VICTORY_MIRROR_LAZY").is_some_and(|v| v == "1")
     );
     let (inplace, unsupported_late) = inplace_notes(crate::inplace::level(), late_stage() > 0);
     if inplace {

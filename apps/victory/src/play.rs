@@ -147,10 +147,10 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_LAZY_NARROW", "1"),
     ("VICTORY_TABLE_SAME", "1"),
     ("VICTORY_CARD_CPU_FILE", "1"),
-    // On by default since 2026-12-01 (bench shift 3): copies in the card's memory get no CPU
-    // mirror until shaders may write them (10-18 s faster to the world, RAM-neutral), and
-    // windows the card refused get a sparse side (-1.0 GiB game private commit). `=0` rolls back.
-    ("VICTORY_MIRROR_LAZY", "1"),
+    // On by default since 2026-12-01 (bench shift 3, 4): windows the card refused get a sparse
+    // side (-0.85 to -1.5 GiB game private commit, no frame cost). `=0` rolls back.
+    // VICTORY_MIRROR_LAZY stays off (opt-in `=1`): with sparse it adds about 2.1 GiB private
+    // working set for the same commit and is only 4-5 s faster to the world (shift 4).
     ("VICTORY_SPARSE_WINDOWS", "1"),
     // Not the #3838 copy-back classes (VICTORY_UNIFIED_BACK with WC_PIECES=2,
     // WC_NO_BACK_PC=1, WC_NO_BACK_MIN_BYTES=1024; on in v2026.11.30.01): shader
