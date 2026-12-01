@@ -201,6 +201,7 @@ pub extern "system" fn XApuConnect(
     } else {
         std::ptr::null_mut()
     };
+    victory_gpu::procmem::audio_block(layout.size(), true);
     let streams = input.streams as usize;
     tracing::info!(
         streams,
@@ -245,6 +246,7 @@ pub extern "system" fn XApuDisconnect(handle: *mut Connection) -> HRESULT {
         // SAFETY: our event.
         unsafe { CloseHandle(connection.event) };
     }
+    victory_gpu::procmem::audio_block(connection.layout.size(), false);
     // SAFETY: allocated in `XApuConnect` with this layout.
     unsafe { std::alloc::dealloc(connection.memory, connection.layout) };
     S_OK
