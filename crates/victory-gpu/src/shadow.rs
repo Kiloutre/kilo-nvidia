@@ -267,7 +267,8 @@ impl CardCpu {
         {
             let data = storage.as_mut_ptr();
             FILE_CPU_BYTES.fetch_add(size, Ordering::Relaxed);
-            return Some((Self::File { _storage: storage, size }, data));
+            let trim = crate::mirrortrim::register(data as usize, size as usize, true);
+            return Some((Self::File { _storage: storage, size, trim }, data));
         }
         // SAFETY: fresh, zero-filled process pages owned until this mirror drops.
         let data = unsafe { VirtualAlloc(std::ptr::null(), usize::try_from(size).ok()?, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
@@ -275,7 +276,8 @@ impl CardCpu {
             return None;
         }
         PRIVATE_CPU_BYTES.fetch_add(size, Ordering::Relaxed);
-        Some((Self::Private { address: data as usize, size }, data.cast()))
+        let trim = crate::mirrortrim::register(data as usize, size as usize, false);
+        Some((Self::Private { address: data as usize, size, trim }, data.cast()))
     }
 }
 
