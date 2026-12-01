@@ -1186,6 +1186,8 @@ fn wait(p: &Pending, frame: u64) {
             formats = ?target_formats(p),
             character = p.character,
             shaders = ?p.shaders,
+            // false: an ordinary draw that waits as a pass only for VICTORY_PIPELINE_WAIT_ALL.
+            pass = p.pass_proper(),
             "a pass over the screen was waited for (VICTORY_SCREEN_WAIT_MS=0: dropped past half a second a frame)"
         );
     }
