@@ -422,7 +422,7 @@ trait Source: Send {
 fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     // The legacy sampler recenters the cursor; raw-input aiming owns it in native mode.
     #[cfg(windows)]
-    if !native_mouse_enabled() && let Some(state) = mnk::sample() {
+    if !*SCRIPTED_INPUT_ONLY && !native_mouse_enabled() && let Some(state) = mnk::sample() {
         return state;
     }
     let on_key = |vk: u8| -> f32 {
@@ -1169,8 +1169,21 @@ pub fn prompt_keys() -> Option<Vec<(victory_core::pad::PadControl, Vec<u8>)>> {
     None
 }
 
+/// `VICTORY_SCRIPTED_INPUT_ONLY=1` (off by default; read at launch): only
+/// scripted input reaches the title. Physical pads (XInput, HID, Stadia),
+/// the mouse (captured deltas, buttons, the legacy mouse-and-keyboard
+/// sampler) and physical keys are left out, and nothing rumbles, so a
+/// Bench run is not steered by whoever sits at the PC. Window-message
+/// handlers of the map and menu UI (wheel, extra buttons) are not gated.
+#[cfg(windows)]
+static SCRIPTED_INPUT_ONLY: LazyLock<bool> =
+    LazyLock::new(|| std::env::var_os("VICTORY_SCRIPTED_INPUT_ONLY").is_some_and(|v| v == "1"));
+
 #[cfg(windows)]
 fn host() -> Box<dyn Source> {
+    if *SCRIPTED_INPUT_ONLY {
+        tracing::info!("VICTORY_SCRIPTED_INPUT_ONLY=1: scripted input only, physical pads, mouse and keys left out");
+    }
     Box::new(host::Host::default())
 }
 
@@ -3702,6 +3715,9 @@ mod host {
 
     impl Source for Host {
         fn mouse(&mut self) -> Option<MouseState> {
+            if *super::SCRIPTED_INPUT_ONLY {
+                return None;
+            }
             let menu_open = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
             let delta = crate::modules::lifecycle::captured_mouse_delta(menu_open)?;
             let buttons = if menu_open {
@@ -3715,6 +3731,11 @@ mod host {
         }
         fn overlay(&mut self, pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> PadOverlay {
             use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_XBUTTON1, VK_XBUTTON2};
+
+            // No mouse triggers or radial wheel from physical buttons.
+            if *super::SCRIPTED_INPUT_ONLY {
+                return PadOverlay { seat: crate::mousehook::vehicle_seat(), ..Default::default() };
+            }
 
             let f1_open = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
             let prev_f1_open = super::WAS_MENU_OPEN.swap(f1_open, Ordering::Relaxed);
@@ -3891,7 +3912,7 @@ mod host {
         }
 
         fn pad(&mut self, slot: usize) -> Option<PadState> {
-            if controls() == Controls::Keyboard {
+            if controls() == Controls::Keyboard || *super::SCRIPTED_INPUT_ONLY {
                 return None;
             }
             // XInput first; HID pads take the slots XInput leaves free: PlayStation pads (PS4
@@ -3976,7 +3997,7 @@ mod host {
             }
             let mut down = scripted();
             let scripted_keys = down.len();
-            if focused() {
+            if !*super::SCRIPTED_INPUT_ONLY && focused() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
                 let held: Vec<u8> = (0x08..=0xFE_u8)
@@ -4004,6 +4025,9 @@ mod host {
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
+            if *super::SCRIPTED_INPUT_ONLY {
+                return;
+            }
             // A slot a HID pad has is one XInput left empty. Generic pads do not rumble.
             if let Some(id) = self.hid_slots[slot] {
                 if id & super::generic::ID == 0 {
