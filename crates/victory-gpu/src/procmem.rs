@@ -128,12 +128,95 @@ pub(crate) fn tally(regions: impl IntoIterator<Item = Region>, in_title: impl Fn
     c
 }
 
+/// The smallest and largest reservation taken for one of mimalloc's arenas: it reserves 1 GiB at
+/// a time (`arena_reserve`, the first eight arenas), and the census found six of exactly 1,024 MB.
+const ARENA: std::ops::RangeInclusive<u64> = (1 << 30)..=((1 << 30) + (64 << 20));
+
+/// Private reservations at host addresses of an arena's size ([`ARENA`]): how many, and what of
+/// them is committed. This is the shape of mimalloc's arenas, our Rust heap; nothing else of
+/// ours or the driver's was seen to reserve exactly that.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Arenas {
+    pub(crate) count: u64,
+    pub(crate) committed: u64,
+}
+
+/// What the walk sees of one region: its reservation (allocation base), bytes, whether committed,
+/// whether private.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Piece {
+    pub(crate) reservation: usize,
+    pub(crate) size: u64,
+    pub(crate) committed: bool,
+    pub(crate) private: bool,
+}
+
+/// [`Arenas`] summed over the walk's regions in address order (free regions left out): the
+/// regions of one reservation follow each other, so one is summed at a time.
+#[derive(Debug, Default)]
+pub(crate) struct ArenaTally {
+    /// The reservation being summed: its base, bytes, committed bytes, whether all private.
+    open: Option<(usize, u64, u64, bool)>,
+    out: Arenas,
+}
+
+impl ArenaTally {
+    pub(crate) fn push(&mut self, p: Piece, in_title: &impl Fn(usize) -> bool) {
+        let committed = if p.committed { p.size } else { 0 };
+        if let Some((base, total, held, private)) = &mut self.open
+            && *base == p.reservation
+        {
+            *total += p.size;
+            *held += committed;
+            *private &= p.private;
+            return;
+        }
+        self.close(in_title);
+        self.open = Some((p.reservation, p.size, committed, p.private));
+    }
+
+    fn close(&mut self, in_title: &impl Fn(usize) -> bool) {
+        if let Some((base, total, held, private)) = self.open.take()
+            && private
+            && !in_title(base)
+            && ARENA.contains(&total)
+        {
+            self.out.count += 1;
+            self.out.committed += held;
+        }
+    }
+
+    pub(crate) fn finish(mut self, in_title: &impl Fn(usize) -> bool) -> Arenas {
+        self.close(in_title);
+        self.out
+    }
+}
+
+/// [`ArenaTally`] over `pieces`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn arenas(pieces: impl IntoIterator<Item = Piece>, in_title: impl Fn(usize) -> bool) -> Arenas {
+    let mut t = ArenaTally::default();
+    for p in pieces {
+        t.push(p, &in_title);
+    }
+    t.finish(&in_title)
+}
+
 /// The committed regions of this process, by a walk over the address space.
+#[cfg_attr(not(test), allow(dead_code))]
 fn committed_regions() -> Vec<Region> {
+    walk().0
+}
+
+/// The committed regions of this process, by a walk over the address space, and the arenas'
+/// shape among its reservations ([`arenas`]).
+fn walk() -> (Vec<Region>, Arenas) {
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery,
+        MEM_COMMIT, MEM_FREE, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery,
     };
     let mut out = Vec::new();
+    let mut arenas = ArenaTally::default();
+    let in_title = |at: usize| at < HOST;
     let mut at = 0usize;
     loop {
         // SAFETY: plain data the call fills in; it reads the address space's
@@ -142,6 +225,15 @@ fn committed_regions() -> Vec<Region> {
         let read = unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
         if read == 0 || info.RegionSize == 0 {
             break;
+        }
+        if info.State != MEM_FREE {
+            let piece = Piece {
+                reservation: info.AllocationBase as usize,
+                size: info.RegionSize as u64,
+                committed: info.State == MEM_COMMIT,
+                private: info.Type == MEM_PRIVATE,
+            };
+            arenas.push(piece, &in_title);
         }
         if info.State == MEM_COMMIT {
             let kind = match info.Type {
@@ -159,7 +251,7 @@ fn committed_regions() -> Vec<Region> {
             _ => break,
         }
     }
-    out
+    (out, arenas.finish(&in_title))
 }
 
 /// The process's memory in bytes: in physical memory, and committed
@@ -235,7 +327,8 @@ fn log() {
     static N: AtomicU64 = AtomicU64::new(0);
     let started = std::time::Instant::now();
     let (working, private) = process_memory();
-    let census = tally(committed_regions(), |at| at < HOST);
+    let (regions, arenas) = walk();
+    let census = tally(regions, |at| at < HOST);
     let walked = started.elapsed();
     let mb = |b: u64| b >> 20;
     let (free, _) = system_memory();
@@ -276,6 +369,7 @@ fn log() {
             mb(known)
         )
     });
+    let rust_heap = rust_heap_text(&arenas, crate::heapcount::live());
     let biggest: Vec<String> = census
         .biggest
         .iter()
@@ -292,7 +386,7 @@ fn log() {
          mirrors, {} MB sides the card reads in system memory, of them {} MB second sides beside a mirror, {} MB \
          ray-tracing sides spilled], XMem heap blocks {} ({} MB); the pipeline library file {} MB, last save {} MB, {} MB let go from memory | in the \
          PC's memory shared with the card: staging of textures {} MB, upload buffers held by lists {} ({} MB) | named \
-         {} MB, unnamed {} MB of the private bytes; largest at host addresses: {}{heaps}{zero_skip}",
+         {} MB, unnamed {} MB of the private bytes; largest at host addresses: {}{heaps}{zero_skip}{rust_heap}",
         mb(private),
         mb(working),
         mb(seen),
@@ -331,6 +425,44 @@ fn log() {
         mb(private.saturating_sub(found)),
         if biggest.is_empty() { "none".to_owned() } else { biggest.join(", ") },
     );
+}
+
+/// The line's part on our Rust heap: the arenas' shape from the walk, and with
+/// `VICTORY_HEAP_COUNT=1` our live blocks ([`crate::heapcount::live`]) and what the arenas have
+/// committed beyond them (mimalloc's own keeping: freed pages not decommitted yet, pages partly
+/// used, its bookkeeping).
+pub(crate) fn rust_heap_text(arenas: &Arenas, live: Option<[u64; 2 * crate::heapcount::CLASSES]>) -> String {
+    let mb = |b: u64| b >> 20;
+    let mut text = format!(
+        "; private reservations of 1 GiB at host addresses (the shape of mimalloc's arenas, our Rust heap): {}, {} MB \
+         committed",
+        arenas.count,
+        mb(arenas.committed)
+    );
+    if let Some(l) = live {
+        const C: usize = crate::heapcount::CLASSES;
+        let bytes: u64 = l[..C].iter().fold(0u64, |s, &v| s.wrapping_add(v));
+        let blocks: u64 = l[C..].iter().fold(0u64, |s, &v| s.wrapping_add(v));
+        text += &format!(
+            "; our Rust heap's live blocks (VICTORY_HEAP_COUNT): {} MB in {} blocks (under 4 KiB {} MB in {}, to 64 KiB \
+             {} MB in {}, to 1 MiB {} MB in {}, to 16 MiB {} MB in {}, larger {} MB in {}); the arenas' commit beyond \
+             them {} MB",
+            mb(bytes),
+            blocks,
+            mb(l[0]),
+            l[C],
+            mb(l[1]),
+            l[C + 1],
+            mb(l[2]),
+            l[C + 2],
+            mb(l[3]),
+            l[C + 3],
+            mb(l[4]),
+            l[C + 4],
+            mb(arenas.committed.saturating_sub(bytes)),
+        );
+    }
+    text
 }
 
 #[cfg(test)]
@@ -386,6 +518,63 @@ mod tests {
         assert_eq!(copies_in_commit(10 * MB, 10 * MB, 10 * MB, 0), 10 * MB);
         // Mirror rounding (64 KiB) past the exact title lengths does not wrap.
         assert_eq!(copies_in_commit(1000, 65536, 0, 4096), 4096);
+    }
+
+    fn piece(reservation: usize, size: u64, committed: bool, private: bool) -> Piece {
+        Piece { reservation, size, committed, private }
+    }
+
+    /// Census run 2026-12-01 (PID 28880): six private reservations of 1,024 MB, 636 to 1,023 MB
+    /// of each committed in pieces; other reservations are not arenas.
+    #[test]
+    fn arenas_are_private_reservations_of_one_gib_at_host_addresses() {
+        const MB: u64 = 1 << 20;
+        let gib = 1024 * MB;
+        let arena = |base: usize, committed: u64| {
+            // Committed and reserved pieces alternate within one reservation.
+            vec![
+                piece(base, committed / 2, true, true),
+                piece(base, 64 * MB, false, true),
+                piece(base, committed - committed / 2, true, true),
+                piece(base, gib - 64 * MB - committed, false, true),
+            ]
+        };
+        let mut all = Vec::new();
+        all.extend(arena(0x257_0000_0000, 636 * MB));
+        // A smaller private reservation: not an arena.
+        all.push(piece(0x258_0000_0000, 512 * MB, true, true));
+        all.extend(arena(0x25c_0256_0000, 1023 * MB - 64 * MB));
+        // 1 GiB of mapped memory (a section view): not ours.
+        all.push(piece(0x25d_0000_0000, gib, true, false));
+        // 1 GiB private at a console address: the title's.
+        all.push(piece(0x10_0000_0000, gib, true, true));
+        // Two reservations of 1 GiB one after the other are two arenas, not one of 2 GiB.
+        all.extend(arena(0x261_0000_0000, 700 * MB));
+        all.extend(arena(0x261_4000_0000, 800 * MB));
+        let a = arenas(all, |at| at < 1 << 40);
+        assert_eq!(a.count, 4);
+        assert_eq!(a.committed, (636 + 959 + 700 + 800) * MB);
+        // A reservation of 2 GiB is not an arena's shape (nor the first eight arenas').
+        assert_eq!(arenas([piece(0x300_0000_0000, 2 * gib, true, true)], |_| false), Arenas::default());
+        assert_eq!(arenas(std::iter::empty(), |_| false), Arenas::default());
+    }
+
+    #[test]
+    fn the_rust_heap_part_says_live_blocks_only_when_counted() {
+        const MB: u64 = 1 << 20;
+        let a = Arenas { count: 6, committed: 5620 * MB };
+        let off = rust_heap_text(&a, None);
+        assert!(off.contains(": 6, 5620 MB committed"), "{off}");
+        assert!(!off.contains("VICTORY_HEAP_COUNT"), "{off}");
+        // Bytes by class, then blocks by class.
+        let live = [100 * MB, 200 * MB, 300 * MB, 400 * MB, 1000 * MB, 5, 6, 7, 8, 9];
+        let on = rust_heap_text(&a, Some(live));
+        assert!(on.contains("2000 MB in 35 blocks"), "{on}");
+        assert!(on.contains("larger 1000 MB in 9"), "{on}");
+        assert!(on.contains("beyond them 3620 MB"), "{on}");
+        // Live bytes over the arenas' commit (blocks outside arenas): no wrap.
+        let over = rust_heap_text(&Arenas { count: 0, committed: 0 }, Some(live));
+        assert!(over.contains("beyond them 0 MB"), "{over}");
     }
 
     #[test]

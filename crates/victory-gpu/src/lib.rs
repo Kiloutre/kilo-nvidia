@@ -54,11 +54,18 @@ mod copystat;
 
 /// mimalloc instead of the Windows heap: our threads make and free many
 /// small blocks a frame (lists, steps, tables). Diagnostics builds count
-/// every block over it (`copystat`'s `Counting`). After HotScarlett (GPL-3.0),
-/// which measured it with fat LTO; mimalloc is MIT.
-#[cfg(not(all(windows, feature = "diagnostics")))]
+/// every block over it (`copystat`'s `Counting`); other Windows builds count
+/// them only with `VICTORY_HEAP_COUNT=1` (`heapcount`). After HotScarlett
+/// (GPL-3.0), which measured it with fat LTO; mimalloc is MIT.
+#[cfg(all(windows, not(feature = "diagnostics")))]
+#[global_allocator]
+static HEAP: heapcount::Counted = heapcount::Counted;
+#[cfg(not(windows))]
 #[global_allocator]
 static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+#[cfg(windows)]
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+mod heapcount;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod memprobe;
 #[cfg(all(windows, feature = "diagnostics"))]
