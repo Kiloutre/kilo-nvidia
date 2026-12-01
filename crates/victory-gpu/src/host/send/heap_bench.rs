@@ -364,3 +364,110 @@ fn heap_bench() {
         std::fs::write(path, out).expect("bench output");
     }
 }
+
+/// Copies with no CPU mirror over `title` (`VICTORY_MIRROR_LAZY`), `len` bytes each.
+fn lazy_copies(title: usize, count: usize, len: usize) -> Vec<(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)> {
+    (0..count)
+        .map(|i| (Shadow::unbacked_lazy((title + i * len) as u64, len as u64), std::sync::Arc::new(Vec::new())))
+        .collect()
+}
+
+#[test]
+fn split_title_reads_are_the_title_bytes() {
+    const LEN: usize = 1 << 20;
+    let title = Os::new(3 * LEN, 0);
+    for i in 0..3 * LEN {
+        // SAFETY: inside the stand-in.
+        unsafe { *title.0.add(i) = (i * 7 + i / 4096) as u8 };
+    }
+    let dirty = lazy_copies(title.0 as usize, 3, LEN);
+    let mut out = vec![0xeeu8; 4 * LEN];
+    let base = out.as_mut_ptr() as usize;
+    // (copy, offset, bytes): long and short, cut in pieces and not; one past the copy's end,
+    // whose rest reads as zeros (the card side's rounded size).
+    let wanted = [(0, 0, 300_000), (1, 4096, 128 << 10), (2, 12, 40), (0, 700_000, 200_000), (2, LEN - 1000, 5000)];
+    let mut runs = Vec::new();
+    let mut at = 0;
+    for &(copy, a, n) in &wanted {
+        runs.push((title_run(copy, a), base + at, n));
+        at += n;
+    }
+    let (mut pieces, mut tasks) = (Vec::new(), Vec::new());
+    // SAFETY: the runs lie apart inside `out`.
+    unsafe { read_title_runs(&dirty, &runs, &mut pieces, &mut tasks) };
+    assert!(tasks.len() > 1);
+    let mut at = 0;
+    for &(copy, a, n) in &wanted {
+        for k in 0..n {
+            let want = if a + k < LEN {
+                // SAFETY: inside the stand-in.
+                unsafe { *title.0.add(copy * LEN + a + k) }
+            } else {
+                0
+            };
+            assert_eq!(out[at + k], want, "copy {copy} offset {}", a + k);
+        }
+        at += n;
+    }
+    assert!(out[at..].iter().all(|&b| b == 0xee));
+}
+
+/// The lazy send's long runs read from title memory: one after another on this thread (as
+/// the lazy mirrors came), split on the kept threads (`VICTORY_LAZY_READ_SPLIT`), and, for
+/// reference, the copies with a mirror (memory copies on the kept threads). The default run's
+/// shape: 40 MB in 672 runs a frame.
+#[test]
+#[ignore = "bench"]
+fn lazy_title_reads_bench() {
+    const COPIES: usize = 400;
+    const LEN: usize = 320 << 10;
+    let title = Os::new(COPIES * LEN, 0x33);
+    let dest = Os::new(64 << 20, 0);
+    let dirty = lazy_copies(title.0 as usize, COPIES, LEN);
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    let mut runs = Vec::new();
+    let mut moves = Vec::new();
+    let mut at = 0;
+    for _ in 0..672 {
+        let copy = rng.below(COPIES as u64) as usize;
+        let n = 4096 + rng.below(116 << 10) as usize;
+        let a = rng.below((LEN - n) as u64) as usize & !15;
+        runs.push((title_run(copy, a), dest.0 as usize + at, n));
+        moves.push((title.0 as usize + copy * LEN + a, dest.0 as usize + at, n));
+        at += n.next_multiple_of(16);
+    }
+    let bytes: usize = runs.iter().map(|r| r.2).sum();
+    let (mut pieces, mut tasks) = (Vec::new(), Vec::new());
+    let time = |name: &str, f: &mut dyn FnMut()| {
+        let mut ms: Vec<f64> = (0..120)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                f();
+                t.elapsed().as_secs_f64() * 1e3
+            })
+            .collect();
+        ms.sort_by(f64::total_cmp);
+        println!("{name:<44} {:.1} MB in {} runs: median {:.2} ms, p90 {:.2} ms", bytes as f64 / 1e6, runs.len(), ms[60], ms[108]);
+    };
+    time("lazy, one after another (as before)", &mut || {
+        for &(run, to, n) in &runs {
+            // SAFETY: inside the stand-ins.
+            unsafe { dirty[run >> TITLE_RUN_SHIFT].0.card_read(run & ((1 << TITLE_RUN_SHIFT) - 1), to as *mut u8, n) };
+        }
+    });
+    time("lazy, split on the kept threads", &mut || {
+        // SAFETY: the runs lie apart inside the stand-in.
+        unsafe { read_title_runs(&dirty, &runs, &mut pieces, &mut tasks) };
+    });
+    let (mut p2, mut t2) = (Vec::new(), Vec::new());
+    time("with a mirror: memory copies, kept threads", &mut || {
+        pack_copy_tasks_into(&moves, &mut p2, &mut t2);
+        crate::land::each_under(t2.len(), &|i| {
+            let (lo, hi) = t2[i];
+            for &(from, to, len) in &p2[lo..hi] {
+                // SAFETY: inside the stand-ins.
+                unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, len) };
+            }
+        });
+    });
+}

@@ -677,6 +677,8 @@ struct TakeScratch {
     moves: Vec<(usize, usize, usize)>,
     copy_pieces: Vec<(usize, usize, usize)>,
     copy_tasks: Vec<(usize, usize)>,
+    /// Runs of copies with no CPU mirror, read from title memory ([`read_title_runs`]).
+    title_runs: Vec<(usize, usize, usize)>,
 }
 
 impl TakeScratch {
@@ -685,6 +687,10 @@ impl TakeScratch {
         self.moves.clear();
         self.copy_pieces.clear();
         self.copy_tasks.clear();
+        self.title_runs.clear();
+        if self.title_runs.capacity() > MAX_SCRATCH_CAP {
+            self.title_runs = Vec::new();
+        }
         if self.chunk_plans.capacity() > MAX_SCRATCH_CAP {
             self.chunk_plans = Vec::new();
         }
@@ -713,6 +719,7 @@ impl TakeScratchGuard {
         s.moves.clear();
         s.copy_pieces.clear();
         s.copy_tasks.clear();
+        s.title_runs.clear();
         Self(s)
     }
 }
@@ -860,6 +867,55 @@ fn pack_copy_tasks(moves: &[(usize, usize, usize)]) -> (Vec<(usize, usize, usize
     (pieces, tasks)
 }
 
+/// Whether [`take`] reads the long runs of copies with no CPU mirror (`VICTORY_MIRROR_LAZY`)
+/// from title memory on the kept threads, in pieces of [`COPY_TASK_BYTES`]
+/// (`VICTORY_LAZY_READ_SPLIT=1`, read once; off: one after another on the submitting thread,
+/// as the lazy mirrors came). The copies with a mirror have theirs copied there already; the
+/// short runs of both are read there too (`run_scatter`).
+fn lazy_read_split() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_READ_SPLIT").is_some_and(|v| v == "1"))
+}
+
+/// Offsets in a copy are below this; a title run's copy number is above ([`title_run`]).
+const TITLE_RUN_SHIFT: u32 = 40;
+
+/// A run of copy `dirty_idx` at offset `at`, as one number, so that [`pack_copy_tasks_into`]
+/// can cut it in pieces (it adds to the offset).
+fn title_run(dirty_idx: usize, at: usize) -> usize {
+    debug_assert!(at < 1 << TITLE_RUN_SHIFT);
+    dirty_idx << TITLE_RUN_SHIFT | at
+}
+
+/// Reads `runs` (([`title_run`], destination, bytes)) of the copies of `dirty` from title
+/// memory ([`Shadow::card_read`]) on the kept threads, in pieces of about
+/// [`COPY_TASK_BYTES`]; `pieces` and `tasks` are scratch.
+///
+/// # Safety
+/// Each destination has room for its run's bytes, and no two overlap.
+unsafe fn read_title_runs(
+    dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)],
+    runs: &[(usize, usize, usize)],
+    pieces: &mut Vec<(usize, usize, usize)>,
+    tasks: &mut Vec<(usize, usize)>,
+) {
+    pack_copy_tasks_into(runs, pieces, tasks);
+    let (pieces, tasks) = (&*pieces, &*tasks);
+    let one = |i: usize| {
+        let (lo, hi) = tasks[i];
+        for &(run, to, n) in &pieces[lo..hi] {
+            let (shadow, at) = (&dirty[run >> TITLE_RUN_SHIFT].0, run & ((1 << TITLE_RUN_SHIFT) - 1));
+            // SAFETY: the caller's: the destinations have room and lie apart.
+            unsafe { shadow.card_read(at, to as *mut u8, n) };
+        }
+    };
+    match tasks.len() {
+        0 => {}
+        1 => one(0),
+        n => crate::land::each_under(n, &one),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PlanSummary {
     used: u64,
@@ -943,13 +999,19 @@ pub(super) fn take(
     }
     let memory = memory(host, summary.used)?;
     scratch.0.moves.reserve(plan.runs.len());
-    for ((shadow, _), copy) in dirty.iter().zip(&plan.copies) {
+    let split = lazy_read_split();
+    for (dirty_idx, ((shadow, _), copy)) in dirty.iter().zip(&plan.copies).enumerate() {
         let copy_runs = plan.copy_runs(copy);
         if !copy_runs.is_empty() {
             let from = shadow.card_data() as usize;
             if from == 0 {
                 // No CPU mirror (`VICTORY_MIRROR_LAZY`): from title memory, here, through the
-                // reads that take pages that are not there as zeros.
+                // reads that take pages that are not there as zeros; on the kept threads with
+                // `VICTORY_LAZY_READ_SPLIT`.
+                if split {
+                    scratch.0.title_runs.extend(copy_runs.iter().map(|&(a, to, n)| (title_run(dirty_idx, a), memory.data + to as usize, n)));
+                    continue;
+                }
                 for &(a, to, n) in copy_runs {
                     // SAFETY: inside the memory, which has room for every run.
                     unsafe { shadow.card_read(a, (memory.data + to as usize) as *mut u8, n) };
@@ -966,6 +1028,11 @@ pub(super) fn take(
                 scratch.0.moves.extend(copy_runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
             }
         }
+    }
+    if !scratch.0.title_runs.is_empty() {
+        let s = &mut scratch.0;
+        // SAFETY: each run's destination is inside the memory, and runs lie apart.
+        unsafe { read_title_runs(dirty, &s.title_runs, &mut s.copy_pieces, &mut s.copy_tasks) };
     }
     let chunk_plans = &scratch.0.chunk_plans;
     let copies = &plan.copies;
