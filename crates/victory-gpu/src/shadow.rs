@@ -10328,14 +10328,15 @@ mod land_tests {
         shadow.written.store(true, Ordering::Release);
         let stopped = super::ZERO_SKIP_SHARED_STOPPED.load(Ordering::Relaxed);
         assert!(shadow.fresh().is_none());
-        assert_eq!(super::ZERO_SKIP_SHARED_STOPPED.load(Ordering::Relaxed), stopped + 1);
+        // (At least: copies of other tests running beside this one may stop too.)
+        assert!(super::ZERO_SKIP_SHARED_STOPPED.load(Ordering::Relaxed) > stopped);
+        assert!(shadow.one_fresh.as_ref().is_some_and(|(_, stopped)| stopped.load(Ordering::Relaxed)));
         // A shader's bytes in a page never written; the title's zeros there go over them.
         // SAFETY: inside the mapping.
         unsafe { data.add(5 * crate::zeroskip::PAGE + 40).write(0x55) };
         shadow.copy(title, title + LEN);
         assert_eq!(held(), title_bytes().to_vec());
         assert!(shadow.fresh().is_none());
-        assert_eq!(super::ZERO_SKIP_SHARED_STOPPED.load(Ordering::Relaxed), stopped + 1, "counted once");
         }
     }
 
