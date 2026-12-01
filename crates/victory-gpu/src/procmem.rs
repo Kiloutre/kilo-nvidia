@@ -387,6 +387,7 @@ fn log() {
             mb(known)
         )
     });
+    let wc_left = wc_left_text(crate::shadow::wc_left_copies());
     let rust_heap = rust_heap_text(
         &arenas,
         crate::resource::title_memory_from_ours(),
@@ -411,7 +412,7 @@ fn log() {
          mirrors, {} MB sides the card reads in system memory, of them {} MB second sides beside a mirror, {} MB \
          ray-tracing sides spilled], XMem heap blocks {} ({} MB); the pipeline library file {} MB, last save {} MB, {} MB let go from memory | in the \
          PC's memory shared with the card: staging of textures {} MB, upload buffers held by lists {} ({} MB) | named \
-         {} MB, unnamed {} MB of the private bytes; largest at host addresses: {}{heaps}{zero_skip}{rust_heap}",
+         {} MB, unnamed {} MB of the private bytes; largest at host addresses: {}{heaps}{zero_skip}{wc_left}{rust_heap}",
         mb(private),
         mb(working),
         mb(seen),
@@ -450,6 +451,21 @@ fn log() {
         mb(private.saturating_sub(found)),
         if biggest.is_empty() { "none".to_owned() } else { biggest.join(", ") },
     );
+}
+
+/// The line's part on the two-sided copies whose declared shader writes stay on the card
+/// (`VICTORY_WC_NO_BACK`; [`crate::shadow::wc_left_copies`]): their count and the title bytes they
+/// cover. Their CPU mirrors (temporary files with `VICTORY_CARD_CPU_FILE=1`) are part of "CPU
+/// mirrors in temporary files". Nothing when there are none.
+pub(crate) fn wc_left_text([copies, bytes]: [u64; 2]) -> String {
+    if copies == 0 {
+        return String::new();
+    }
+    format!(
+        "; two-sided copies whose shader writes stay on the card, their CPU mirrors no merge baseline \
+         (VICTORY_WC_NO_BACK): {copies} ({} MB)",
+        bytes >> 20
+    )
 }
 
 /// The line's part on our Rust heap: the arenas' shape from the walk, the title memory given out
@@ -545,6 +561,16 @@ mod tests {
         assert_eq!(sizes[0], 29);
         let inside = tally([region(0x10, 1 << 30, Kind::Private)], |_| true);
         assert!(inside.biggest.is_empty(), "the title's own are not asked about");
+    }
+
+    #[test]
+    fn the_copies_left_on_the_card_are_named_only_when_there_are_some() {
+        assert_eq!(wc_left_text([0, 0]), "");
+        assert_eq!(
+            wc_left_text([3, (90 << 20) | 5]),
+            "; two-sided copies whose shader writes stay on the card, their CPU mirrors no merge baseline \
+             (VICTORY_WC_NO_BACK): 3 (90 MB)"
+        );
     }
 
     #[test]

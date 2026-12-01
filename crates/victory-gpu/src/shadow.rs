@@ -1847,6 +1847,20 @@ mod skip_zero_tests {
     }
 }
 
+#[cfg(test)]
+mod wc_left_tests {
+    use super::{WC_LEFT_COUNTED, wc_known};
+
+    #[test]
+    fn a_copy_counted_as_left_on_the_card_is_still_write_combined() {
+        assert_eq!(wc_known(0), None, "not looked at yet");
+        assert_eq!(wc_known(1), Some(false));
+        assert_eq!(wc_known(2), Some(true));
+        assert_eq!(wc_known(WC_LEFT_COUNTED), Some(true), "counted, and not looked at again");
+        assert!(WC_LEFT_COUNTED > 2);
+    }
+}
+
 fn card_copy_size_allowed(size: u64, least: u64) -> bool {
     size >= least && size < 1 << 30
 }
@@ -5891,6 +5905,33 @@ fn wc_no_back_cutoff() -> Option<u64> {
 /// were left on the card ([`wc_no_back`]), since the last frame-rate line.
 pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
 
+/// Two-sided copies (a CPU mirror beside the card's side) that had a declared shader write left
+/// on the card ([`wc_no_back`]): how many are alive and their bytes. Counted once per copy, at the
+/// first such write, for the `process memory:` line; log only. What shaders write in these copies
+/// is never compared, fetched or merged back, so for those writes their CPU mirror is not the
+/// card's last known bytes, unlike other copies shaders write (`Shadow::written`). Their mirror
+/// still takes the title's bytes and sends them up. Whether anything else reads it is not settled
+/// here; it is the question a lazy-mirror scheme for written copies would start from.
+static WC_LEFT_COPIES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`WC_LEFT_COPIES`]: (copies, bytes).
+pub(crate) fn wc_left_copies() -> [u64; 2] {
+    [WC_LEFT_COPIES[0].load(Ordering::Relaxed), WC_LEFT_COPIES[1].load(Ordering::Relaxed)]
+}
+
+/// [`Shadow::wc`] once a declared write to the copy was left on the card and the copy was counted
+/// in [`WC_LEFT_COPIES`]: write-combined, as 2.
+const WC_LEFT_COUNTED: u8 = 3;
+
+/// What [`Shadow::wc`]'s state says: `Some(write-combined)` once found, `None` while unknown.
+fn wc_known(state: u8) -> Option<bool> {
+    match state {
+        1 => Some(false),
+        2 | WC_LEFT_COUNTED => Some(true),
+        _ => None,
+    }
+}
+
 /// Whether a title buffer in write-combined memory gets one copy, in card
 /// memory the CPU maps (`D3D12_HEAP_TYPE_GPU_UPLOAD`: a resizable BAR, this
 /// PC's 4070 SUPER has a 16 GiB one) instead of two sides
@@ -6543,6 +6584,10 @@ impl Drop for Shadow {
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
+        if *self.wc.get_mut() == WC_LEFT_COUNTED {
+            WC_LEFT_COPIES[0].fetch_sub(1, Ordering::Relaxed);
+            WC_LEFT_COPIES[1].fetch_sub(self.len, Ordering::Relaxed);
+        }
         if let Some(bits) = &self.zero_known {
             ZERO_SKIP[1].fetch_sub(zero_bit_bytes(bits), Ordering::Relaxed);
         }
@@ -7525,6 +7570,7 @@ impl Shadow {
             list.note_batch_write(address, clamped);
             self.written.store(true, Ordering::Relaxed);
             WC_LEFT.fetch_add(clamped, Ordering::Relaxed);
+            self.left_on_card_once();
             if unified_stats() {
                 unified_pieces(address, clamped, true, false, None);
             }
@@ -7578,6 +7624,7 @@ impl Shadow {
             list.note_batch_write(address, clamped);
             self.written.store(true, Ordering::Relaxed);
             WC_LEFT.fetch_add(clamped, Ordering::Relaxed);
+            self.left_on_card_once();
             if unified_stats() {
                 unified_pieces(address, clamped, true, false, None);
             }
@@ -7626,16 +7673,29 @@ impl Shadow {
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
+    /// A declared shader write to this copy stays on the card ([`wc_no_back`]): a two-sided copy
+    /// is counted in [`WC_LEFT_COPIES`] the first time. Called once [`Shadow::write_combined`] has
+    /// said yes, so the state is 2 or already [`WC_LEFT_COUNTED`].
+    fn left_on_card_once(&self) {
+        if self.card.is_some()
+            && self.wc.compare_exchange(2, WC_LEFT_COUNTED, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        {
+            WC_LEFT_COPIES[0].fetch_add(1, Ordering::Relaxed);
+            WC_LEFT_COPIES[1].fetch_add(self.len, Ordering::Relaxed);
+        }
+    }
+
     /// Whether all of the copy's title memory was asked for write-combined
     /// ([`title_memory_write_combined`]); found once.
     fn write_combined(&self) -> bool {
-        // 0 unknown, 1 no, 2 yes.
-        match self.wc.load(Ordering::Relaxed) {
-            1 => false,
-            2 => true,
-            _ => {
+        // 0 unknown, 1 no, 2 yes, [`WC_LEFT_COUNTED`] yes and counted.
+        match wc_known(self.wc.load(Ordering::Relaxed)) {
+            Some(known) => known,
+            None => {
                 let wc = is_write_combined(self.start, self.len);
-                self.wc.store(if wc { 2 } else { 1 }, Ordering::Relaxed);
+                // Only over "unknown": a racing thread may have found it and counted the copy
+                // ([`WC_LEFT_COUNTED`]), which a plain store would undo, and count it twice.
+                let _ = self.wc.compare_exchange(0, if wc { 2 } else { 1 }, Ordering::Relaxed, Ordering::Relaxed);
                 if wc {
                     tracing::info!(
                         start = format_args!("{:#x}", self.start),
