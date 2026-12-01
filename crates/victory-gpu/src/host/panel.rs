@@ -593,7 +593,10 @@ impl Panel {
         let _ours = crate::replay::record::unrecorded();
         let pct = scale_pct(height);
         if self.buffers.as_ref().is_none_or(|b| (b.format, b.pct) != (format, pct)) {
-            std::mem::forget(self.buffers.take());
+            if let Some(old) = self.buffers.take() {
+                // The card may still read them for the frames in flight.
+                super::retire(old);
+            }
             self.buffers = Buffers::new(host, Kind::Stats, format, pct);
             self.failed = self.buffers.is_none();
             self.changed = true;
@@ -648,7 +651,10 @@ impl Notice {
         }
         let since = *self.since.get_or_insert_with(Instant::now);
         if since.elapsed() > NOTICE_FOR {
-            std::mem::forget(self.buffers.take());
+            if let Some(old) = self.buffers.take() {
+                // The card may still read them for the frames in flight.
+                super::retire(old);
+            }
             self.done = true;
             return;
         }
@@ -656,7 +662,10 @@ impl Notice {
         let _ours = crate::replay::record::unrecorded();
         let pct = scale_pct(height);
         if self.buffers.as_ref().is_none_or(|b| (b.format, b.pct) != (format, pct)) {
-            std::mem::forget(self.buffers.take());
+            if let Some(old) = self.buffers.take() {
+                // The card may still read them for the frames in flight.
+                super::retire(old);
+            }
             self.buffers = Buffers::new(host, self.kind, format, pct);
             self.written = false;
             if self.buffers.is_none() {
@@ -892,7 +901,10 @@ impl Advisor {
         let _ours = crate::replay::record::unrecorded();
         let pct = scale_pct(height);
         if self.buffers.as_ref().is_none_or(|b| (b.format, b.pct) != (format, pct)) {
-            std::mem::forget(self.buffers.take());
+            if let Some(old) = self.buffers.take() {
+                // The card may still read them for the frames in flight.
+                super::retire(old);
+            }
             self.buffers = Buffers::new(host, Kind::Advisor, format, pct);
             self.failed = self.buffers.is_none();
             self.changed = true;

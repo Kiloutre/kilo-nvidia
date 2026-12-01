@@ -1587,7 +1587,10 @@ impl Menu {
         let _ours = crate::replay::record::unrecorded();
         let pct = scale_pct(height);
         if self.buffers.as_ref().is_none_or(|b| (b.format, b.pct) != (format, pct)) {
-            std::mem::forget(self.buffers.take());
+            if let Some(old) = self.buffers.take() {
+                // The card may still read them for the frames in flight.
+                super::retire(old);
+            }
             self.buffers = Buffers::new(host, format, pct);
             self.failed = self.buffers.is_none();
             self.changed = true;
