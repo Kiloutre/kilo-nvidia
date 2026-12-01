@@ -1196,6 +1196,19 @@ fn place<'a>(
     total
 }
 
+/// Title memory given out of our own allocator ([`Memory::new`]: heaps the title made through the
+/// device, descriptor heaps not placed in title memory, committed resources when the runtime named
+/// no allocator) and alive: blocks, bytes. It lies in mimalloc's arenas at host addresses, so a
+/// census that takes console addresses for the title's sees it as the layer's
+/// (`crate::procmem`'s line says it).
+pub(crate) static FROM_OURS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// [`FROM_OURS`] now: blocks, bytes.
+pub(crate) fn title_memory_from_ours() -> [u64; 2] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [FROM_OURS[0].load(Relaxed), FROM_OURS[1].load(Relaxed)]
+}
+
 /// Zeroed host memory standing in for GPU memory.
 pub(crate) struct Memory {
     ptr: NonNull<u8>,
@@ -1307,6 +1320,8 @@ impl Memory {
         if info.size >= 32 << 20 {
             tracing::info!(mb = info.size >> 20, at = ?ptr, "memory for the title from our allocator (a heap or a descriptor heap)");
         }
+        FROM_OURS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        FROM_OURS[1].fetch_add(layout.size() as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(Memory {
             ptr,
             layout,
@@ -1319,8 +1334,12 @@ impl Drop for Memory {
     fn drop(&mut self) {
         match (self.attributes, ALLOCATOR.get()) {
             (Some(attributes), Some(&(_, free))) => free(self.ptr.as_ptr().cast(), attributes),
-            // SAFETY: allocated in `new` with this layout.
-            _ => unsafe { dealloc(self.ptr.as_ptr(), self.layout) },
+            _ => {
+                FROM_OURS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                FROM_OURS[1].fetch_sub(self.layout.size() as u64, std::sync::atomic::Ordering::Relaxed);
+                // SAFETY: allocated in `new` with this layout.
+                unsafe { dealloc(self.ptr.as_ptr(), self.layout) }
+            }
         }
     }
 }
@@ -6278,6 +6297,17 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// Other tests make and drop such memory meanwhile: only "at least this block" is asked.
+    #[test]
+    fn title_memory_from_our_allocator_is_counted_while_it_lives() {
+        let m = Memory::zeroed(8 << 20, KIB_64).unwrap();
+        let [blocks, bytes] = title_memory_from_ours();
+        assert!((1..u64::MAX / 2).contains(&blocks), "{blocks}");
+        assert!(((8 << 20)..u64::MAX / 2).contains(&bytes), "{bytes}");
+        drop(m);
+        assert!(title_memory_from_ours()[1] < u64::MAX / 2, "never below zero");
+    }
 
     #[test]
     fn unregistering_page_pools_reclaims_their_records() {

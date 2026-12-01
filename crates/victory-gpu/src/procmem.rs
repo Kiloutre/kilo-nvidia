@@ -369,7 +369,7 @@ fn log() {
             mb(known)
         )
     });
-    let rust_heap = rust_heap_text(&arenas, crate::heapcount::live());
+    let rust_heap = rust_heap_text(&arenas, crate::resource::title_memory_from_ours(), crate::heapcount::live());
     let biggest: Vec<String> = census
         .biggest
         .iter()
@@ -427,17 +427,24 @@ fn log() {
     );
 }
 
-/// The line's part on our Rust heap: the arenas' shape from the walk, and with
+/// The line's part on our Rust heap: the arenas' shape from the walk, the title memory given out
+/// of it ([`crate::resource::title_memory_from_ours`]: the title's, though at host addresses), and with
 /// `VICTORY_HEAP_COUNT=1` our live blocks ([`crate::heapcount::live`]) and what the arenas have
 /// committed beyond them (mimalloc's own keeping: freed pages not decommitted yet, pages partly
 /// used, its bookkeeping).
-pub(crate) fn rust_heap_text(arenas: &Arenas, live: Option<[u64; 2 * crate::heapcount::CLASSES]>) -> String {
+pub(crate) fn rust_heap_text(
+    arenas: &Arenas,
+    title_from_ours: [u64; 2],
+    live: Option<[u64; 2 * crate::heapcount::CLASSES]>,
+) -> String {
     let mb = |b: u64| b >> 20;
     let mut text = format!(
         "; private reservations of 1 GiB at host addresses (the shape of mimalloc's arenas, our Rust heap): {}, {} MB \
-         committed",
+         committed; of our heap, title memory given out (heaps the title made, descriptor heaps): {} blocks, {} MB",
         arenas.count,
-        mb(arenas.committed)
+        mb(arenas.committed),
+        title_from_ours[0],
+        mb(title_from_ours[1]),
     );
     if let Some(l) = live {
         const C: usize = crate::heapcount::CLASSES;
@@ -563,17 +570,18 @@ mod tests {
     fn the_rust_heap_part_says_live_blocks_only_when_counted() {
         const MB: u64 = 1 << 20;
         let a = Arenas { count: 6, committed: 5620 * MB };
-        let off = rust_heap_text(&a, None);
+        let off = rust_heap_text(&a, [3, 700 * MB], None);
         assert!(off.contains(": 6, 5620 MB committed"), "{off}");
+        assert!(off.contains("descriptor heaps): 3 blocks, 700 MB"), "{off}");
         assert!(!off.contains("VICTORY_HEAP_COUNT"), "{off}");
         // Bytes by class, then blocks by class.
         let live = [100 * MB, 200 * MB, 300 * MB, 400 * MB, 1000 * MB, 5, 6, 7, 8, 9];
-        let on = rust_heap_text(&a, Some(live));
+        let on = rust_heap_text(&a, [0, 0], Some(live));
         assert!(on.contains("2000 MB in 35 blocks"), "{on}");
         assert!(on.contains("larger 1000 MB in 9"), "{on}");
         assert!(on.contains("beyond them 3620 MB"), "{on}");
         // Live bytes over the arenas' commit (blocks outside arenas): no wrap.
-        let over = rust_heap_text(&Arenas { count: 0, committed: 0 }, Some(live));
+        let over = rust_heap_text(&Arenas { count: 0, committed: 0 }, [0, 0], Some(live));
         assert!(over.contains("beyond them 0 MB"), "{over}");
     }
 
