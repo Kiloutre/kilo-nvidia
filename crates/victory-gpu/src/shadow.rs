@@ -559,7 +559,7 @@ fn adaptive() -> Option<&'static crate::cardadmit::Settings> {
 }
 
 /// How the card stands for [`adaptive`] admissions ([`crate::cardadmit::Pressure`] as a byte),
-/// set by [`card_reask`]'s look once a second.
+/// set by [`card_pressure_look`] once a second.
 static ADAPTIVE_PRESSURE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// The card's numbers [`crate::cardadmit::admit`] weighs a copy against: `None` without them.
@@ -679,6 +679,11 @@ pub(crate) fn card_reask() {
         return;
     };
     let now = crate::host::now_ms();
+    let memory = host().and_then(|h| h.video_memory());
+    let pressure = card_pressure_look(settings, memory, now);
+    if pressure == crate::cardadmit::Pressure::Shed && settings.demote_bytes > 0 {
+        card_demote(settings);
+    }
     // What was let go before and is not made again yet keeps its room, for a while.
     let pending = {
         let mut reasked = REASKED.lock().unwrap_or_else(|e| e.into_inner());
@@ -687,8 +692,6 @@ pub(crate) fn card_reask() {
         REASK[6].fetch_add((before - reasked.len()) as u64, Ordering::Relaxed);
         reasked.iter().map(|(_, bytes, _)| bytes).sum::<u64>()
     };
-    let memory = host().and_then(|h| h.video_memory());
-    let pressure = crate::cardadmit::Pressure::from_u8(ADAPTIVE_PRESSURE.load(Ordering::Relaxed));
     let card = adaptive_card(memory);
     let room = card.map_or(0, |c| crate::cardadmit::room(settings, &c, pressure)).saturating_sub(pending).min(settings.retry_bytes);
     reask_line(settings, card.as_ref(), pressure, room, pending);
@@ -758,6 +761,114 @@ pub(crate) fn card_reask() {
     }
 }
 
+/// [`card_reask`]'s looks at the card ([`crate::cardadmit::Gauge`]).
+static GAUGE: Mutex<Option<crate::cardadmit::Gauge>> = Mutex::new(None);
+
+/// Since the start: card copies let go under pressure to be made again in the PC's memory
+/// ([`card_demote`]) and their bytes; looks that found the card held, and shedding.
+static DEMOTED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// A look at the card for [`adaptive`] admissions, once a second ([`card_reask`]): its use and
+/// budget, and slot eviction's (`crate::resource::SLOT_STATE`, `SLOT_EVICT`: whether it is
+/// letting textures go, and how many it let go came back too soon). Sets [`ADAPTIVE_PRESSURE`],
+/// which [`card_admission`] and [`card_room_for`] read, and says each change.
+fn card_pressure_look(settings: &crate::cardadmit::Settings, memory: Option<[u64; 4]>, now_ms: u64) -> crate::cardadmit::Pressure {
+    use crate::cardadmit::{Gauge, Pressure, Signals};
+    let Some([budget, used, ..]) = memory else {
+        return Pressure::from_u8(ADAPTIVE_PRESSURE.load(Ordering::Relaxed));
+    };
+    let signals = Signals {
+        budget,
+        used,
+        evicting: crate::resource::SLOT_STATE[0].load(Ordering::Relaxed) != 0,
+        back_too_soon: crate::resource::SLOT_EVICT[4].load(Ordering::Relaxed),
+    };
+    let (was, now) = {
+        let mut gauge = GAUGE.lock().unwrap_or_else(|e| e.into_inner());
+        let gauge = gauge.get_or_insert_with(Gauge::default);
+        let was = gauge.now;
+        (was, gauge.look(settings, &signals, now_ms))
+    };
+    ADAPTIVE_PRESSURE.store(now.as_u8(), Ordering::Relaxed);
+    match now {
+        Pressure::Hold => DEMOTED[2].fetch_add(1, Ordering::Relaxed),
+        Pressure::Shed => DEMOTED[3].fetch_add(1, Ordering::Relaxed),
+        Pressure::Calm => 0,
+    };
+    if now != was {
+        tracing::info!(
+            "card copies by the card's room (VICTORY_CARD_BUFFERS_ADAPTIVE): pressure {} -> {}: the card {} MB in use of a budget of {} MB, \
+             slot eviction {}, textures it let go back too soon since the start {}, frame {}",
+            was.name(),
+            now.name(),
+            used >> 20,
+            budget >> 20,
+            if signals.evicting { "letting textures go" } else { "idle" },
+            signals.back_too_soon,
+            crate::frame::current()
+        );
+    }
+    now
+}
+
+/// Whether `shadow` is a title buffer's copy with its card side in the card's own memory, as
+/// counted in [`CARD_VRAM_BYTES`].
+fn on_card(shadow: &Shadow) -> bool {
+    !shadow.window
+        && !shadow.mapped
+        && shadow.place.is_none()
+        && shadow.fallback.0 == 0
+        && shadow.card.as_ref().is_some_and(|c| c.arena == Arena::No)
+}
+
+/// Under [`crate::cardadmit::Pressure::Shed`] with `VICTORY_CARD_BUFFERS_ADAPTIVE_DEMOTE_MB`:
+/// the coldest card copies nothing holds ([`unheld`]) are let go, at most that many bytes a pass,
+/// so that the card's memory comes free for textures at once. Nothing takes their place until
+/// the title asks for them again; the copy is then made under the pressure of that moment (in
+/// the PC's memory while it lasts, as any copy turned down, and asked again later).
+fn card_demote(settings: &crate::cardadmit::Settings) {
+    let candidates: Vec<crate::cardadmit::Candidate<(u64, usize)>> = {
+        let state = buffers_read();
+        state
+            .map
+            .iter()
+            .filter_map(|(key, entry)| {
+                let shadow = entry.shadow.as_ref()?;
+                (on_card(shadow) && unheld(shadow)).then(|| crate::cardadmit::Candidate {
+                    key: *key,
+                    bytes: shadow.card.as_ref().map_or(0, |c| c.size),
+                    idle_ms: idle_ms(shadow.used.load(Ordering::Relaxed)),
+                })
+            })
+            .collect()
+    };
+    let picked = crate::cardadmit::pick(candidates, settings.retry_idle_ms, settings.demote_bytes);
+    if picked.is_empty() {
+        return;
+    }
+    let gone: Vec<Arc<Shadow>> = {
+        let mut state = buffers();
+        picked
+            .into_iter()
+            .filter_map(|key| {
+                let entry = state.map.get_mut(&key)?;
+                if !entry.shadow.as_ref().is_some_and(|s| on_card(s) && unheld(s)) {
+                    return None;
+                }
+                entry.shadow.take()
+            })
+            .collect()
+    };
+    let bytes: u64 = gone.iter().map(|s| s.card.as_ref().map_or(0, |c| c.size)).sum();
+    DEMOTED[0].fetch_add(gone.len() as u64, Ordering::Relaxed);
+    DEMOTED[1].fetch_add(bytes, Ordering::Relaxed);
+    let n = gone.len();
+    crate::host::trail(|| format!("card copies: {n} copies in the card's memory let go under pressure ({} KiB), held by no list and no slot", bytes >> 10));
+    for shadow in gone {
+        crate::host::retire(shadow);
+    }
+}
+
 /// [`card_reask`]'s line, every 10th pass (about every 10 s): where the line is,
 /// the pressure, and what was asked again since the start.
 fn reask_line(settings: &crate::cardadmit::Settings, card: Option<&crate::cardadmit::Card>, pressure: crate::cardadmit::Pressure, room: u64, pending: u64) {
@@ -774,7 +885,8 @@ fn reask_line(settings: &crate::cardadmit::Settings, card: Option<&crate::cardad
          room now {} MB ({} MB held for copies let go and not made again); device-local copies {} MB of at most {} MB; copies of all kinds whose GPU-visible side is \
          in the PC's memory {} MB; turned down since the start: {} for room ({} MB), {} at the ceiling ({} MB), {} under pressure ({} MB); \
          asked again since the start: {} let go ({} MB), made again on the card {} ({} MB), in the PC's memory {} ({} MB), not asked for within {} s {}; \
-         turned down and held by a list or a slot now: {} ({} MB)",
+         turned down and held by a list or a slot now: {} ({} MB); under pressure since the start: {} looks held, {} shedding, \
+         {} copies let go from the card ({} MB)",
         pressure.name(),
         card.map_or(0, |c| mb(c.used)),
         card.map_or(0, |c| mb(c.budget)),
@@ -800,6 +912,10 @@ fn reask_line(settings: &crate::cardadmit::Settings, card: Option<&crate::cardad
         r[6],
         r[7],
         mb(r[8]),
+        DEMOTED[2].load(Ordering::Relaxed),
+        DEMOTED[3].load(Ordering::Relaxed),
+        DEMOTED[0].load(Ordering::Relaxed),
+        mb(DEMOTED[1].load(Ordering::Relaxed)),
     );
 }
 

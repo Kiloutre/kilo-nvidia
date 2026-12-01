@@ -15,8 +15,9 @@
 //!   is the texture queue's own line (`resource::room_line`), less the room kept for render
 //!   targets (`resource::targets_room_kept`) and a margin. The fixed cap becomes a ceiling,
 //!   [`most`], that counts only device-local copies.
-//! - [`Gauge`]: under VRAM pressure (near or over the budget, the budget cut, or textures that
-//!   slot eviction let go coming back at once) admissions stop for a while ([`Pressure::Hold`]).
+//! - [`Gauge`]: under VRAM pressure (near or over the budget, or textures that slot eviction let
+//!   go coming back at once) admissions stop for a while ([`Pressure::Hold`]). A budget the
+//!   system cuts lowers [`line`] at once, as each admission reads the budget anew.
 //!   Under sustained pressure the coldest card copies may go back to the PC ([`Pressure::Shed`]).
 //! - [`pick`]: copies that were turned down, and that nothing holds now, are let go a few at a
 //!   time while the card has room for them. The next ask makes them again, through [`admit`].
@@ -215,8 +216,8 @@ pub(crate) struct Signals {
 /// sign of it, so admissions do not flap at a line.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Gauge {
-    /// The budget at the last look (0: no look yet).
-    last_budget: u64,
+    /// Whether there was a look before.
+    looked: bool,
     /// `back_too_soon` at the last look.
     last_back: u64,
     /// Until when admissions stay stopped, in the caller's milliseconds.
@@ -236,17 +237,17 @@ impl Gauge {
     /// - Shed: the card's use is over the budget, or textures came back too soon (at least
     ///   `thrash` of them since the last look) while eviction is on, for [`SHED_LOOKS`] looks in a
     ///   row.
-    /// - Hold: the use is within `hold_margin` of the budget; the budget fell by 256 MiB or more
-    ///   since the last look; any texture came back too soon; or, with `yield_to_eviction`, slot
-    ///   eviction is on. Admissions then stay stopped `hold_ms` after the last such look.
-    /// - Calm otherwise.
+    /// - Hold: the use is within `hold_margin` of the budget; any texture came back too soon; or,
+    ///   with `yield_to_eviction`, slot eviction is on. Admissions then stay stopped `hold_ms`
+    ///   after the last such look.
+    /// - Calm otherwise. A budget cut alone does not hold: the system cuts it with the world's
+    ///   first frame (15,229 to 13,389 MB in the owner's warm run), the very frame the copies are
+    ///   made in, and [`line`] follows the budget each admission reads.
     pub(crate) fn look(&mut self, s: &Settings, sig: &Signals, now_ms: u64) -> Pressure {
-        let back = sig.back_too_soon.saturating_sub(self.last_back);
         // The first look has no "before": what came back before it is not counted as new.
-        let back = if self.last_budget == 0 { 0 } else { back };
+        let back = if self.looked { sig.back_too_soon.saturating_sub(self.last_back) } else { 0 };
+        self.looked = true;
         self.last_back = sig.back_too_soon;
-        let cut = self.last_budget != 0 && sig.budget.saturating_add(256 * MIB) <= self.last_budget;
-        self.last_budget = sig.budget;
         let over = sig.used > sig.budget;
         let thrash = sig.evicting && back >= s.thrash;
         if over || thrash {
@@ -255,7 +256,7 @@ impl Gauge {
             self.shed_looks = 0;
         }
         let near = sig.used.saturating_add(s.hold_margin) >= sig.budget;
-        let held = near || cut || back > 0 || over || thrash || (s.yield_to_eviction && sig.evicting);
+        let held = near || back > 0 || over || thrash || (s.yield_to_eviction && sig.evicting);
         if held {
             self.hold_until = now_ms.saturating_add(s.hold_ms);
         }
@@ -432,15 +433,18 @@ mod tests {
     }
 
     #[test]
-    fn a_budget_cut_holds() {
+    fn a_budget_cut_lowers_the_line_without_holding() {
         let s = Settings::default();
         let mut g = Gauge::default();
         assert_eq!(g.look(&s, &sig(15_229, 3_000, false, 0), 0), Pressure::Calm);
-        // The world's first frame: the system cut the budget from 15,229 to 13,389 MB.
-        assert_eq!(g.look(&s, &sig(13_389, 10_429, false, 0), 1_000), Pressure::Hold);
-        assert_eq!(g.look(&s, &sig(13_389, 10_429, false, 0), 11_000), Pressure::Calm);
-        // A smaller wobble is not a cut.
-        assert_eq!(g.look(&s, &sig(13_200, 10_429, false, 0), 12_000), Pressure::Calm);
+        // The world's first frame: the system cut the budget from 15,229 to 13,389 MB, while
+        // the copies are made. Admissions go on, under the lower line.
+        assert_eq!(g.look(&s, &sig(13_389, 10_429, false, 0), 1_000), Pressure::Calm);
+        let before = Card { budget: 15_229 * MIB, used: 10_429 * MIB, room_line: (15_229 - 768) * MIB, targets_kept: 0, copies: 0 };
+        let after = Card { budget: 13_389 * MIB, room_line: (13_389 - 768) * MIB, ..before };
+        assert_eq!(line(&s, &before) - line(&s, &after), (15_229 - 13_389) * MIB);
+        // A cut that leaves the use near the budget holds by that.
+        assert_eq!(g.look(&s, &sig(10_600, 10_429, false, 0), 2_000), Pressure::Hold);
     }
 
     #[test]
