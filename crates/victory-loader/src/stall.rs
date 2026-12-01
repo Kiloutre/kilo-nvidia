@@ -878,6 +878,8 @@ fn notices_text(n: &crate::threads::Notices, now: SystemTime) -> String {
     let what = |end: bool| if end { "end" } else { "start" };
     let longest = if n.count == 0 {
         String::new()
+    } else if n.longest.2 == 0 {
+        ", none took 1 ms or more".to_owned()
     } else {
         format!(
             ", longest {} ms (thread {}'s {}, done at {})",
