@@ -1322,6 +1322,11 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         let buffer = ahead.or_else(|| host.uav_buffer(size));
         if buffer.is_none() {
             CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+            // Turned down after all (`AllocationFailed`): counted as the refusals above are, so
+            // that `card_reask`, which gives each turned-down copy's room back when it lets it
+            // go, does not give back another copy's.
+            CARD_REFUSED[0].fetch_add(1, Ordering::Relaxed);
+            CARD_REFUSED[1].fetch_add(size, Ordering::Relaxed);
         }
         return buffer;
     }
