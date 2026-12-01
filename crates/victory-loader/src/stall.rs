@@ -67,6 +67,12 @@ const DEFAULTS: Settings = Settings {
 /// How often the frame count is looked at.
 const POLL: Duration = Duration::from_millis(100);
 
+/// How often, between stalls, the kernel's snapshot is taken anyway: it keeps
+/// the snapshot's buffer, its code and its maps in the working set, so the
+/// first states of a stall need no page fault. If the stall is the process's
+/// working-set lock, a fault there would wait for the stall to end.
+const WARM: Duration = Duration::from_secs(1);
+
 /// `None` for off (unset, empty, `0`); `1` or `on` for the defaults; else
 /// `<ms>[,<stalls>[,<samples>[,<every ms>]]]` (a wait under 100 ms is taken
 /// as 100 ms; parts left out or unreadable keep their defaults).
@@ -162,6 +168,8 @@ struct Stall {
     addresses: BTreeSet<u64>,
     /// The process's page faults and processor time at the first sample.
     first_counters: Counters,
+    /// How long this sample's kernel snapshot (states, wait reasons) took.
+    states_took: Duration,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -219,8 +227,14 @@ impl Watch {
         let mut count = (self.progress)();
         let mut moved = (Instant::now(), SystemTime::now());
         let mut stall: Option<Stall> = None;
+        self.take_states();
+        let mut warmed = Instant::now();
         loop {
             std::thread::sleep(POLL);
+            if stall.is_none() && warmed.elapsed() >= WARM {
+                self.take_states();
+                warmed = Instant::now();
+            }
             let now = (self.progress)();
             if now != count {
                 if let Some(stall) = stall.take() {
@@ -251,6 +265,7 @@ impl Watch {
                     last_switches: HashMap::new(),
                     addresses: BTreeSet::new(),
                     first_counters: Counters { hard: self.take_states(), ..counters() },
+                    states_took: Duration::ZERO,
                 };
                 self.sample(&mut s);
                 stall = Some(s);
@@ -265,6 +280,7 @@ impl Watch {
         let wall = SystemTime::now();
         // States first: nothing suspended, nothing waited for.
         let hard = self.take_states();
+        stall.states_took = began.elapsed();
         let before = Counters { hard, ..counters() };
         // Title thread notices running now (lock-free slots, read before any
         // thread is stopped).
@@ -332,7 +348,7 @@ impl Watch {
         let _ = writeln!(
             out,
             "\n=== stall {} sample {}: {} (UTC); no frame presented since {} ({} ms; {} frames presented before); \
-             {} threads taken in {} ms",
+             {} threads taken in {} ms; thread states read in {} ms",
             stall.number,
             stall.samples,
             utc(wall),
@@ -340,7 +356,8 @@ impl Watch {
             still.as_millis(),
             stall.frames,
             seen.len(),
-            walked.as_millis()
+            walked.as_millis(),
+            stall.states_took.as_millis()
         );
         let _ = writeln!(
             out,
@@ -1201,6 +1218,7 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("=== stall 1 sample 1:"), "{text}");
         assert!(text.contains("=== stall 1 sample 2:"), "{text}");
+        assert!(text.contains("; thread states read in "), "{text}");
         assert!(text.contains("title thread notices (a thread's start or end, under the loader lock):"), "{text}");
         assert!(text.lines().nth(3).is_some_and(|l| l.starts_with("title thread notices")), "after the process line: {text}");
         assert!(text.contains("\"parked-for-the-test\""), "{text}");
