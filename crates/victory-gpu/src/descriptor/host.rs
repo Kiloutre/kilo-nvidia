@@ -6243,7 +6243,7 @@ impl HostHeap {
     /// Whether host slot `index` shows a window of title memory that a longer
     /// one took the place of (`crate::shadow::grow`).
     pub(crate) fn shows_taken_over(&self, index: u32) -> bool {
-        crate::shadow::grow()
+        crate::shadow::takeovers()
             && crate::shadow::any_taken_over()
             && self.kept_in(index).is_some_and(|shown| crate::shadow::taken_over(&shown))
     }

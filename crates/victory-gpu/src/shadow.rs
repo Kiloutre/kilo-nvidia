@@ -600,9 +600,64 @@ const REASK_WAIT_MS: u64 = 10_000;
 
 /// Since the start: copies let go to be asked again and their bytes; of them made again with
 /// the card side in the card's memory, and their bytes; made again in the PC's memory, and
-/// their bytes; not asked for within [`REASK_WAIT_MS`]; and, at the last pass, the turned-down
-/// copies a list or a slot held (count, bytes), which wait for a later pass.
-static REASK: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// their bytes; not asked for within [`REASK_WAIT_MS`]; at the last pass, the turned-down
+/// copies a list or a slot held (count, bytes), which wait for a later pass; and, with
+/// [`moves_held`], the held ones moved (count, bytes) and, of those, the old copies let go once
+/// nothing showed them any more (count, bytes).
+static REASK: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+
+/// With [`moves_held`]: the copies [`card_reask`] moved while a slot or a list held them, by their
+/// key in [`BUFFERS`], as `before_me` chains for the copy the next ask makes ([`moved_from`]), and
+/// when. Kept for [`REASK_WAIT_MS`]. (Locked after [`BUFFERS`] when both are, never with
+/// [`REASKED`].)
+static MOVED_FROM: Mutex<Vec<((u64, usize), Vec<std::sync::Weak<Shadow>>, u64)>> = Mutex::new(Vec::new());
+
+/// How many times each title buffer's copy was moved while held ([`crate::cardadmit::MOST_MOVES`]).
+/// (Locked after [`BUFFERS`] when both are, alone otherwise.)
+static MOVES: Mutex<BTreeMap<(u64, usize), u8>> = Mutex::new(BTreeMap::new());
+
+/// Whether turned-down copies a slot or a list holds are moved ([`card_reask`]), with
+/// `VICTORY_CARD_BUFFERS_ADAPTIVE_MOVE=1` beside the adaptive switch.
+fn moves_held() -> bool {
+    adaptive().is_some_and(|s| s.move_held)
+}
+
+/// Whether copies are taken over ([`TAKEN_OVER`]): windows with [`grow`], title buffers' copies
+/// with [`moves_held`]. Slots that show one are made again on what replaced it
+/// (`HostHeap::shows_taken_over`), and what is brought up to date or written through the new
+/// copy is through the old one too until nothing shows it ([`Shadow::forward`]).
+pub(crate) fn takeovers() -> bool {
+    grow() || moves_held()
+}
+
+/// What holds `shadow`, a turned-down title buffer's copy, for [`crate::cardadmit::way`]; it was
+/// moved `moves` times before. (`Arc::strong_count` counts the map's own.)
+fn held_of(shadow: &Arc<Shadow>, moves: u8) -> crate::cardadmit::Held {
+    crate::cardadmit::Held {
+        by_lists: Arc::strong_count(shadow) > 1
+            || shadow.card.as_ref().is_some_and(|c| c.staging.shared().is_some_and(|b| crate::host::references(b) > 1)),
+        by_slots: crate::host::references(&shadow.buffer) > 1,
+        pending: shadow.has_pending.load(Ordering::Acquire),
+        written: shadow.written.load(Ordering::Relaxed),
+        moves,
+    }
+}
+
+/// A title buffer's copy at `key` is being made ([`lookup_buffer`], under [`BUFFERS`]' lock): if
+/// [`card_reask`] moved the one before while held, the copies the new one is to forward to
+/// ([`Shadow::forward`]).
+fn moved_from(key: (u64, usize)) -> Option<Vec<std::sync::Weak<Shadow>>> {
+    let mut from = MOVED_FROM.lock().unwrap_or_else(|e| e.into_inner());
+    let i = from.iter().position(|(k, ..)| *k == key)?;
+    Some(from.swap_remove(i).1)
+}
+
+/// `shadow`, made again for a copy [`card_reask`] moved, forwards to the old one ([`moved_from`]).
+fn follows(shadow: &Shadow, before: Option<Vec<std::sync::Weak<Shadow>>>) {
+    if let Some(before) = before {
+        *shadow.before_me.lock().unwrap_or_else(|e| e.into_inner()) = before;
+    }
+}
 
 /// With [`adaptive`]: when a title buffer's copy was last asked for (`Shadow::used`; windows
 /// have theirs set by [`loose`]), so that [`card_reask`] lets go of the idlest first.
@@ -684,9 +739,13 @@ fn unheld(shadow: &Arc<Shadow>) -> bool {
 /// copy goes ([`crate::host::retire`]) only once the submissions running now have finished.
 /// With `VICTORY_CARD_ALL` the copy made again has its two sides as any other.
 ///
-/// shortcut: copies a descriptor slot views stay where they are; moving those would take the
-/// slot remaking of `grow` (`Shadow::forward`, `draw.rs` `shows_taken_over`) for title buffers.
-/// The line's "held" count says how many those are.
+/// Copies a descriptor slot views, or a list or the pass over the heap holds, stay where they
+/// are, unless [`moves_held`]: then those never written by shaders and with no shader write
+/// waiting are taken over as [`grow`] takes over windows ([`TAKEN_OVER`]). The old copy stays
+/// alive and is brought up to date through the new one ([`Shadow::forward`]) until the pass over
+/// the heap and the draws' tables have made every slot that showed it again on the new one
+/// (`HostHeap::shows_taken_over`), and lists that held it are reset; [`let_go_taken_over`] then
+/// lets it go. The line's "held" count says how many held copies there are.
 pub(crate) fn card_reask() {
     let Some(settings) = adaptive() else {
         return;
@@ -705,14 +764,20 @@ pub(crate) fn card_reask() {
         REASK[6].fetch_add((before - reasked.len()) as u64, Ordering::Relaxed);
         reasked.iter().map(|(_, bytes, _)| bytes).sum::<u64>()
     };
+    if moves_held() {
+        MOVED_FROM.lock().unwrap_or_else(|e| e.into_inner()).retain(|(_, _, at)| now.saturating_sub(*at) < REASK_WAIT_MS);
+    }
     let card = adaptive_card(memory);
     let room = card.map_or(0, |c| crate::cardadmit::room(settings, &c, pressure)).saturating_sub(pending).min(settings.retry_bytes);
     // Looked over under the readers' lock (every pass, for the line's "held" count); checked
     // again under the writers'.
-    let (candidates, held) = {
+    let moves: BTreeMap<(u64, usize), u8> = if moves_held() { MOVES.lock().unwrap_or_else(|e| e.into_inner()).clone() } else { BTreeMap::new() };
+    let (candidates, movers, held) = {
+        use crate::cardadmit::Way;
         let state = buffers_read();
         let mut held = (0u64, 0u64);
         let mut candidates = Vec::new();
+        let mut movers = Vec::new();
         for (key, entry) in state.map.iter() {
             let Some(shadow) = entry.shadow.as_ref() else {
                 continue;
@@ -720,15 +785,19 @@ pub(crate) fn card_reask() {
             if !turned_down_for_room(shadow) {
                 continue;
             }
-            if !unheld(shadow) {
-                held.0 += 1;
-                held.1 += shadow.fallback.0;
+            let idle_ms = idle_ms(shadow.used.load(Ordering::Relaxed));
+            let candidate = crate::cardadmit::Candidate { key: *key, bytes: shadow.fallback.0, idle_ms };
+            if unheld(shadow) {
+                candidates.push(candidate);
                 continue;
             }
-            let idle_ms = idle_ms(shadow.used.load(Ordering::Relaxed));
-            candidates.push(crate::cardadmit::Candidate { key: *key, bytes: shadow.fallback.0, idle_ms });
+            held.0 += 1;
+            held.1 += shadow.fallback.0;
+            if moves_held() && crate::cardadmit::way(settings, &held_of(shadow, moves.get(key).copied().unwrap_or(0))) == Way::Move {
+                movers.push(candidate);
+            }
         }
-        (candidates, held)
+        (candidates, movers, held)
     };
     REASK[7].store(held.0, Ordering::Relaxed);
     REASK[8].store(held.1, Ordering::Relaxed);
@@ -736,11 +805,11 @@ pub(crate) fn card_reask() {
     if room == 0 {
         return;
     }
-    let picked = crate::cardadmit::pick(candidates, settings.retry_idle_ms, room);
-    if picked.is_empty() {
+    let (picked, to_move) = crate::cardadmit::pick_both(candidates, movers, settings.retry_idle_ms, room);
+    if picked.is_empty() && to_move.is_empty() {
         return;
     }
-    let gone: Vec<((u64, usize), Arc<Shadow>)> = {
+    let (gone, moved): (Vec<((u64, usize), Arc<Shadow>)>, Vec<((u64, usize), Arc<Shadow>)>) = {
         // Taking the map for writing makes what threads remember of it stale ([`found`]): from
         // here none hands out a copy this lets go.
         let mut state = buffers();
@@ -755,18 +824,71 @@ pub(crate) fn card_reask() {
                 entry.shadow.take().map(|s| (key, s))
             })
             .collect();
-        // Noted before the map is given back, so the ask that makes one again finds it.
-        let mut reasked = REASKED.lock().unwrap_or_else(|e| e.into_inner());
-        for (key, shadow) in &gone {
-            reasked.push((*key, shadow.fallback.0, now));
-            // Its turning down is counted again if the ask that makes it again turns it down:
-            // not twice in what the texture queue no longer keeps room for (`card_room_kept`).
-            let bytes = shadow.fallback.0;
-            let _ = CARD_REFUSED[0].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(1)));
-            let _ = CARD_REFUSED[1].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(bytes)));
+        // Held ones: checked again here, as `way` must say now what it said under the readers'
+        // lock (no shader write declared since, the moves not used up).
+        let moved: Vec<((u64, usize), Arc<Shadow>)> = to_move
+            .into_iter()
+            .filter_map(|key| {
+                let entry = state.map.get_mut(&key)?;
+                let n = moves.get(&key).copied().unwrap_or(0);
+                let still = entry
+                    .shadow
+                    .as_ref()
+                    .is_some_and(|s| turned_down_for_room(s) && crate::cardadmit::way(settings, &held_of(s, n)) == crate::cardadmit::Way::Move);
+                if !still {
+                    return None;
+                }
+                entry.shadow.take().map(|s| (key, s))
+            })
+            .collect();
+        // Taken over before the map is given back: a slot the pass over the heap looks at from
+        // here on is made again on the new copy (`HostHeap::shows_taken_over`).
+        if !moved.is_empty() {
+            use windows::core::Interface;
+            let mut taken = TAKEN_OVER.write().unwrap_or_else(|e| e.into_inner());
+            for (_, old) in &moved {
+                if !old.taken_over.swap(true, Ordering::Relaxed) {
+                    taken.insert(old.buffer.as_raw() as usize, old.clone());
+                }
+            }
+            TAKEN_OVER_N.store(taken.len() as u64, Ordering::Relaxed);
         }
-        gone
+        // Noted before the map is given back, so the ask that makes one again finds it.
+        {
+            let mut reasked = REASKED.lock().unwrap_or_else(|e| e.into_inner());
+            for (key, shadow) in gone.iter().chain(moved.iter()) {
+                reasked.push((*key, shadow.fallback.0, now));
+                // Its turning down is counted again if the ask that makes it again turns it down:
+                // not twice in what the texture queue no longer keeps room for (`card_room_kept`).
+                let bytes = shadow.fallback.0;
+                let _ = CARD_REFUSED[0].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(1)));
+                let _ = CARD_REFUSED[1].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(bytes)));
+            }
+        }
+        if !moved.is_empty() {
+            {
+                let mut from = MOVED_FROM.lock().unwrap_or_else(|e| e.into_inner());
+                for (key, old) in &moved {
+                    let chain = chained(&old.before_me.lock().unwrap_or_else(|e| e.into_inner()), old);
+                    from.push((*key, chain, now));
+                }
+            }
+            let mut counts = MOVES.lock().unwrap_or_else(|e| e.into_inner());
+            for (key, _) in &moved {
+                *counts.entry(*key).or_insert(0) += 1;
+            }
+        }
+        (gone, moved)
     };
+    if !moved.is_empty() {
+        let bytes: u64 = moved.iter().map(|(_, s)| s.fallback.0).sum();
+        REASK[9].fetch_add(moved.len() as u64, Ordering::Relaxed);
+        REASK[10].fetch_add(bytes, Ordering::Relaxed);
+        let n = moved.len();
+        crate::host::trail(|| format!("card copies: {n} turned-down copies a slot or a list held taken over to be made again ({} KiB)", bytes >> 10));
+        // Not retired: `TAKEN_OVER` holds them until nothing else does (`let_go_taken_over`).
+        drop(moved);
+    }
     if gone.is_empty() {
         return;
     }
@@ -904,7 +1026,8 @@ fn reask_line(settings: &crate::cardadmit::Settings, card: Option<&crate::cardad
          room now {} MB ({} MB held for copies let go and not made again); device-local copies {} MB of at most {} MB; copies of all kinds whose GPU-visible side is \
          in the PC's memory {} MB; turned down since the start: {} for room ({} MB), {} at the ceiling ({} MB), {} under pressure ({} MB); \
          asked again since the start: {} let go ({} MB), made again on the card {} ({} MB), in the PC's memory {} ({} MB), not asked for within {} s {}; \
-         turned down and held by a list or a slot now: {} ({} MB); under pressure since the start: {} looks held, {} shedding, \
+         turned down and held by a list or a slot now: {} ({} MB); moved while held (VICTORY_CARD_BUFFERS_ADAPTIVE_MOVE) since the start: \
+         {} ({} MB), their old copies let go once nothing showed them {} ({} MB); under pressure since the start: {} looks held, {} shedding, \
          {} copies let go from the card ({} MB)",
         pressure.name(),
         card.map_or(0, |c| mb(c.used)),
@@ -931,6 +1054,10 @@ fn reask_line(settings: &crate::cardadmit::Settings, card: Option<&crate::cardad
         r[6],
         r[7],
         mb(r[8]),
+        r[9],
+        mb(r[10]),
+        r[11],
+        mb(r[12]),
         DEMOTED[2].load(Ordering::Relaxed),
         DEMOTED[3].load(Ordering::Relaxed),
         DEMOTED[0].load(Ordering::Relaxed),
@@ -6459,7 +6586,7 @@ impl Shadow {
     /// go, and forwarding to one no slot shows would put it in this list
     /// too, so that one in use every frame would keep it for good.
     fn forward(&self, address: u64, len: u64, f: impl Fn(&Arc<Shadow>, u64, u64)) {
-        if !grow() {
+        if !takeovers() {
             return;
         }
         let before: Vec<Arc<Shadow>> = {
@@ -9714,6 +9841,9 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
     if entry.shadow.is_none() {
         // Let go by `card_reask` to be asked again: this is the ask.
         let reasked = if adaptive().is_some() { reasked_made(key) } else { None };
+        // Moved while held by `card_reask`: the old copy, which slots may still show, is brought
+        // up to date through this one until they are made again (`Shadow::forward`).
+        let moved = if moves_held() { moved_from(key) } else { None };
         let len = entry.end - key.0;
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
         // Shaders write some buffers (unordered access), so not upload memory.
@@ -9727,12 +9857,14 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
         // title's 32-bit graphics heap in place, big or not.
         if let Some(placed) = crate::port::place_for(key.0, len, false) {
             let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
+            follows(&shadow, moved);
             remember_placed(&shadow);
             entry.shadow = Some(shadow);
             return BufferHit::Found(entry.shadow.clone());
         }
         if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
             let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
+            follows(&shadow, moved);
             remember_placed(&shadow);
             entry.shadow = Some(shadow);
             return BufferHit::Found(entry.shadow.clone());
@@ -9757,6 +9889,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
             let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
             shadow.mapped = true;
             *shadow.wc.get_mut() = 2;
+            follows(&shadow, moved);
             entry.shadow = Some(Arc::new(shadow));
             return BufferHit::Found(entry.shadow.clone());
         }
@@ -9768,6 +9901,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
             && let Some(placed) = crate::inplace::place_fallback(key.0, len, false)
         {
             let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
+            follows(&shadow, moved);
             remember_placed(&shadow);
             entry.shadow = Some(shadow);
             return BufferHit::Found(entry.shadow.clone());
@@ -9811,6 +9945,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
         }
         let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
         shadow.card = card;
+        follows(&shadow, moved);
         if crate::residency::class_of(&shadow.buffer) != crate::residency::HeapClass::DeviceLocal {
             shadow.fallback = (size, admission.err().unwrap_or(crate::residency::Fallback::AllocationFailed));
             crate::residency::fallback_add(shadow.fallback.0, shadow.fallback.1);
@@ -10041,7 +10176,7 @@ pub(crate) static GROWN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Whether `buffer` is a window's that a longer window took the place of.
 pub(crate) fn taken_over(buffer: &ID3D12Resource) -> bool {
     use windows::core::Interface;
-    grow()
+    takeovers()
         && TAKEN_OVER_N.load(Ordering::Relaxed) > 0
         && TAKEN_OVER.read().unwrap_or_else(|e| e.into_inner()).contains_key(&(buffer.as_raw() as usize))
 }
@@ -10095,8 +10230,14 @@ fn let_go_taken_over() {
         gone
     };
     for shadow in gone {
-        LET_GO[0].fetch_add(1, Ordering::Relaxed);
-        LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
+        if shadow.window {
+            LET_GO[0].fetch_add(1, Ordering::Relaxed);
+            LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
+        } else {
+            // A title buffer's copy [`card_reask`] moved while held.
+            REASK[11].fetch_add(1, Ordering::Relaxed);
+            REASK[12].fetch_add(shadow.fallback.0, Ordering::Relaxed);
+        }
         crate::host::retire(shadow);
     }
 }

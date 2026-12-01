@@ -23,6 +23,9 @@
 //!   Under sustained pressure the coldest card copies may go back to the PC ([`Pressure::Shed`]).
 //! - [`pick`]: copies that were turned down, and that nothing holds now, are let go a few at a
 //!   time while the card has room for them. The next ask makes them again, through [`admit`].
+//! - [`way`], [`pick_both`]: with `VICTORY_CARD_BUFFERS_ADAPTIVE_MOVE=1`, turned-down copies a
+//!   descriptor slot or a list holds are moved as well: taken over, as `grow` takes over windows,
+//!   and kept until nothing shows them, while the next ask makes the new copy.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 /// One MiB.
@@ -62,6 +65,10 @@ pub(crate) struct Settings {
     /// Whether what today's rule admits is admitted too ([`Card::floor_line`], [`Card::floor_most`];
     /// `VICTORY_CARD_BUFFERS_ADAPTIVE_FLOOR=0`: the line alone).
     pub floor: bool,
+    /// Whether turned-down copies that a descriptor slot or a list holds are moved too
+    /// (`VICTORY_CARD_BUFFERS_ADAPTIVE_MOVE=1`; off by default): taken over as `grow` takes over
+    /// windows, the old copy kept until no slot shows it ([`way`]).
+    pub move_held: bool,
 }
 
 impl Default for Settings {
@@ -77,6 +84,7 @@ impl Default for Settings {
             retry_idle_ms: 2_000,
             demote_bytes: 0,
             floor: true,
+            move_held: false,
         }
     }
 }
@@ -100,6 +108,7 @@ pub(crate) fn settings_from(get: impl Fn(&str) -> Option<String>) -> Option<Sett
         retry_idle_ms: num("VICTORY_CARD_BUFFERS_ADAPTIVE_RETRY_IDLE_MS").map_or(d.retry_idle_ms, |ms| ms.min(600_000)),
         demote_bytes: num("VICTORY_CARD_BUFFERS_ADAPTIVE_DEMOTE_MB").map_or(d.demote_bytes, |mb| mb.min(4096) * MIB),
         floor: get("VICTORY_CARD_BUFFERS_ADAPTIVE_FLOOR").is_none_or(|v| v.trim() != "0"),
+        move_held: get("VICTORY_CARD_BUFFERS_ADAPTIVE_MOVE").is_some_and(|v| v.trim() == "1"),
     })
 }
 
@@ -321,6 +330,65 @@ pub(crate) fn pick<K: Copy>(mut candidates: Vec<Candidate<K>>, idle_ms: u64, roo
         }
     }
     out
+}
+
+/// What holds a copy turned down for room, as `crate::shadow` sees it under the map's lock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Held {
+    /// Something besides the map holds the copy (`Arc`): a list not yet reset, a pass over the
+    /// heap that keeps its range; or its CPU side is held elsewhere.
+    pub by_lists: bool,
+    /// Something holds its GPU-visible buffer: a descriptor slot (`HostHeap::kept`).
+    pub by_slots: bool,
+    /// Shader writes declared on it wait to be copied back: title memory is older than the copy.
+    pub pending: bool,
+    /// Shaders were ever declared to write it.
+    pub written: bool,
+    /// How many times this buffer's copy was moved already ([`MOST_MOVES`]).
+    pub moves: u8,
+}
+
+/// The most times one title buffer's copy is moved while held: a copy moved and turned down
+/// again is not moved round and round.
+pub(crate) const MOST_MOVES: u8 = 2;
+
+/// What is done with a turned-down copy when the card has room ([`way`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Way {
+    /// Nothing holds it: let go, made again on the next ask ([`pick`]).
+    Reask,
+    /// Held by a slot or a list: taken over, kept until nothing shows it, made again on the next
+    /// ask ([`Settings::move_held`]).
+    Move,
+    /// Left where it is.
+    Stay,
+}
+
+/// What [`way`] does with a turned-down copy held as `h` says. Never one whose shader writes are
+/// not copied back yet (title memory would be older than it), and never moved if shaders ever
+/// wrote it: two copies alive at once may both be read, which is safe only while neither is
+/// written (the merge order of two copy backs is not argued here).
+pub(crate) fn way(s: &Settings, h: &Held) -> Way {
+    if h.pending {
+        return Way::Stay;
+    }
+    if !h.by_lists && !h.by_slots {
+        return Way::Reask;
+    }
+    if s.move_held && !h.written && h.moves < MOST_MOVES { Way::Move } else { Way::Stay }
+}
+
+/// [`pick`] for both ways in one pass and one `room`: the copies nothing holds first, those idle
+/// `idle_ms` or longer; then, in what is left, the held ones to move, whatever their idle time
+/// (a slot shows them, and the takeover keeps what it shows alive).
+pub(crate) fn pick_both<K: Copy + PartialEq>(reask: Vec<Candidate<K>>, moved: Vec<Candidate<K>>, idle_ms: u64, room: u64) -> (Vec<K>, Vec<K>) {
+    let bytes_of = |cands: &[Candidate<K>], keys: &[K]| -> u64 {
+        cands.iter().filter(|c| keys.contains(&c.key)).map(|c| c.bytes).sum()
+    };
+    let first = pick(reask.clone(), idle_ms, room);
+    let left = room.saturating_sub(bytes_of(&reask[..], &first[..]));
+    let then = pick(moved, 0, left);
+    (first, then)
 }
 
 #[cfg(test)]
@@ -578,5 +646,55 @@ mod tests {
         assert_eq!(pick(cands.clone(), 2_000, 400 * MIB), vec![2, 1]);
         assert!(pick(cands.clone(), 2_000, 0).is_empty());
         assert!(pick(Vec::<Candidate<u8>>::new(), 0, 1 << 40).is_empty());
+    }
+
+    #[test]
+    fn moving_held_copies_is_asked_for() {
+        assert!(!Settings::default().move_held);
+        let on = settings_from(env(&[("VICTORY_CARD_BUFFERS_ADAPTIVE", "1"), ("VICTORY_CARD_BUFFERS_ADAPTIVE_MOVE", "1")])).unwrap();
+        assert!(on.move_held);
+        assert_eq!(on, Settings { move_held: true, ..Settings::default() });
+        // Not without the switch itself.
+        assert_eq!(settings_from(env(&[("VICTORY_CARD_BUFFERS_ADAPTIVE_MOVE", "1")])), None);
+    }
+
+    #[test]
+    fn the_way_of_a_turned_down_copy() {
+        let off = Settings::default();
+        let on = Settings { move_held: true, ..Settings::default() };
+        let free = Held::default();
+        let slot = Held { by_slots: true, ..Held::default() };
+        let list = Held { by_lists: true, ..Held::default() };
+        // Nothing holds it: asked again, switch or not.
+        assert_eq!(way(&off, &free), Way::Reask);
+        assert_eq!(way(&on, &free), Way::Reask);
+        // Held: stays unless moving is asked for.
+        assert_eq!(way(&off, &slot), Way::Stay);
+        assert_eq!(way(&on, &slot), Way::Move);
+        assert_eq!(way(&on, &list), Way::Move);
+        // Shader writes waiting, or ever written: stays.
+        assert_eq!(way(&on, &Held { pending: true, ..free }), Way::Stay);
+        assert_eq!(way(&on, &Held { pending: true, ..slot }), Way::Stay);
+        assert_eq!(way(&on, &Held { written: true, ..slot }), Way::Stay);
+        // Written but held by nothing: asked again (title memory holds all it holds).
+        assert_eq!(way(&on, &Held { written: true, ..free }), Way::Reask);
+        // Moved enough already.
+        assert_eq!(way(&on, &Held { moves: MOST_MOVES - 1, ..slot }), Way::Move);
+        assert_eq!(way(&on, &Held { moves: MOST_MOVES, ..slot }), Way::Stay);
+    }
+
+    #[test]
+    fn pick_both_shares_one_room() {
+        let c = |key, mb, idle_ms| Candidate { key, bytes: mb * MIB, idle_ms };
+        let reask = vec![c(1, 100, 5_000), c(2, 50, 100)];
+        let moved = vec![c(3, 120, 0), c(4, 60, 30_000), c(5, 200, 10)];
+        // 1 is asked again (2 is not idle long enough); 4 then 3 are moved in the 250 left
+        // (idle time does not matter to moves, it orders them: 4, 5, 3); 5 (200) does not fit
+        // the 190 left after 4, 3 (120) does.
+        assert_eq!(pick_both(reask.clone(), moved.clone(), 2_000, 350 * MIB), (vec![1], vec![4, 3]));
+        // No room, nothing.
+        assert_eq!(pick_both(reask.clone(), moved.clone(), 2_000, 0), (vec![], vec![]));
+        // Room for the re-ask alone.
+        assert_eq!(pick_both(reask, moved, 2_000, 100 * MIB), (vec![1], vec![]));
     }
 }
