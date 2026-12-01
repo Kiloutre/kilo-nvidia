@@ -953,7 +953,15 @@ pub(super) fn take(
                 }
                 continue;
             }
-            scratch.0.moves.extend(copy_runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+            if let Some(fresh) = shadow.fresh() {
+                // Pages of the CPU side never written are read as the static
+                // zeros they hold, not faulted into memory (`VICTORY_ZERO_SKIP`).
+                for &(a, to, n) in copy_runs {
+                    crate::zeroskip::zero_source(fresh, from, a, memory.data + to as usize, n, &mut scratch.0.moves);
+                }
+            } else {
+                scratch.0.moves.extend(copy_runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+            }
         }
     }
     let chunk_plans = &scratch.0.chunk_plans;
@@ -962,6 +970,7 @@ pub(super) fn take(
         let (dirty_idx, start, end, rel_bytes) = chunk_plans[i];
         let (shadow, ranges) = &dirty[dirty_idx];
         let from = shadow.card_data() as usize;
+        let fresh = shadow.fresh();
         let to = memory.data + copies[dirty_idx].pairs.0 as usize + rel_bytes as usize;
         let mut to = to as *mut [u32; 2];
         // Without a CPU mirror: each short run read from title memory first.
@@ -985,7 +994,10 @@ pub(super) fn take(
                 // ranges) and inside the memory, which has room for every
                 // pair, a piece of work's behind the last one's.
                 unsafe {
-                    let word = ((from + offset) as *const u32).read_unaligned();
+                    let word = match fresh {
+                        Some(fresh) => crate::zeroskip::word(fresh, from, offset),
+                        None => ((from + offset) as *const u32).read_unaligned(),
+                    };
                     to.write([offset as u32, word]);
                     to = to.add(1);
                 }

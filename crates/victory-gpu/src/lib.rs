@@ -266,6 +266,9 @@ pub mod timeline;
 pub mod titlewrite;
 #[cfg(windows)]
 mod upload;
+/// Zero pages left out of fresh CPU sides (`VICTORY_ZERO_SKIP`).
+#[cfg(windows)]
+mod zeroskip;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod facewatch;
 #[cfg(windows)]

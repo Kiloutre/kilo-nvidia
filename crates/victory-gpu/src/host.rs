@@ -7351,6 +7351,15 @@ fn late_line(frames: f64) {
                     "copies in the card's memory with no CPU mirror (VICTORY_MIRROR_LAZY): without_mib of them alive;                      mirrors made late when shaders first may write a copy, in all"
                 );
             }
+            if crate::zeroskip::on() {
+                let z = &crate::zeroskip::STATS;
+                tracing::info!(
+                    "zero pages of title memory left out of fresh CPU mirrors (VICTORY_ZERO_SKIP=1), since the start: {} MB left out, {} MB written, {} pages left out after a look at them in memory",
+                    z[0].load(Ordering::Relaxed) >> 20,
+                    z[1].load(Ordering::Relaxed) >> 20,
+                    z[2].load(Ordering::Relaxed)
+                );
+            }
             let t: Vec<f64> = send::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
             tracing::info!(
                 "bytes of submissions' own sent up per frame (VICTORY_SEND_OWN): {:.1} MB in {:.0} runs, {:.0} words in scatters; {:.2} ms \

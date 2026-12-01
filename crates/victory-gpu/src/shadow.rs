@@ -170,11 +170,8 @@ pub(crate) struct Shadow {
 /// and the upload checker still need a D3D12 resource.
 enum CardCpu {
     Shared(ID3D12Resource),
-    /// `trim`: with `VICTORY_MIRROR_RESIDENT_MB`, the mirror's pages kept in
-    /// the working set are bounded ([`crate::mirrortrim`]); retired in `Drop`
-    /// before the memory goes.
-    Private { address: usize, size: u64, trim: Option<crate::mirrortrim::Registration> },
-    File { _storage: crate::fileback::MappedStorage, size: u64, trim: Option<crate::mirrortrim::Registration> },
+    Private { address: usize, size: u64, trim: Option<crate::mirrortrim::Registration>, fresh: Option<crate::zeroskip::Fresh> },
+    File { _storage: crate::fileback::MappedStorage, size: u64, trim: Option<crate::mirrortrim::Registration>, fresh: Option<crate::zeroskip::Fresh> },
     /// [`mirror_lazy`]: no mirror yet. `late` gets one when shaders may first write the copy
     /// ([`Shadow::mirror_now`]); until then what goes up to the card is read from title memory.
     Lazy { size: u64, late: std::sync::OnceLock<Box<CardCpu>> },
@@ -243,7 +240,9 @@ impl CardCpu {
                         let data = storage.as_mut_ptr();
                         FILE_CPU_BYTES.fetch_add(size, Ordering::Relaxed);
                         let trim = crate::mirrortrim::register(data as usize, size as usize, true);
-                        return Some((Self::File { _storage: storage, size, trim }, data));
+                        // A new view of a new file: every page reads as zero and none is in memory.
+                        let fresh = crate::zeroskip::on().then(|| crate::zeroskip::Fresh::new(size as usize));
+                        return Some((Self::File { _storage: storage, size, trim, fresh }, data));
                     }
                     Err(error) => {
                         static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -258,7 +257,9 @@ impl CardCpu {
             if !data.is_null() {
                 PRIVATE_CPU_BYTES.fetch_add(size, Ordering::Relaxed);
                 let trim = crate::mirrortrim::register(data as usize, size as usize, false);
-                return Some((Self::Private { address: data as usize, size, trim }, data.cast()));
+                // Fresh demand-zero pages, none in memory until written or read.
+                let fresh = crate::zeroskip::on().then(|| crate::zeroskip::Fresh::new(size as usize));
+                return Some((Self::Private { address: data as usize, size, trim, fresh }, data.cast()));
             }
         }
         let (buffer, data) = host()?.shared_buffer(size)?;
@@ -279,7 +280,7 @@ impl CardCpu {
             let data = storage.as_mut_ptr();
             FILE_CPU_BYTES.fetch_add(size, Ordering::Relaxed);
             let trim = crate::mirrortrim::register(data as usize, size as usize, true);
-            return Some((Self::File { _storage: storage, size, trim }, data));
+            return Some((Self::File { _storage: storage, size, trim, fresh: None }, data));
         }
         // SAFETY: fresh, zero-filled process pages owned until this mirror drops.
         let data = unsafe { VirtualAlloc(std::ptr::null(), usize::try_from(size).ok()?, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
@@ -288,7 +289,17 @@ impl CardCpu {
         }
         PRIVATE_CPU_BYTES.fetch_add(size, Ordering::Relaxed);
         let trim = crate::mirrortrim::register(data as usize, size as usize, false);
-        Some((Self::Private { address: data as usize, size, trim }, data.cast()))
+        Some((Self::Private { address: data as usize, size, trim, fresh: None }, data.cast()))
+    }
+
+    /// With `VICTORY_ZERO_SKIP=1`: which pages of this CPU side were ever
+    /// written ([`crate::zeroskip`]). Only the CPU's own memory (no shader
+    /// reads or writes it) made fresh has one.
+    fn fresh(&self) -> Option<&crate::zeroskip::Fresh> {
+        match self {
+            Self::Shared(_) | Self::Lazy { .. } => None,
+            Self::Private { fresh, .. } | Self::File { fresh, .. } => fresh.as_ref(),
+        }
     }
 }
 
@@ -7908,6 +7919,7 @@ impl Shadow {
                 // SAFETY: inside the mapping; only the submitting thread
                 // writes it.
                 let host = unsafe { std::slice::from_raw_parts_mut(self.data().add(at), n) };
+                self.fresh_touch(at, at + n);
                 let old = &before[at - from..at - from + n];
                 let read = |first: usize, title: &mut [u8]| crate::host::read_into((start + at + first) as *const u8, title);
                 let Some((first, n)) = back_piece(host, old, &mut title, &mut mask, &mut runs, read) else {
@@ -8326,6 +8338,8 @@ impl Shadow {
                     // copy's offsets, and these are in a declared range; the
                     // locks held above keep out what else writes them, and
                     // no two pages are the same.
+                    // (The page may be written below: no longer zero for sure.)
+                    self.fresh_touch(lo - self.start as usize, hi - self.start as usize);
                     let outcome = match unsafe { self.merge_page_under_writes(lo, hi - lo, held as *mut u8, &left) } {
                         Ok(Some((runs, bytes))) => PageMerge::Merged(runs, bytes),
                         Ok(None) => PageMerge::Unread,
@@ -9087,11 +9101,21 @@ impl Shadow {
                     // SAFETY: inside the mapping of the copy's CPU side, which
                     // nothing else reads or writes there: no shader's range
                     // holds it, and the parts of a refresh lie apart.
+                    let fresh = self.fresh();
+                    if fresh.is_some_and(|f| f.untouched((at - start) / KERNEL_PAGE) && f.untouched((next - 1 - start) / KERNEL_PAGE))
+                        && title.iter().all(|&b| b == 0)
+                    {
+                        // A page never written reads as these zeros: not read, not written.
+                        echo_same += (next - at) as u64;
+                        at = next;
+                        continue;
+                    }
                     let held = unsafe { std::slice::from_raw_parts_mut(self.data().add(at - start), next - at) };
                     if title == held {
                         echo_same += (next - at) as u64;
                     } else {
                         echo_diff += (next - at) as u64;
+                        self.fresh_touch(at - start, next - start);
                         held.copy_from_slice(title);
                         let (lo, hi) = (at - start, next - start);
                         match dirty_runs.last_mut() {
@@ -9150,6 +9174,30 @@ impl Shadow {
                 // nothing else reads or writes there (the card copies from
                 // it): no shader's range holds it, and the parts of a
                 // refresh lie apart.
+                let fresh = if upcheck { None } else { self.fresh() };
+                if let Some(fresh) = fresh {
+                    // Zero pages of the title over pages never written: as
+                    // they are (and, sent whole, the sender reads zeros for them).
+                    // SAFETY: inside the CPU side's mapping, which only this refresh writes here.
+                    if whole {
+                        unsafe { crate::zeroskip::put(self.data(), fresh, at - start, title) };
+                        send_bytes += n as u64;
+                        send_runs += 1;
+                        send_total += n as u64;
+                        at += n;
+                        continue;
+                    }
+                    // Compared word by word below (which reads the CPU side,
+                    // and writes what differs): left alone only where every
+                    // page is one never written and the title's bytes are zero.
+                    if crate::zeroskip::untouched_zero(fresh, at - start, title) {
+                        send_unchanged += n as u64;
+                        send_total += n as u64;
+                        at += n;
+                        continue;
+                    }
+                    fresh.touch(at - start, at - start + n);
+                }
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data().add(at - start), n) };
                 let was = upcheck.then(|| held.to_vec());
                 if let Some(bits) = known_zero {
@@ -9331,6 +9379,9 @@ impl Shadow {
                 crate::host::copy_mapped(unsafe { self.data().add(a) }, (start + a) as *const u8, b - a, false);
                 crate::host::upcheck::note(self.id, a, &was, &self.card_held(a, b - a));
             });
+        } else if let Some(fresh) = self.fresh() {
+            // SAFETY: inside the CPU side's mapping (`from` and `to` are within the buffer).
+            unsafe { crate::zeroskip::copy(self.data(), fresh, from - start, from as *const u8, to - from) };
         } else {
             crate::host::copy_mapped(at, from as *const u8, to - from, false);
         }
@@ -9420,6 +9471,7 @@ impl Shadow {
             (self.start as usize + to).div_ceil(PAGE),
         );
         if self.card.is_some() {
+            self.fresh_touch(from, from + bytes.len());
             // No mirror ([`mirror_lazy`]): title memory, which the send reads, has them already.
             let data = self.data();
             if !data.is_null() {
@@ -9536,6 +9588,20 @@ impl Shadow {
                 "shader writes of a copy in the card's memory with no CPU mirror: not merged (VICTORY_MIRROR_LAZY)");
         }
         true
+    }
+
+    /// With `VICTORY_ZERO_SKIP=1`, of a copy whose CPU side is the CPU's own
+    /// fresh memory: which of its pages were ever written ([`crate::zeroskip`]).
+    pub(crate) fn fresh(&self) -> Option<&crate::zeroskip::Fresh> {
+        self.card.as_ref()?.staging.fresh()
+    }
+
+    /// Offsets `[from, to)` of the CPU side are about to be written by
+    /// something other than a refresh: their pages are no longer zero for sure.
+    fn fresh_touch(&self, from: usize, to: usize) {
+        if let Some(fresh) = self.fresh() {
+            fresh.touch(from, to);
+        }
     }
 
     /// Diagnostics: of a copy in the card's memory, what its CPU side holds
@@ -9716,6 +9782,7 @@ impl Shadow {
         // SAFETY: inside the mapping (checked above); only the submitting
         // thread writes it.
         let old = unsafe { std::slice::from_raw_parts_mut(self.data().add(at), gpu.len()) };
+        self.fresh_touch(at, at + gpu.len());
         let Some(first) = first_difference(gpu, old) else {
             return 0;
         };
@@ -9790,6 +9857,7 @@ impl Shadow {
         // does write it (the title's bytes put in under shader writes)
         // holds the lock held here.
         let held = unsafe { std::slice::from_raw_parts_mut(self.data().add(at), gpu.len()) };
+        self.fresh_touch(at, at + gpu.len());
         let Some(first) = first_difference(gpu, held) else {
             return 0;
         };
@@ -9961,6 +10029,7 @@ impl Shadow {
             // title's bytes are kept out by the lock; the caller's.
             // Where title memory is not mapped the CPU's side keeps what
             // the card wrote, as before.
+            self.fresh_touch(lo, hi);
             let merged =
                 unsafe { crate::land::piece(self.start as usize + lo, now as *const u8, self.data().add(lo), slice, true, notes, self) };
             self.walls_merged(hi - lo, merged as usize);
