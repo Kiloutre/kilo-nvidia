@@ -114,6 +114,7 @@ pub fn watch_stalls(progress: fn() -> u64, fallback: PathBuf) {
             return;
         }
     };
+    crate::threads::time_notices();
     tracing::info!(
         path = %path.display(),
         after_ms = settings.after.as_millis() as u64,

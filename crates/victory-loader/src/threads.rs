@@ -258,8 +258,9 @@ unsafe extern "system" fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void)
     if EXITING.load(Ordering::SeqCst) {
         return; // our exit watchdog, or threads ending with the process
     }
-    // Timed from here, the image list's lock included (stall study).
-    let _timed = Timed::begin(reason);
+    // Timed from here, the image list's lock included (stall study; only
+    // while the stall sampler is on).
+    let _timed = TIME_NOTICES.load(Ordering::Relaxed).then(|| Timed::begin(reason));
     // A snapshot: title code may map and attach another DLL from here.
     let notify: Vec<_> = images()
         .iter()
@@ -304,6 +305,12 @@ static IN_NOTICE: [[AtomicU64; 2]; NOTICE_SLOTS] = [const { [AtomicU64::new(0), 
 /// longest's `thread id << 8 | reason` and end (ms since the epoch).
 static NOTICE_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 const SLOW_NOTICE_MS: u64 = 50;
+/// Set by the stall sampler when it starts: off, a notice is not timed.
+static TIME_NOTICES: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn time_notices() {
+    TIME_NOTICES.store(true, Ordering::Relaxed);
+}
 
 fn epoch_ms() -> u64 {
     std::time::SystemTime::now()
@@ -560,6 +567,7 @@ mod tests {
         use windows_sys::Win32::System::Threading::GetCurrentThreadId;
         // SAFETY: no arguments.
         let id = unsafe { GetCurrentThreadId() };
+        super::time_notices();
         let before = super::notices().count;
         let timed = super::Timed::begin(super::DLL_THREAD_DETACH);
         std::thread::sleep(Duration::from_millis(60));
