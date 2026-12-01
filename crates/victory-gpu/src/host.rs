@@ -931,6 +931,8 @@ fn sweep() {
     // (Every sweep: the send memory in use lately, which its trim keeps.)
     send::tick();
     bulk::trim();
+    // (Every sweep: this thread's mimalloc heap collected with `VICTORY_MI_PURGE_MS`.)
+    crate::mipurge::tick();
     let pressured = crate::residency::pressured();
     if pressured {
         if idle_reclaim() {
@@ -1648,6 +1650,8 @@ fn say_separation_switches() {
 }
 
 fn create() -> anyhow::Result<Host> {
+    // mimalloc's purge delay, if `VICTORY_MI_PURGE_MS` sets one, before the frames allocate.
+    crate::mipurge::apply();
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer only in builds with diagnostics.
