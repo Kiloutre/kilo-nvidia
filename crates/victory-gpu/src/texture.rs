@@ -795,11 +795,52 @@ fn waited<T>(slot: usize, f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// Bytes the threads' read buffers ([`READ`]) hold now: each keeps the room of the largest
+/// texture its thread read, in our Rust heap, for the thread's life
+/// unless [`read_keep`] says otherwise. Their bytes are title texture bytes as last read, so a
+/// page census finds them neither zero nor (once the title moved on) equal to a title page.
+pub(crate) static READ_HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A thread's read buffer, its room counted in [`READ_HELD`].
+struct ReadRoom(Vec<u8>);
+
+impl ReadRoom {
+    /// Sets the buffer to `v`, counting the change of room.
+    fn set(&mut self, v: Vec<u8>) {
+        let was = self.0.capacity() as u64;
+        self.0 = v;
+        READ_HELD.fetch_add(self.0.capacity() as u64, std::sync::atomic::Ordering::Relaxed);
+        READ_HELD.fetch_sub(was, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Drop for ReadRoom {
+    fn drop(&mut self) {
+        READ_HELD.fetch_sub(self.0.capacity() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 thread_local! {
     /// Room to read a texture's memory into: one buffer per submitting
     /// thread. Each texture kept its own, a second copy in memory of every
     /// write-watched or partly mapped texture ever sampled, for the run.
-    static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static READ: std::cell::RefCell<ReadRoom> = const { std::cell::RefCell::new(ReadRoom(Vec::new())) };
+}
+
+/// The most room a thread's read buffer keeps between reads
+/// (`VICTORY_TEXTURE_READ_KEEP_MB=<MiB>`; unset: all of it, as before). A
+/// read of a larger texture makes the room anew, zeroed, and lets it go
+/// after (`texback`'s tiling scratch keeps 4 MiB this way).
+fn read_keep() -> Option<usize> {
+    static KEEP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    crate::live_once!("VICTORY_TEXTURE_READ_KEEP_MB", KEEP, |live| {
+        crate::live::var(&live, "VICTORY_TEXTURE_READ_KEEP_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).map(|mb| mb << 20)
+    })
+}
+
+/// Whether a read buffer of `room` bytes is let go after a read, keeping at most `keep`.
+fn lets_go(room: usize, keep: Option<usize>) -> bool {
+    keep.is_some_and(|keep| room > keep)
 }
 
 /// Calls `f` with `size` bytes of this thread's read buffer (their
@@ -807,10 +848,18 @@ thread_local! {
 fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
     READ.with(|read| {
         let mut read = read.borrow_mut();
-        if read.len() < size {
-            read.resize(size, 0);
+        if read.0.len() < size {
+            let was = read.0.capacity();
+            // Exactly the room asked: amortized growth could double it past the keep.
+            read.0.reserve_exact(size - read.0.len());
+            read.0.resize(size, 0);
+            READ_HELD.fetch_add((read.0.capacity() - was) as u64, std::sync::atomic::Ordering::Relaxed);
         }
-        f(&mut read[..size])
+        let out = f(&mut read.0[..size]);
+        if lets_go(read.0.capacity(), read_keep()) {
+            read.set(Vec::new());
+        }
+        out
     })
 }
 
@@ -2117,6 +2166,41 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
 /// (`format=65`, 2048x2048), where only the Bink signal held the gate.
 fn movie_alpha_plane_format(format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> bool {
     format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_A8_UNORM
+}
+
+#[cfg(test)]
+mod read_room_tests {
+    use super::{READ_HELD, lets_go, with_read};
+    use std::sync::atomic::Ordering::Relaxed;
+
+    #[test]
+    fn rooms_over_the_keep_are_let_go_and_none_without_one() {
+        assert!(!lets_go(64 << 20, None), "unset: kept, as before");
+        assert!(!lets_go(4 << 20, Some(4 << 20)));
+        assert!(lets_go((4 << 20) + 1, Some(4 << 20)));
+        assert!(lets_go(1, Some(0)));
+    }
+
+    /// A thread's room counts while the thread lives and not after. Other tests read meanwhile:
+    /// only "at least this room" is asked, and that the count never goes below zero.
+    #[test]
+    fn a_threads_room_is_counted_while_it_lives() {
+        let size = 24 << 20;
+        std::thread::spawn(move || {
+            with_read(size, |bytes| {
+                assert_eq!(bytes.len(), size);
+                bytes[size - 1] = 7;
+            });
+            // Kept (no `VICTORY_TEXTURE_READ_KEEP_MB` under 24 in tests) or let go: either way the
+            // count agrees with this thread's room.
+            let held = READ_HELD.load(Relaxed);
+            assert!(held < u64::MAX / 2, "{held}");
+            with_read(16, |bytes| assert_eq!(bytes.len(), 16));
+        })
+        .join()
+        .unwrap();
+        assert!(READ_HELD.load(Relaxed) < u64::MAX / 2, "the thread's end gave its room back");
+    }
 }
 
 #[cfg(test)]
