@@ -1418,9 +1418,11 @@ fn second_side_in_system_memory(on_card: bool, card_all: bool, one_side: bool, s
     !on_card && card_all && !one_side && size < 1 << 30
 }
 
-/// Whether a refresh of a title buffer's copy with two sides leaves title zeros unwritten where
-/// both sides still hold the zeros they were made with (`VICTORY_COPY_SKIP_ZERO=1`; off by
-/// default; read when a copy is made, and by the refreshes of the copies made with it).
+/// Whether a refresh of a title buffer's copy, or of a window of memory outside buffers, with two
+/// sides leaves title zeros unwritten where both sides still hold the zeros they were made with
+/// (`VICTORY_COPY_SKIP_ZERO=1`; off by default; read when a copy is made, and by the refreshes of
+/// the copies made with it). Windows only while they do not grow ([`grow`]: a longer window's
+/// refreshes are forwarded to the shorter ones it took the place of); ray-tracing arenas never.
 ///
 /// The page census of 2026-12-01 found 1,618 of the CPU mirrors' 2,786 resident MiB all zero.
 /// A mirror page is in memory only once something touched it, and [`Shadow::copy`] and
@@ -11284,6 +11286,14 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.card = card;
+    // Both sides were just made, as zeros, as a title buffer's are (`buffer_sides`: a fresh
+    // temporary file, private pages or a shared buffer beside a `uav_buffer` on the card, or a
+    // shared buffer with `VICTORY_WINDOWS_OWN`). Not with growing windows ([`skip_zero`]).
+    if shadow.card.is_some() && skip_zero() && !grow() {
+        let bits = zero_bits(len as usize);
+        ZERO_SKIP[1].fetch_add(zero_bit_bytes(&bits), Ordering::Relaxed);
+        shadow.zero_known = Some(bits);
+    }
     if let Some(admission) = admission
         && crate::residency::class_of(&shadow.buffer) != crate::residency::HeapClass::DeviceLocal
     {
