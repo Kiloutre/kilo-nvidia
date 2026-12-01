@@ -214,6 +214,17 @@ pub(crate) fn mirror_lazy() -> bool {
     })
 }
 
+/// Tests: what [`MIRROR_PUBLISHED`] runs.
+#[cfg(test)]
+type MirrorHook = Box<dyn FnOnce(&Shadow)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: run once by [`Shadow::mirror_now`] on its thread, right after it publishes the
+    /// mirror, as a refresh that finds the mirror then would run.
+    static MIRROR_PUBLISHED: std::cell::RefCell<Option<MirrorHook>> = const { std::cell::RefCell::new(None) };
+}
+
 pub(crate) static PRIVATE_CPU_BYTES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static FILE_CPU_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Bytes of copies with two sides whose GPU-visible side is system memory all
@@ -9316,6 +9327,23 @@ impl Shadow {
         to - from
     }
 
+    /// With [`skip_zero`] (`on`), when the copy is made: all its 4 KiB blocks, known zero on both
+    /// sides as made. Only for a copy with two sides that has its CPU mirror: one with none yet
+    /// ([`mirror_lazy`]) has no mirror pages a refresh could leave untouched, and its late mirror
+    /// is filled from title memory ([`Shadow::mirror_now`]), not made as zeros.
+    fn zero_known_as_made(&self, on: bool) -> Option<Box<[AtomicU64]>> {
+        (on && self.card.is_some() && !self.mirrorless()).then(|| zero_bits(self.len as usize))
+    }
+
+    /// Sets [`Shadow::zero_known`] as [`Shadow::zero_known_as_made`] says, for a copy just made
+    /// (title buffers and windows alike), and counts its blocks on the memory line.
+    fn know_zeros_as_made(&mut self) {
+        self.zero_known = self.zero_known_as_made(skip_zero());
+        if let Some(bits) = &self.zero_known {
+            ZERO_SKIP[1].fetch_add(zero_bit_bytes(bits), Ordering::Relaxed);
+        }
+    }
+
     /// With [`skip_zero`]: the bits of the 4 KiB blocks both sides still hold as zeros, while a
     /// refresh may leave title zeros unwritten there. Not once shaders were declared to write the
     /// copy, nor while they store in it undeclared ([`Shadow::keep_stores`]): the card's side may
@@ -9621,7 +9649,18 @@ impl Shadow {
         if late.set(Box::new(cpu)).is_err() {
             unreachable!("a late mirror is made once, under the copy's lock");
         }
+        // No block is known zero once the mirror holds title bytes, and that must be so before a
+        // refresh can find the mirror: a whole-range refresh takes this lock only while the copy
+        // has no mirror, so one that finds it published does not wait for the `card_changed`
+        // below, and with bits still set it would leave the title's newer zeros unwritten over
+        // the bytes just put in, which then go up whole. (Copies made with no mirror get no bits,
+        // [`Shadow::zero_known_as_made`]; this holds whatever made the bits.)
+        self.unzero(0, self.len as usize);
         self.data.store(data, Ordering::Release);
+        #[cfg(test)]
+        if let Some(hook) = MIRROR_PUBLISHED.with_borrow_mut(Option::take) {
+            hook(self);
+        }
         LAZY_CPU[0].fetch_sub(*size, Ordering::Relaxed);
         LAZY_CPU[1].fetch_add(1, Ordering::Relaxed);
         LAZY_CPU[2].fetch_add(*size, Ordering::Relaxed);
@@ -10015,6 +10054,12 @@ impl Shadow {
     /// A copy in the card's memory of title memory `[start, start + len)` with no CPU mirror
     /// yet ([`mirror_lazy`]), as [`Shadow::unbacked`] makes them: never let go.
     pub(crate) fn unbacked_lazy(start: u64, len: u64) -> Arc<Shadow> {
+        Self::unbacked_lazy_with(start, len, false)
+    }
+
+    /// [`Shadow::unbacked_lazy`]; with `zero_known`, all its blocks known zero as by
+    /// [`skip_zero`], whatever [`Shadow::zero_known_as_made`] would say.
+    pub(crate) fn unbacked_lazy_with(start: u64, len: u64, zero_known: bool) -> Arc<Shadow> {
         // SAFETY: an interface pointer nothing calls.
         let none = || unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
         let size = len.next_multiple_of(PIECE as u64);
@@ -10031,6 +10076,11 @@ impl Shadow {
             size,
             arena: Arena::No,
         });
+        if zero_known {
+            let bits = zero_bits(len as usize);
+            ZERO_SKIP[1].fetch_add(zero_bit_bytes(&bits), Ordering::Relaxed);
+            shadow.zero_known = Some(bits);
+        }
         let shadow = Arc::new(shadow);
         std::mem::forget(shadow.clone());
         shadow
@@ -11130,13 +11180,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
         follows(&shadow, moved);
         // Both sides were just made, as zeros (a committed buffer, a pool's piece zeroed before
         // it is handed out, a fresh temporary file or private pages).
-        // (Not with `VICTORY_MIRROR_LAZY`: a copy with no mirror is sent from title memory, so
-        // its card side does not stay as made.)
-        if shadow.card.is_some() && !shadow.mirrorless() && skip_zero() {
-            let bits = zero_bits(len as usize);
-            ZERO_SKIP[1].fetch_add(zero_bit_bytes(&bits), Ordering::Relaxed);
-            shadow.zero_known = Some(bits);
-        }
+        shadow.know_zeros_as_made();
         if crate::residency::class_of(&shadow.buffer) != crate::residency::HeapClass::DeviceLocal {
             shadow.fallback = (size, admission.err().unwrap_or(crate::residency::Fallback::AllocationFailed));
             crate::residency::fallback_add(shadow.fallback.0, shadow.fallback.1);
@@ -11723,11 +11767,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // shared buffer with `VICTORY_WINDOWS_OWN`). A grown window too ([`grown`]): it is made here,
     // new, and nothing copies the shorter window's sides into it; what the shorter one holds
     // reaches it only through title memory (copy back, then refresh), as any title byte does.
-    if shadow.card.is_some() && !shadow.mirrorless() && skip_zero() {
-        let bits = zero_bits(len as usize);
-        ZERO_SKIP[1].fetch_add(zero_bit_bytes(&bits), Ordering::Relaxed);
-        shadow.zero_known = Some(bits);
-    }
+    shadow.know_zeros_as_made();
     if let Some(admission) = admission
         && crate::residency::class_of(&shadow.buffer) != crate::residency::HeapClass::DeviceLocal
     {
@@ -13872,5 +13912,53 @@ mod lazy_tests {
                 }
             }
         }
+    }
+
+    /// `VICTORY_COPY_SKIP_ZERO` with `VICTORY_MIRROR_LAZY`: a copy made with no mirror gets no
+    /// blocks known zero; one with its mirror gets them all; one-sided copies or the switch off,
+    /// none.
+    #[test]
+    fn no_zeros_are_known_as_made_for_a_copy_with_no_mirror() {
+        let (_room, t) = title(PIECE, 0);
+        let lazy = Shadow::unbacked_lazy(t as u64, PIECE as u64);
+        assert!(lazy.zero_known_as_made(true).is_none());
+        let mut mirror = vec![0u8; PIECE];
+        let two = Shadow::unbacked(t as u64, mirror.as_mut_ptr(), PIECE as u64, true);
+        assert!(two.zero_known_as_made(true).is_some_and(|bits| super::zero_bit_bytes(&bits) == PIECE as u64));
+        assert!(two.zero_known_as_made(false).is_none());
+        let one = Shadow::unbacked(t as u64, mirror.as_mut_ptr(), PIECE as u64, false);
+        assert!(one.zero_known_as_made(true).is_none());
+    }
+
+    /// A copy with blocks known zero gets its late mirror, filled with the title's 0x77s; the
+    /// title then writes zeros, and a refresh finds the mirror the moment it is published (as a
+    /// whole-range refresh can: it takes the copy's lock only while there is no mirror). It must
+    /// copy the zeros over the 0x77s, which would else stay in the mirror and go up with its
+    /// whole send while title memory holds zeros. (Fails if the bits are cleared only after the
+    /// mirror is published.)
+    #[test]
+    fn a_late_mirror_has_no_known_zeros_once_a_refresh_can_find_it() {
+        const LEN: usize = 2 * PIECE + 3 * PAGE;
+        let (_room, t) = title(LEN, 0x77);
+        let copy = Shadow::unbacked_lazy_with(t as u64, LEN as u64, true);
+        let mut card = vec![0u8; LEN];
+        super::MIRROR_PUBLISHED.with_borrow_mut(|hook| {
+            *hook = Some(Box::new(move |c: &Shadow| {
+                // SAFETY: the test's title memory.
+                unsafe { std::ptr::write_bytes(t as *mut u8, 0, LEN) };
+                c.copy(t, t + LEN);
+            }));
+        });
+        copy.mirror_now();
+        assert!(super::MIRROR_PUBLISHED.with_borrow(Option::is_none), "the hook ran");
+        assert!(copy.has_late_mirror());
+        assert!(read(copy.card_data() as usize, LEN).iter().all(|&b| b == 0), "the mirror holds the title's zeros");
+        send(&copy, &mut card);
+        assert!(card.iter().all(|&b| b == 0), "the card's side holds the title's zeros");
+        // From here on as a copy with its mirror from the start: no block is known zero.
+        write(t + PAGE, &[9; 64]);
+        refresh(&copy, t, t + LEN);
+        send(&copy, &mut card);
+        assert!(card == read(t, LEN));
     }
 }
