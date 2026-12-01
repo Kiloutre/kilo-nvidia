@@ -162,8 +162,11 @@ pub(crate) struct Shadow {
 /// and the upload checker still need a D3D12 resource.
 enum CardCpu {
     Shared(ID3D12Resource),
-    Private { address: usize, size: u64 },
-    File { _storage: crate::fileback::MappedStorage, size: u64 },
+    /// `trim`: with `VICTORY_MIRROR_RESIDENT_MB`, the mirror's pages kept in
+    /// the working set are bounded ([`crate::mirrortrim`]); retired in `Drop`
+    /// before the memory goes.
+    Private { address: usize, size: u64, trim: Option<crate::mirrortrim::Registration> },
+    File { _storage: crate::fileback::MappedStorage, size: u64, trim: Option<crate::mirrortrim::Registration> },
 }
 
 pub(crate) static PRIVATE_CPU_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -192,7 +195,8 @@ impl CardCpu {
                     Ok(mut storage) => {
                         let data = storage.as_mut_ptr();
                         FILE_CPU_BYTES.fetch_add(size, Ordering::Relaxed);
-                        return Some((Self::File { _storage: storage, size }, data));
+                        let trim = crate::mirrortrim::register(data as usize, size as usize, true);
+                        return Some((Self::File { _storage: storage, size, trim }, data));
                     }
                     Err(error) => {
                         static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -206,7 +210,8 @@ impl CardCpu {
             let data = unsafe { VirtualAlloc(std::ptr::null(), usize::try_from(size).ok()?, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
             if !data.is_null() {
                 PRIVATE_CPU_BYTES.fetch_add(size, Ordering::Relaxed);
-                return Some((Self::Private { address: data as usize, size }, data.cast()));
+                let trim = crate::mirrortrim::register(data as usize, size as usize, false);
+                return Some((Self::Private { address: data as usize, size, trim }, data.cast()));
             }
         }
         let (buffer, data) = host()?.shared_buffer(size)?;
@@ -220,7 +225,12 @@ impl CardCpu {
 
 impl Drop for CardCpu {
     fn drop(&mut self) {
-        if let Self::Private { address, size } = self {
+        // The trimming thread lets go of the memory before it is freed or
+        // unmapped (the view after this body, with `_storage`).
+        if let Self::Private { trim, .. } | Self::File { trim, .. } = self {
+            drop(trim.take());
+        }
+        if let Self::Private { address, size, .. } = self {
             use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
             // SAFETY: the base of this mirror's VirtualAlloc reservation, released once.
             unsafe { VirtualFree(*address as *mut _, 0, MEM_RELEASE) };
