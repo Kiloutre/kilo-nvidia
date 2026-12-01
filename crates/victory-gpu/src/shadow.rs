@@ -532,6 +532,91 @@ static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// go (`Drop for Shadow`); weighed by [`adaptive`]'s ceiling.
 static CARD_VRAM_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// Copies alive whose GPU-visible side is the PC's memory (the placement ledger's, `Shadow::fallback`),
+/// as (count, bytes), by path: `[title buffer with a CPU mirror ([`card_all`]'s second side), title
+/// buffer with one side, window with one side, window with a CPU mirror (`VICTORY_WINDOWS_OWN`)]`;
+/// and by why: `[the budget line, the path's cap, anything else]`. The ledger alone does not say
+/// which path's cap or line keeps them there, and `VICTORY_CARD_BUFFERS_MB=4096` (run
+/// 20261201-083113-nb-X-cardbuf4096) moved nothing: [`sides_line`] says which it is.
+static SYS_SIDES: [[[AtomicU64; 2]; 3]; 4] = [const { [const { [const { AtomicU64::new(0) }; 2] }; 3] }; 4];
+
+/// [`SYS_SIDES`]: a copy of `bytes` with a system-memory GPU side, of a window or a title buffer,
+/// with a CPU mirror or not, turned away from the card for `why`, comes (`add`) or goes.
+fn sys_side(window: bool, mirrored: bool, bytes: u64, why: crate::residency::Fallback, add: bool) {
+    use crate::residency::Fallback;
+    if bytes == 0 {
+        return;
+    }
+    let path = match (window, mirrored) {
+        (false, true) => 0,
+        (false, false) => 1,
+        (true, false) => 2,
+        (true, true) => 3,
+    };
+    let why = match why {
+        Fallback::Budget => 0,
+        Fallback::Cap => 1,
+        _ => 2,
+    };
+    let [count, total] = &SYS_SIDES[path][why];
+    if add {
+        count.fetch_add(1, Ordering::Relaxed);
+        total.fetch_add(bytes, Ordering::Relaxed);
+    } else {
+        let _ = count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(1)));
+        let _ = total.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(bytes)));
+    }
+}
+
+/// For the memory line ([`crate::host`], every 5 s at info, so the bench's logs have it): where the
+/// GPU sides of the copies are, by path, each against the cap that bounds it, and the copies whose
+/// GPU side is the PC's memory by path and by why. Which number fills up first is the gate:
+/// `VICTORY_CARD_BUFFERS_MB` bounds only the title buffers' first number, `VICTORY_CARD_WINDOWS_MB`
+/// the windows', `VICTORY_MEMORY_CARD_MB` the arenas'.
+pub(crate) fn sides_line() -> String {
+    let mb = |v: u64| v >> 20;
+    let load = |a: &AtomicU64| a.load(Ordering::Relaxed);
+    let mut by_path = String::new();
+    for (i, name) in ["title buffers with a CPU mirror (CARD_ALL)", "title buffers with one side", "windows with one side", "windows with a CPU mirror"]
+        .iter()
+        .enumerate()
+    {
+        let row = &SYS_SIDES[i];
+        let count: u64 = row.iter().map(|[c, _]| load(c)).sum();
+        let bytes: u64 = row.iter().map(|[_, b]| load(b)).sum();
+        by_path.push_str(&format!(
+            "{}{name} {count} ({} MB: budget line {} MB, cap {} MB, other {} MB)",
+            if i == 0 { "" } else { ", " },
+            mb(bytes),
+            mb(load(&row[0][1])),
+            mb(load(&row[1][1])),
+            mb(load(&row[2][1])),
+        ));
+    }
+    let (arena_card, arena_spilled, arena_most) = arena_bytes();
+    let all = load(&CARD_BYTES[0]);
+    let vram = load(&CARD_VRAM_BYTES);
+    format!(
+        "where the copies' GPU sides are: title buffers on the card {} MB, with CARD_ALL's system sides {} MB of a cap of {} MB \
+         (VICTORY_CARD_BUFFERS_MB); windows on the card {} MB of at most {} MB (VICTORY_CARD_WINDOWS_MB), windows turned away \
+         since the start {} ({} MB); windows in card memory the CPU maps {} MB of at most {} MB (VICTORY_WINDOWS_BAR_MB); \
+         ray-tracing arenas on the card {} MB of at most {} MB, in the PC's memory {} MB | copies whose GPU side is the PC's \
+         memory, alive: {by_path}",
+        mb(vram),
+        mb(all.saturating_sub(vram)),
+        mb(card_limits().1),
+        mb(load(&WINDOW_CARD_BYTES)),
+        mb(window_card_most()),
+        load(&WINDOW_ROOM_REFUSED[0]),
+        mb(load(&WINDOW_ROOM_REFUSED[1])),
+        mb(load(&WINDOW_MAPPED_BYTES)),
+        mb(window_mapped_most()),
+        mb(arena_card),
+        mb(arena_most),
+        mb(arena_spilled),
+    )
+}
+
 /// Card copies admitted by the card's room instead of the fixed cap
 /// (`VICTORY_CARD_BUFFERS_ADAPTIVE=1`; off by default, read at launch): [`crate::cardadmit`].
 fn adaptive() -> Option<&'static crate::cardadmit::Settings> {
@@ -5832,6 +5917,7 @@ impl Drop for Shadow {
             return;
         }
         crate::residency::fallback_freed(self.fallback.0, self.fallback.1);
+        sys_side(self.window, self.card.is_some(), self.fallback.0, self.fallback.1, false);
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
         if self.kept.get_mut().unwrap_or_else(|e| e.into_inner()).1 {
@@ -9954,6 +10040,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
         if crate::residency::class_of(&shadow.buffer) != crate::residency::HeapClass::DeviceLocal {
             shadow.fallback = (size, admission.err().unwrap_or(crate::residency::Fallback::AllocationFailed));
             crate::residency::fallback_add(shadow.fallback.0, shadow.fallback.1);
+            sys_side(false, shadow.card.is_some(), shadow.fallback.0, shadow.fallback.1, true);
         } else if shadow.card.is_some() {
             // Let go in `Drop for Shadow` under the same test.
             CARD_VRAM_BYTES.fetch_add(size, Ordering::Relaxed);
@@ -10529,6 +10616,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     {
         shadow.fallback = (len, admission.err().unwrap_or(crate::residency::Fallback::AllocationFailed));
         crate::residency::fallback_add(shadow.fallback.0, shadow.fallback.1);
+        sys_side(true, shadow.card.is_some(), shadow.fallback.0, shadow.fallback.1, true);
     }
     let shadow = Arc::new(shadow);
     if shadow.card.is_some() {

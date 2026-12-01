@@ -16671,6 +16671,8 @@ impl Meter {
                     per_frame(5),
                     per_frame(6) / 1e3
                 );
+                // Which cap or line keeps copies' GPU sides in the PC's memory, by path.
+                tracing::info!("{}", crate::shadow::sides_line());
             }
             {
                 // What the copies' memo of ranges taken whole saved
