@@ -1185,7 +1185,14 @@ mod tests {
         std::thread::spawn(move || Watch::new(settings, file, true, progress).run());
         std::thread::sleep(Duration::from_millis(900));
         FRAMES.store(2, std::sync::atomic::Ordering::Relaxed);
-        std::thread::sleep(Duration::from_millis(400));
+        // The ended block comes after the names, and the first naming after
+        // a build loads the test's PDB cold (once over 400 ms): wait for it.
+        let waited = Instant::now();
+        while !std::fs::read_to_string(&path).unwrap().contains("=== stall 1 ended:")
+            && waited.elapsed() < Duration::from_secs(15)
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
         stop_tx.send(()).unwrap();
         parked.join().unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
