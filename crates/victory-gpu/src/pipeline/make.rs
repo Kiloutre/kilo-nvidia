@@ -405,6 +405,13 @@ impl Pending {
         (self.screen || self.character || (self.graphics.is_some() && wait_all())) && screens_first()
     }
 
+    /// A pass over the screen proper, or a skinned draw that waits as one
+    /// ([`character_wait`]): not an ordinary draw that waits as one only for
+    /// [`wait_all`].
+    fn pass_proper(&self) -> bool {
+        self.screen || self.character || self.scene_input
+    }
+
     fn make(&self) {
         self.make_with(|driver_oom| {
             let began = Instant::now();
@@ -625,6 +632,20 @@ static CHARACTERS: AtomicU64 = AtomicU64::new(0);
 fn screen_early() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     crate::live_once!("VICTORY_SCREEN_EARLY", ON, |live| crate::live::var_os(&live, "VICTORY_SCREEN_EARLY").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_PIPELINE_PASSES_AHEAD=1`: passes over the screen proper go
+/// ahead of the ordinary draws [`wait_all`] puts in the same list. With
+/// every draw's pipeline in the screen list (one list, in the order asked),
+/// a pass over the screen asked for after a burst of new world draws waits
+/// behind all of them, one driver compile at a time under the memory
+/// guard's soft floor. One 1-target pass (format 10; screen pass or
+/// ordinary draw, the log did not say) held its frames 10 s, 10 s and 7.3 s
+/// (run 20261201-065805-nb-warm-default, 06:01:01) while some 580 pipelines
+/// were queued. Off by default (one list in the order asked, as before).
+fn passes_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::live_once!("VICTORY_PIPELINE_PASSES_AHEAD", ON, |live| crate::live::var_os(&live, "VICTORY_PIPELINE_PASSES_AHEAD").is_some_and(|v| v == "1"))
 }
 
 /// Pipelines queued and not made yet.
@@ -1329,6 +1350,10 @@ struct Queue {
     /// Requested passes over the screen: before all others, and the only ones
     /// [`SCREEN_WORKERS`] take.
     screen: VecDeque<Arc<Pending>>,
+    /// With [`passes_ahead`]: the passes over the screen proper (and the
+    /// skinned ones of [`character_wait`]), taken before [`Queue::screen`],
+    /// which [`wait_all`] fills with every draw's pipeline.
+    passes: VecDeque<Arc<Pending>>,
     early: VecDeque<Arc<Pending>>,
     /// Those of the early ones known to take long, and how many of them are
     /// being made ([`slow_limit`]).
@@ -1352,6 +1377,7 @@ impl Queue {
     const fn new() -> Self {
         Self {
             screen: VecDeque::new(),
+            passes: VecDeque::new(),
             early: VecDeque::new(),
             slow: VecDeque::new(),
             slow_now: 0,
@@ -1380,6 +1406,11 @@ impl Queue {
     }
 
     fn push_as(&mut self, p: &Arc<Pending>, priority: u8, slow: bool) -> Option<bool> {
+        self.push_with(p, priority, slow, passes_ahead())
+    }
+
+    /// As [`Queue::push_as`]; `ahead`: [`passes_ahead`].
+    fn push_with(&mut self, p: &Arc<Pending>, priority: u8, slow: bool, ahead: bool) -> Option<bool> {
         let prev = p.queue_state.load(Ordering::Relaxed);
         if prev >= priority {
             return None;
@@ -1391,10 +1422,10 @@ impl Queue {
         if p.screen && screens_first() && screen_early() {
             // In the screen list since its creation.
             if prev == NOT_QUEUED {
-                self.screen.push_back(p.clone());
+                self.screen_list(p, ahead).push_back(p.clone());
             }
         } else if priority == REQUESTED && p.waits_as_screen() {
-            self.screen.push_back(p.clone());
+            self.screen_list(p, ahead).push_back(p.clone());
         } else if priority == REQUESTED {
             self.requested.push_back(p.clone());
         } else if slow {
@@ -1406,6 +1437,12 @@ impl Queue {
             self.promotions_since_sweep += 1;
         }
         Some(prev == NOT_QUEUED)
+    }
+
+    /// The list a pipeline that waits as a pass over the screen goes in:
+    /// [`Queue::passes`] for a pass proper while [`passes_ahead`] is on.
+    fn screen_list(&mut self, p: &Pending, ahead: bool) -> &mut VecDeque<Arc<Pending>> {
+        if ahead && p.pass_proper() { &mut self.passes } else { &mut self.screen }
     }
 
     #[allow(dead_code)]
@@ -1435,7 +1472,7 @@ impl Queue {
             let at = list.iter().position(|p| p.graphics.is_some() && p.queue_state.load(Ordering::Relaxed) == EARLY)?;
             list.remove(at)
         };
-        let mut p = self.screen.pop_front();
+        let mut p = self.passes.pop_front().or_else(|| self.screen.pop_front());
         let mut unasked = false;
         if p.is_none() && !screens_only {
             if compute_first() && compute_ahead_places().is_none_or(|n| self.compute_now < n) {
@@ -2591,6 +2628,40 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
         assert!(queue.pop(true, 1).is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+    }
+
+    /// With every draw waiting as a pass over the screen (`wait_all`), the
+    /// passes proper go ahead of the ordinary draws asked before them when
+    /// `VICTORY_PIPELINE_PASSES_AHEAD` is on, and in the order asked when off.
+    #[test]
+    fn passes_proper_go_ahead_of_ordinary_draws_in_the_screen_list() {
+        let of = |screen| {
+            let mut p = Pending::new(Vec::new(), None);
+            p.screen = screen;
+            Arc::new(p)
+        };
+        let mut queue = Queue::new();
+        let (world, pass) = (of(false), of(true));
+        // `world` stands for an ordinary draw `wait_all` put in the screen list.
+        queue.screen.push_back(world.clone());
+        world.queue_state.store(REQUESTED, Ordering::Relaxed);
+        assert_eq!(queue.push_with(&pass, REQUESTED, false, true), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &pass), "the pass first");
+        assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &world));
+        // Off: the order asked.
+        let mut queue = Queue::new();
+        let (world, pass) = (of(false), of(true));
+        queue.screen.push_back(world.clone());
+        world.queue_state.store(REQUESTED, Ordering::Relaxed);
+        assert_eq!(queue.push_with(&pass, REQUESTED, false, false), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &world), "as asked");
+        assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &pass));
+        // An ordinary draw is never put in the passes' list.
+        let mut queue = Queue::new();
+        let plain = Arc::new(Pending::new(Vec::new(), None));
+        assert!(!plain.pass_proper());
+        let _ = queue.push_with(&plain, REQUESTED, false, true);
+        assert!(queue.passes.is_empty());
     }
 
     #[test]
