@@ -704,7 +704,7 @@ fn first_start_of_build() -> bool {
         return false;
     }
     let Some(home) = std::env::var_os("LOCALAPPDATA") else { return false };
-    let build: String = env!("VICTORY_BUILD").chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
+    let build: String = crate::build_name().chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
     let mark = std::path::Path::new(&home).join("victory").join("advisor-shown").join(build);
     if mark.exists() {
         return false;

@@ -15,6 +15,21 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+/// The build name (a release tag, tag-commits, or a commit), given by the
+/// executable at startup. Stamped there rather than here, so a commit relinks
+/// the executable instead of recompiling this crate.
+static BUILD_NAME: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// Sets the build name ([`build_name`]); the first call wins.
+pub fn set_build_name(name: &'static str) {
+    let _ = BUILD_NAME.set(name);
+}
+
+/// The build name the executable gave, or `unknown`.
+pub fn build_name() -> &'static str {
+    BUILD_NAME.get().copied().unwrap_or("unknown")
+}
+
 #[cfg(windows)]
 mod ahead;
 #[cfg(windows)]

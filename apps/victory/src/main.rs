@@ -605,6 +605,7 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    victory_gpu::set_build_name(env!("VICTORY_BUILD"));
     #[cfg(windows)]
     match_d3d12_core();
     #[cfg(windows)]
