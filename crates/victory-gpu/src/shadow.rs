@@ -593,6 +593,21 @@ pub(crate) fn sides_line() -> String {
             mb(load(&row[2][1])),
         ));
     }
+    if adaptive_windows().is_some() {
+        let w = |i: usize| load(&WINDOW_ADAPTIVE[i]);
+        by_path.push_str(&format!(
+            " | windows by the card's room (VICTORY_CARD_BUFFERS_ADAPTIVE), since the start: put on the card past today's rule {} \
+             ({} MB); turned down under its line {} ({} MB), at its ceiling {} ({} MB), under pressure {} ({} MB)",
+            w(6),
+            mb(w(7)),
+            w(0),
+            mb(w(3)),
+            w(1),
+            mb(w(4)),
+            w(2),
+            mb(w(5)),
+        ));
+    }
     let (arena_card, arena_spilled, arena_most) = arena_bytes();
     let all = load(&CARD_BYTES[0]);
     let vram = load(&CARD_VRAM_BYTES);
@@ -686,6 +701,42 @@ fn adaptive_verdict(settings: &crate::cardadmit::Settings, memory: Option<[u64; 
     let pressure = crate::cardadmit::Pressure::from_u8(ADAPTIVE_PRESSURE.load(Ordering::Relaxed));
     crate::cardadmit::admit(settings, adaptive_card(memory).as_ref(), pressure, size)
 }
+
+/// [`adaptive`] for windows of title memory outside buffers too ([`crate::cardadmit::Settings::windows`]).
+fn adaptive_windows() -> Option<&'static crate::cardadmit::Settings> {
+    adaptive().filter(|s| s.windows)
+}
+
+/// The card's numbers a window of title memory is weighed against with [`adaptive_windows`]: the
+/// same line as title buffers' copies, less the room the texture queue keeps for buffer copies not
+/// made yet ([`card_room_kept`], which [`window_line`] takes off too); its own device-local bytes
+/// ([`WINDOW_CARD_BYTES`]); and today's windows rule as the floor: [`window_line`], never past the
+/// texture line (`resource::card_copy_fits`), and [`window_card_most`]'s cap.
+fn adaptive_window_card(memory: Option<[u64; 4]>) -> Option<crate::cardadmit::Card> {
+    let [budget, ..] = memory?;
+    let mut c = adaptive_card(memory)?;
+    c.targets_kept = c.targets_kept.saturating_add(card_room_kept());
+    c.copies = WINDOW_CARD_BYTES.load(Ordering::Relaxed);
+    let room_line = crate::resource::room_line(budget);
+    c.floor_line = window_line(budget, window_card_percent(budget), c.targets_kept, room_line).min(room_line);
+    c.floor_most = window_card_most();
+    Some(c)
+}
+
+/// [`crate::cardadmit::admit`] for a window of `size` bytes ([`adaptive_window_card`]).
+fn adaptive_window_verdict(
+    settings: &crate::cardadmit::Settings,
+    card: Option<&crate::cardadmit::Card>,
+    size: u64,
+) -> crate::cardadmit::Verdict {
+    let pressure = crate::cardadmit::Pressure::from_u8(ADAPTIVE_PRESSURE.load(Ordering::Relaxed));
+    crate::cardadmit::admit(settings, card, pressure, size)
+}
+
+/// Since the start, windows [`adaptive_windows`] turned down for want of room under the line, at
+/// the ceiling, and under pressure (counts, then bytes); then the windows it put on the card that
+/// today's rule would have turned down (count, bytes).
+static WINDOW_ADAPTIVE: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 /// Since the start, copies [`adaptive`] turned down: for want of room under its line, at its
 /// ceiling, and under pressure; counts then bytes.
@@ -1596,6 +1647,15 @@ fn window_admission(size: u64) -> Result<(), crate::residency::Fallback> {
         return Err(Fallback::HostUnavailable);
     }
     let memory = host.video_memory();
+    // With `VICTORY_CARD_BUFFERS_ADAPTIVE=1`: the card's room decides (`window_room_for`).
+    if let Some(settings) = adaptive_windows() {
+        use crate::cardadmit::Verdict;
+        return match adaptive_window_verdict(settings, adaptive_window_card(memory).as_ref(), size) {
+            Verdict::Admit => Ok(()),
+            Verdict::Budget | Verdict::Pressure => Err(Fallback::Budget),
+            Verdict::Cap => Err(Fallback::Cap),
+        };
+    }
     if let Some([budget, used, ..]) = memory
         && (used + size
             > window_line(
@@ -1794,6 +1854,35 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     // Windows stay under their line ([`window_line`]: a share of the budget by the card's
     // size, less the room kept) and never pass the texture line either.
     let memory = host.video_memory();
+    // With `VICTORY_CARD_BUFFERS_ADAPTIVE=1`: under the card's room, as title buffers' copies,
+    // today's rule kept as the floor (`adaptive_window_card`). A window turned down here is
+    // asked again when it is made again: `let_go_idle` lets idle windows nothing holds go.
+    if let Some(settings) = adaptive_windows() {
+        use crate::cardadmit::Verdict;
+        let card = adaptive_window_card(memory);
+        let verdict = adaptive_window_verdict(settings, card.as_ref(), size);
+        if verdict != Verdict::Admit {
+            let i = match verdict {
+                Verdict::Budget => 0,
+                Verdict::Cap => 1,
+                _ => 2,
+            };
+            WINDOW_ADAPTIVE[i].fetch_add(1, Ordering::Relaxed);
+            WINDOW_ADAPTIVE[3 + i].fetch_add(size, Ordering::Relaxed);
+            WINDOW_ROOM_REFUSED[0].fetch_add(1, Ordering::Relaxed);
+            WINDOW_ROOM_REFUSED[1].fetch_add(size, Ordering::Relaxed);
+            return None;
+        }
+        WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed);
+        let buffer = host.uav_buffer(size);
+        if buffer.is_none() {
+            WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
+        } else if card.is_some_and(|c| !crate::cardadmit::floor_admits(settings, &c, size)) {
+            WINDOW_ADAPTIVE[6].fetch_add(1, Ordering::Relaxed);
+            WINDOW_ADAPTIVE[7].fetch_add(size, Ordering::Relaxed);
+        }
+        return buffer;
+    }
     if let Some([budget, used, ..]) = memory
         && (used + size
             > window_line(
@@ -1857,7 +1946,10 @@ const LATE_AT_ONCE: usize = 8;
 /// out in the meantime stays as it is. Called by [`let_go_idle`].
 fn card_late_windows() {
     let late = card_late();
-    if late == 0 || !cards() || WINDOW_CARD_BYTES.load(Ordering::Relaxed) >= window_card_most() {
+    if late == 0
+        || !cards()
+        || (adaptive_windows().is_none() && WINDOW_CARD_BYTES.load(Ordering::Relaxed) >= window_card_most())
+    {
         return;
     }
     let frame = crate::host::moment() >> 32;

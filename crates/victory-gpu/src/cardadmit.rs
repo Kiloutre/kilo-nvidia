@@ -69,6 +69,12 @@ pub(crate) struct Settings {
     /// (`VICTORY_CARD_BUFFERS_ADAPTIVE_MOVE=1`; off by default): taken over as `grow` takes over
     /// windows, the old copy kept until no slot shows it ([`way`]).
     pub move_held: bool,
+    /// Whether windows of title memory outside buffers follow the card's room too, instead of
+    /// `VICTORY_CARD_WINDOWS_MB`'s fixed cap (2,560 MiB on a 16 GB card) and their own line
+    /// (`VICTORY_CARD_BUFFERS_ADAPTIVE_WINDOWS=0`: they keep today's rule). Their cap, not the
+    /// title buffers', is what keeps most GPU sides in the PC's memory: `VICTORY_CARD_BUFFERS_MB=4096`
+    /// moved nothing (run 20261201-083113-nb-X-cardbuf4096).
+    pub windows: bool,
     /// Until the system has cut the budget once (it does so at the world's first frame, 15,229 to
     /// 13,429 MB on the RTX 5070 Ti) and while room is still kept for render targets, the line is
     /// drawn from the first budget less this ([`planned_budget`]), so that what the world-load burst
@@ -91,6 +97,7 @@ impl Default for Settings {
             demote_bytes: 0,
             floor: true,
             move_held: false,
+            windows: true,
             cut_reserve: 1792 * MIB,
         }
     }
@@ -116,6 +123,7 @@ pub(crate) fn settings_from(get: impl Fn(&str) -> Option<String>) -> Option<Sett
         demote_bytes: num("VICTORY_CARD_BUFFERS_ADAPTIVE_DEMOTE_MB").map_or(d.demote_bytes, |mb| mb.min(4096) * MIB),
         floor: get("VICTORY_CARD_BUFFERS_ADAPTIVE_FLOOR").is_none_or(|v| v.trim() != "0"),
         move_held: get("VICTORY_CARD_BUFFERS_ADAPTIVE_MOVE").is_some_and(|v| v.trim() == "1"),
+        windows: get("VICTORY_CARD_BUFFERS_ADAPTIVE_WINDOWS").is_none_or(|v| v.trim() != "0"),
         cut_reserve: num("VICTORY_CARD_BUFFERS_ADAPTIVE_CUT_MB").map_or(d.cut_reserve, |mb| mb.min(8192) * MIB),
     })
 }
@@ -678,10 +686,23 @@ mod tests {
     }
 
     #[test]
+    fn windows_follow_the_room_unless_told_not_to() {
+        let on = settings_from(env(&[("VICTORY_CARD_BUFFERS_ADAPTIVE", "1")])).unwrap();
+        assert!(on.windows);
+        assert_eq!(on.cut_reserve, 1792 * MIB);
+        let off = settings_from(env(&[
+            ("VICTORY_CARD_BUFFERS_ADAPTIVE", "1"),
+            ("VICTORY_CARD_BUFFERS_ADAPTIVE_WINDOWS", "0"),
+            ("VICTORY_CARD_BUFFERS_ADAPTIVE_CUT_MB", "99999"),
+        ]))
+        .unwrap();
+        assert!(!off.windows);
+        assert_eq!(off.cut_reserve, 8192 * MIB);
+        assert_eq!(off, Settings { windows: false, cut_reserve: 8192 * MIB, ..Settings::default() });
+    }
+
+    #[test]
     fn the_burst_plans_for_the_budget_cut() {
-        assert_eq!(Settings::default().cut_reserve, 1792 * MIB);
-        let set = settings_from(env(&[("VICTORY_CARD_BUFFERS_ADAPTIVE", "1"), ("VICTORY_CARD_BUFFERS_ADAPTIVE_CUT_MB", "99999")])).unwrap();
-        assert_eq!(set.cut_reserve, 8192 * MIB);
         let s = Settings::default();
         let first = 15_229 * MIB;
         // Loading (targets' room kept), no cut yet: the first budget less 1,792 MiB.
@@ -697,6 +718,66 @@ mod tests {
         assert!(is_cut(first, 13_429 * MIB));
         assert!(!is_cut(first, 15_000 * MIB));
         assert!(!is_cut(0, 13_429 * MIB));
+    }
+
+    /// Windows in the world-load burst of `nb-warm-default` (budget 15,229 MB before the cut,
+    /// room kept for targets 3 GiB): today's rule, the floor, is their line (80 % of the budget, as
+    /// 89 % less what is kept is lower) and `VICTORY_CARD_WINDOWS_MB`'s 2,560 MiB.
+    fn burst_windows(used_mb: u64, copies_mb: u64) -> Card {
+        let budget = 15_229 * MIB;
+        let plan = planned_budget(&Settings::default(), budget, budget, false, 3 * GB);
+        Card {
+            budget: plan,
+            used: used_mb * MIB,
+            room_line: plan - 768 * MIB,
+            targets_kept: 3 * GB,
+            copies: copies_mb * MIB,
+            floor_line: budget / 100 * 80,
+            floor_most: 2560 * MIB,
+        }
+    }
+
+    #[test]
+    fn windows_past_their_fixed_cap_go_to_the_card_while_the_burst_has_room() {
+        let s = Settings::default();
+        // Under today's cap: today's rule admits, as before.
+        assert_eq!(admit(&s, Some(&burst_windows(9_500, 2_000)), Pressure::Calm, 64 * MIB), Verdict::Admit);
+        // At today's cap: the line, drawn from 15,229 - 1,792 MB, less 768 MiB, targets and margin:
+        // 13,437 - 768 - 3,072 - 256 = 9,341 MB.
+        let at_cap = burst_windows(9_000, 2_560);
+        assert_eq!(line(&s, &at_cap), 9_341 * MIB);
+        assert_eq!(admit(&s, Some(&at_cap), Pressure::Calm, 64 * MIB), Verdict::Admit);
+        assert_eq!(admit(&s, Some(&burst_windows(9_300, 2_560)), Pressure::Calm, 64 * MIB), Verdict::Budget);
+        // Today's rule alone turns it down.
+        assert!(!floor_admits(&s, &at_cap, 64 * MIB));
+    }
+
+    #[test]
+    fn windows_in_gameplay_get_the_room_the_cut_budget_leaves() {
+        let s = Settings::default();
+        // After the cut: budget 13,429 MB, 11,300 in use. By default the texture queue keeps half
+        // the targets' peak for them in gameplay too (`resource::targets_kept_from_peak`: about
+        // 800 MiB of a 1.6 GB peak), so today's line for windows is 89 % of the budget less that
+        // (11,951 - 800 = 11,151 MB): every window made in gameplay is turned down today.
+        let budget = 13_429 * MIB;
+        let c = Card {
+            budget,
+            used: 11_300 * MIB,
+            room_line: budget - 768 * MIB,
+            targets_kept: 800 * MIB,
+            copies: 2_560 * MIB,
+            floor_line: 11_151 * MIB,
+            floor_most: 2560 * MIB,
+        };
+        assert!(!floor_admits(&s, &c, 64 * MIB));
+        assert!(!floor_admits(&s, &Card { copies: 0, ..c }, 64 * MIB));
+        assert_eq!(line(&s, &c), (13_429 - 768 - 800 - 256) * MIB);
+        assert_eq!(admit(&s, Some(&c), Pressure::Calm, 64 * MIB), Verdict::Admit);
+        // About 300 MB of room: the reserves (768 MiB, the targets' 800, the margin) are most of
+        // the 2 GB between the use and the budget.
+        assert_eq!(room(&s, &c, Pressure::Calm), (13_429 - 768 - 800 - 256 - 11_300) * MIB);
+        // Held under pressure, as title buffers are.
+        assert_eq!(admit(&s, Some(&c), Pressure::Hold, 64 * MIB), Verdict::Pressure);
     }
 
     #[test]
