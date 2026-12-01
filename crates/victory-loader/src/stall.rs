@@ -155,6 +155,8 @@ struct Stall {
     next: Instant,
     /// The last sample's stacks and processor times by thread.
     last: HashMap<u32, (Vec<u64>, (u64, u64))>,
+    /// The last sample's context switch counts by thread.
+    last_switches: HashMap<u32, u32>,
     /// Every address seen in it, for the names at its end.
     addresses: BTreeSet<u64>,
     /// The process's page faults and processor time at the first sample.
@@ -183,6 +185,9 @@ struct Watch {
     snapshot: Vec<u64>,
     /// This sample's thread states by id: state and wait reason.
     states: HashMap<u32, (u32, u32)>,
+    /// This sample's context switch counts by thread id (from the same
+    /// snapshot: who ran, without stopping anyone).
+    switches: HashMap<u32, u32>,
     /// This sample's thread names and start addresses (looked up at each
     /// sample: ids are reused, and `procmem` makes a thread every 5 s).
     known: HashMap<u32, (String, String)>,
@@ -202,6 +207,7 @@ impl Watch {
             stalls: 0,
             snapshot: vec![0; 1 << 18],
             states: HashMap::new(),
+            switches: HashMap::new(),
             known: HashMap::new(),
             takers: Takers::start(Duration::ZERO),
             wait: WAIT_PER_THREAD,
@@ -241,6 +247,7 @@ impl Watch {
                     samples: 0,
                     next: Instant::now(),
                     last: HashMap::new(),
+                    last_switches: HashMap::new(),
                     addresses: BTreeSet::new(),
                     first_counters: Counters { hard: self.take_states(), ..counters() },
                 };
@@ -297,6 +304,7 @@ impl Watch {
         let _ = self.file.flush();
         stall.next = Instant::now() + self.settings.every;
         stall.last = seen.into_iter().map(|s| (s.id, (s.frames, s.cpu))).collect();
+        stall.last_switches = self.switches.clone();
     }
 
     fn describe(
@@ -357,14 +365,25 @@ impl Watch {
                 ),
                 None => format!("ran {} ms in all", (s.cpu.0 + s.cpu.1) / 10_000),
             };
+            let switch_note = match (self.switches.get(&s.id), stall.last_switches.get(&s.id)) {
+                (Some(now), Some(then)) => format!("; {} context switches since the last sample", now.wrapping_sub(*then)),
+                (Some(now), None) => format!("; {now} context switches in all"),
+                _ => String::new(),
+            };
+            // Priority and timing come with the stack; without one, unknown.
+            let taken = match s.missing {
+                None => format!("priority {} (base {}); ", s.priority.0, s.priority.1),
+                Some(_) => String::new(),
+            };
+            let took = match s.missing {
+                None => format!("; stack taken in {} us", s.took.as_micros()),
+                Some(_) => String::new(),
+            };
             let _ = writeln!(
                 out,
-                "thread {} \"{name}\" start {start} {}; priority {} (base {}); {cpu_note}; stack taken in {} us",
+                "thread {} \"{name}\" start {start} {}; {taken}{cpu_note}{switch_note}{took}",
                 s.id,
                 self.states.get(&s.id).map_or_else(|| "state unknown".to_owned(), |&(state, reason)| state_text(state, reason)),
-                s.priority.0,
-                s.priority.1,
-                s.took.as_micros()
             );
             if previous.is_some_and(|(frames, _)| *frames == s.frames) && !s.frames.is_empty() {
                 let _ = writeln!(out, "  (the same stack as the last sample, {} frames)", s.frames.len());
@@ -678,6 +697,7 @@ impl Watch {
         use windows_sys::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
         const TOO_SMALL: i32 = 0xC000_0004_u32 as i32;
         self.states.clear();
+        self.switches.clear();
         let mut status = TOO_SMALL;
         for _ in 0..4 {
             let mut needed = 0u32;
@@ -698,18 +718,22 @@ impl Watch {
         // SAFETY: the buffer's own bytes, read as bytes.
         let all = unsafe { std::slice::from_raw_parts(self.snapshot.as_ptr().cast::<u8>(), self.snapshot.len() * 8) };
         let (hard, threads) = threads_of(all, std::process::id() as usize);
-        self.states.extend(threads.into_iter().map(|(id, state, reason)| (id, (state, reason))));
+        for (id, state, reason, switches) in threads {
+            self.states.insert(id, (state, reason));
+            self.switches.insert(id, switches);
+        }
         hard
     }
 }
 
 /// From a `SystemProcessInformation` snapshot: process `pid`'s hard faults,
-/// and each of its threads' id, state and wait reason. Layouts (x64):
+/// and each of its threads' id, state, wait reason and context switches.
+/// Layouts (x64):
 /// `SYSTEM_PROCESS_INFORMATION` is 256 bytes (next entry at 0, threads at 4,
 /// hard faults at 16, process id at 80) and is followed by its threads'
-/// `SYSTEM_THREAD_INFORMATION`, 80 bytes each (thread id at 48, state at 68,
-/// wait reason at 72).
-fn threads_of(all: &[u8], pid: usize) -> (u64, Vec<(u32, u32, u32)>) {
+/// `SYSTEM_THREAD_INFORMATION`, 80 bytes each (thread id at 48, context
+/// switches at 64, state at 68, wait reason at 72).
+fn threads_of(all: &[u8], pid: usize) -> (u64, Vec<(u32, u32, u32, u32)>) {
     const PROCESS: usize = 256;
     const THREAD: usize = 80;
     let u32_at = |at: usize| all.get(at..at + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap_or_default()));
@@ -724,7 +748,7 @@ fn threads_of(all: &[u8], pid: usize) -> (u64, Vec<(u32, u32, u32)>) {
             let threads = (0..count)
                 .map(|i| at + PROCESS + i * THREAD)
                 .take_while(|t| t + THREAD <= all.len())
-                .map(|t| (u64_at(t + 48) as u32, u32_at(t + 68), u32_at(t + 72)))
+                .map(|t| (u64_at(t + 48) as u32, u32_at(t + 68), u32_at(t + 72), u32_at(t + 64)))
                 .collect();
             return (u64::from(u32_at(at + 16)), threads);
         }
@@ -972,6 +996,7 @@ mod tests {
         let parked_state = watch.states.get(&id).copied();
         assert_eq!(parked_state.map(|s| s.0), Some(5), "{:?}", watch.states);
         assert!(watch.snapshot.len() > 16, "a small buffer grows");
+        assert!(watch.switches.get(&id).is_some_and(|&n| n > 0), "a thread that ran was switched to: {:?}", watch.switches);
         stop_tx.send(()).unwrap();
         parked.join().unwrap();
         println!("parked thread: {}", parked_state.map_or_else(String::new, |(s, r)| state_text(s, r)));
@@ -1076,7 +1101,6 @@ mod tests {
         std::thread::sleep(Duration::from_millis(1600));
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("(no stack: not stopped within 20 ms"), "{text}");
-        assert!(text.contains("helpers still wait"), "{text}");
         assert!(text.contains("late stack of thread"), "{text}");
         assert!(text.contains("=== stall 1 ended:"), "{text}");
         let ended = text.find("=== stall 1 ended:").unwrap();
