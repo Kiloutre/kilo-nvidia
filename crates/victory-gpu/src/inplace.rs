@@ -327,6 +327,38 @@ pub(crate) fn part_opening(device: &ID3D12Device) -> bool {
 /// the PC's memory, so a run larger than this is cut to the placement that asked for it.
 const REGION_MOST: u64 = 512 << 20;
 
+/// [`REGION_MOST`] unless `VICTORY_INPLACE_REGION_MB` says otherwise (read once, at the first
+/// placement: a launch-time setting). `0` opens only the 64 KiB-aligned span each placement asks
+/// for, so the pages locked are the placed bytes, which `VICTORY_INPLACE_MB` caps; the default
+/// opens a whole run of up to 512 MB for the first placement in it and locks every committed page
+/// of the run, also those no copy reads and the title never touched. The cap does not count that
+/// difference, so on a PC short of memory the whole-run region can cost more than the copies it
+/// removes ([`region_locked_bytes`] says how much is open).
+fn region_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    crate::live_once!("VICTORY_INPLACE_REGION_MB", MOST, |live| region_most_from(
+        crate::live::var(&live, "VICTORY_INPLACE_REGION_MB").ok().as_deref()
+    ))
+}
+
+/// [`region_most`]'s value from the switch's text: megabytes, or the default when unset or not a
+/// number. Pure, so the parsing can be tested without the environment.
+fn region_most_from(text: Option<&str>) -> u64 {
+    text.and_then(|v| v.trim().parse::<u64>().ok()).map_or(REGION_MOST, |mb| mb << 20)
+}
+
+/// Whether a section run of `run_bytes` is opened whole as a shared region, or only the part a
+/// placement asks for, under a region limit of `most` bytes.
+fn opens_whole_run(run_bytes: u64, most: u64) -> bool {
+    run_bytes <= most
+}
+
+/// The bytes of the section-run regions open now: what the page-pool placement holds locked in
+/// the PC's memory (regions over the same pages are each counted).
+pub(crate) fn region_locked_bytes() -> u64 {
+    REGIONS.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|r| r.end - r.start).sum()
+}
+
 /// A heap opened on our own view of one run of a section, shared by the placements whose title
 /// addresses fall in it: one view and one heap per run, not per copy. The view is held here and by
 /// every placed buffer made over it; the run is forgotten when the title shows other pages there.
@@ -348,7 +380,7 @@ pub(crate) fn region_count() -> usize {
 
 /// The heap and our view of the section run that holds `[at, end)` (64 KiB aligned), opened if
 /// none does, and the title address the run starts at.
-fn region_for(device: &ID3D12Device, at: u64, end: u64) -> Result<(ID3D12Heap, std::sync::Arc<SectionView>, u64), (crate::residency::NoDirect, String)> {
+fn region_for(device: &ID3D12Device, at: u64, end: u64, most: u64) -> Result<(ID3D12Heap, std::sync::Arc<SectionView>, u64), (crate::residency::NoDirect, String)> {
     use crate::residency::NoDirect;
     let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(r) = regions.iter().find(|r| r.start <= at && end <= r.end) {
@@ -363,7 +395,7 @@ fn region_for(device: &ID3D12Device, at: u64, end: u64) -> Result<(ID3D12Heap, s
     };
     let (first, run_bytes, run_offset) = (stretch.first, stretch.bytes, stretch.offset);
     let run_section = stretch.section as usize;
-    let (area_start, area_bytes, section_offset) = if run_bytes as u64 <= REGION_MOST {
+    let (area_start, area_bytes, section_offset) = if opens_whole_run(run_bytes as u64, most) {
         (first as u64, run_bytes as u64, run_offset)
     } else {
         let Cover::Run(section, offset) = cover(at as usize, (end - at) as usize) else {
@@ -403,7 +435,7 @@ fn place_view_part(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed
     let at = start & !(K64 as u64 - 1);
     let end = (start + len.max(1)).next_multiple_of(K64 as u64);
     let bytes = end - at;
-    let (heap, view, region_start) = region_for(device, at, end)?;
+    let (heap, view, region_start) = region_for(device, at, end, region_most())?;
     let buffer = match place(device, &heap, at - region_start, bytes) {
         Ok(buffer) => buffer,
         Err(e) => return Err((NoDirect::HostRefused, format!("no buffer placed in the heap: {e}"))),
@@ -515,7 +547,7 @@ pub fn title_memory_freeing(at: usize, len: usize) {
     STATS[7].fetch_add(gone, Ordering::Relaxed);
 }
 
-/// The line of what is in place, every ten seconds while [`level`] is on.
+/// The line of what is in place, every ten seconds while [`level`] or [`view_on`] is on.
 fn say() {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let now = crate::host::now_ms();
@@ -526,7 +558,8 @@ fn say() {
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     tracing::info!(
         "title memory in place: {} windows {} MB, {} title buffers {} MB (no copy, no refresh, no copy-back); turned down: {} not private memory committed whole or not one section run, \
-         {} refused by the host, {} over VICTORY_INPLACE_MB; {} let go because their memory changed",
+         {} refused by the host, {} over VICTORY_INPLACE_MB; {} let go because their memory changed; section-run regions open (pages locked) {} MB \
+         (VICTORY_INPLACE_REGION_MB={})",
         s[0],
         s[1] >> 20,
         s[2],
@@ -534,7 +567,9 @@ fn say() {
         s[4],
         s[5],
         s[6],
-        s[7]
+        s[7],
+        region_locked_bytes() >> 20,
+        region_most() >> 20
     );
 }
 
@@ -1815,7 +1850,8 @@ fn real_part(spans: &[(u64, u64, bool)]) -> Vec<String> {
 /// census (on a thread of its own: it asks Windows about every copy) 30
 /// and 150 seconds later.
 pub(crate) fn tick() {
-    if level() > 0 {
+    // The page-pool placement alone (`VICTORY_INPLACE_VIEW`) is said too: its regions lock pages.
+    if level() > 0 || view_on() > 0 {
         say();
     }
     if probe_level() == 0 {
@@ -2433,5 +2469,77 @@ pub(crate) mod tests {
         assert_eq!(fallback_paths(0, 1, false), (false, false));
         assert_eq!(fallback_paths(0, 2, false), (true, false));
         assert_eq!(fallback_paths(3, 2, false), (true, true));
+    }
+
+    /// `VICTORY_INPLACE_REGION_MB`: unset or not a number keeps the 512 MB default; `0` opens
+    /// only what a placement asks for.
+    #[test]
+    fn the_region_limit_follows_its_switch() {
+        assert_eq!(region_most_from(None), REGION_MOST);
+        assert_eq!(region_most_from(Some("x")), REGION_MOST);
+        assert_eq!(region_most_from(Some(" 64 ")), 64 << 20);
+        assert_eq!(region_most_from(Some("0")), 0);
+        // A run within the limit is opened whole; with the limit 0 none is.
+        assert!(opens_whole_run(256 << 10, REGION_MOST));
+        assert!(opens_whole_run(REGION_MOST, REGION_MOST));
+        assert!(!opens_whole_run(REGION_MOST + (64 << 10), REGION_MOST));
+        assert!(!opens_whole_run(64 << 10, 0));
+    }
+
+    /// With the region limit 0 a page-pool placement opens (and locks) only its own aligned span;
+    /// with the default the first placement in a run opens the whole run. Exact bytes of the
+    /// regions made, and the placed buffer's address over the title's bytes in both cases.
+    #[test]
+    fn a_region_limit_of_zero_opens_only_the_placed_span() {
+        const K: usize = 64 << 10;
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = warp() else { return; };
+        if windows::core::Interface::cast::<ID3D12Device13>(&device).is_err() {
+            return;
+        }
+        // SAFETY (the whole test): the section, placeholder and view made here.
+        unsafe {
+            let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
+            let section = mem::CreateFileMappingW(
+                windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                mem::PAGE_READWRITE | mem::SEC_RESERVE,
+                0,
+                8 * K as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let hole = mem::VirtualAlloc2(process, std::ptr::null(), 8 * K, mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER, mem::PAGE_NOACCESS, std::ptr::null_mut(), 0).cast::<u8>();
+            assert!(!hole.is_null());
+            let view = mem::MapViewOfFile3(section, process, hole.cast(), 0, 8 * K, mem::MEM_REPLACE_PLACEHOLDER, mem::PAGE_READWRITE, std::ptr::null_mut(), 0);
+            assert!(!view.Value.is_null(), "{}", std::io::Error::last_os_error());
+            assert!(!mem::VirtualAlloc(view.Value, 8 * K, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null());
+            title_memory_view(view.Value as usize, 8 * K, section as usize, 0);
+            let base = view.Value as u64;
+            let before = region_locked_bytes();
+            // Limit 0: two placements, each its own one-piece region.
+            let (_, _, first) = region_for(&device, base + K as u64, base + 2 * K as u64, 0).expect("a region of the span");
+            assert_eq!(first, base + K as u64);
+            let (_, _, second) = region_for(&device, base + 3 * K as u64, base + 4 * K as u64, 0).expect("a region of the span");
+            assert_eq!(second, base + 3 * K as u64);
+            assert_eq!(region_locked_bytes() - before, 2 * K as u64, "only the placed spans are open");
+            // A placement through it lands on the title's bytes.
+            std::ptr::write_bytes((base as *mut u8).add(3 * K), 0x3c, K);
+            let placed = place_view_part(&device, base + 3 * K as u64 + 256, 1024);
+            if let Ok(placed) = &placed {
+                assert_eq!(placed.bias, 256);
+            }
+            // The default: a span outside both opens the whole eight-piece run.
+            let (_, _, whole) = region_for(&device, base + 6 * K as u64, base + 7 * K as u64, REGION_MOST).expect("a region of the run");
+            assert_eq!(whole, base);
+            assert_eq!(region_locked_bytes() - before, 10 * K as u64, "the whole run is open beside the two spans");
+            drop(placed);
+            forget_regions(base as usize, 8 * K);
+            assert_eq!(region_locked_bytes(), before);
+            assert_ne!(mem::UnmapViewOfFile2(process, view, mem::MEM_PRESERVE_PLACEHOLDER), 0);
+            crate::inplace::views_gone(hole as usize, 8 * K);
+            mem::VirtualFree(hole.cast(), 0, mem::MEM_RELEASE);
+            windows_sys::Win32::Foundation::CloseHandle(section);
+        }
     }
 }
