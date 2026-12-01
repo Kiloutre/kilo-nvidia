@@ -2815,6 +2815,10 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
         let busy: Vec<(usize, usize)> =
             shadow.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, b)| a < to && b > from).collect();
         for (a, b) in outside(from, to, busy) {
+            // Without a mirror, under the lock [`Shadow::mirror_now`] takes, as `update_free` does:
+            // else a mirror filled before these bytes landed, and published after this found none,
+            // would send its older bytes up whole ([`mirror_lazy`]).
+            let _lock = shadow.mirrorless().then(|| shadow.copy_lock.lock().unwrap_or_else(|e| e.into_inner()));
             shadow.copy(a, b);
         }
     }
