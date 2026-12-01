@@ -930,6 +930,7 @@ fn sweep() {
     crate::residency::refresh();
     // (Every sweep: the send memory in use lately, which its trim keeps.)
     send::tick();
+    bulk::trim();
     let pressured = crate::residency::pressured();
     if pressured {
         if idle_reclaim() {
@@ -5378,6 +5379,9 @@ struct CardTake<'a> {
     dirty: Vec<(std::sync::Arc<crate::shadow::Shadow>, std::sync::Arc<Vec<(usize, usize)>>)>,
     whole: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     own: Option<send::Own>,
+    /// The dirty copies whose sends went up already through bounded slots
+    /// ([`bulk`]), by index in `dirty`.
+    streamed: Option<Vec<bool>>,
 }
 
 /// Returns sorted, coalesced ranges for `ranges`: borrows `ranges` directly
@@ -7393,6 +7397,7 @@ mod frame_log;
 pub(crate) mod awake;
 #[cfg(test)]
 mod bus;
+mod bulk;
 mod card_steps;
 #[cfg(feature = "diagnostics")]
 mod fill_wait;
@@ -8135,7 +8140,9 @@ impl Host {
             CardDeclared::Borrowed(declared)
         };
         let looked = CardLooked::Borrowed(&picked.looked);
-        let take = self.card_take_prepared(card_declared, looked, order.as_deref_mut())?;
+        // Taken and recorded here, under the order of the queue, with nothing
+        // published ahead: large sends may go up through bounded slots now.
+        let take = self.card_take_prepared(card_declared, looked, order.as_deref_mut(), true)?;
         self.card_record(take, order, flown)
     }
 
@@ -8163,7 +8170,9 @@ impl Host {
                 picked.looked.iter().filter(|l| !card_declared.contains_shadow(&l.0)).cloned().collect(),
             )
         };
-        self.card_take_prepared(card_declared, looked, order)
+        // Recorded later by the thread that sends, behind submissions
+        // published earlier: nothing may go to the queue here.
+        self.card_take_prepared(card_declared, looked, order, false)
     }
 
     fn card_take_prepared<'a>(
@@ -8171,6 +8180,7 @@ impl Host {
         declared: CardDeclared<'a>,
         looked: CardLooked<'a>,
         order: Option<&mut u64>,
+        stream_now: bool,
     ) -> Option<CardTake<'a>> {
         use std::sync::Arc;
         let sent_as = match order {
@@ -8208,7 +8218,21 @@ impl Host {
         }
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
-        let own = if send::own() { send::take(self, &dirty) } else { None };
+        // Large sends through bounded slots (`VICTORY_BOUNDED_BULK=1`): sent
+        // now, ahead of the list below; not with the copy check, whose list
+        // reads what is sent.
+        let streamed = if stream_now && send::own() && bulk::on() && !upcheck::on() {
+            let excluded: Vec<usize> = declared
+                .iter()
+                .map(|d| &d.0)
+                .chain(looked.iter(&declared).map(|l| &l.0))
+                .map(|shadow| shadow.buffer.as_raw() as usize)
+                .collect();
+            bulk::stream(self, &dirty, &excluded)
+        } else {
+            None
+        };
+        let own = if send::own() { send::take(self, &dirty, streamed.as_deref()) } else { None };
         taking.end();
         Some(CardTake {
             declared,
@@ -8217,6 +8241,7 @@ impl Host {
             dirty,
             whole,
             own,
+            streamed,
         })
     }
 
@@ -8232,7 +8257,9 @@ impl Host {
             dirty,
             whole,
             own,
+            streamed,
         } = take;
+        let was_streamed = |i: usize| streamed.as_ref().is_some_and(|s| s.get(i) == Some(&true));
         let shared = CARD_SHARED.get()?;
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         let mut looks = None;
@@ -8283,11 +8310,14 @@ impl Host {
                         own.record(self, list, &dirty, |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)),
                             upload_slot.as_ref().and_then(upq::Slot::bounce));
                     }
-                    for (shadow, ranges) in &dirty {
+                    for (i, (shadow, ranges)) in dirty.iter().enumerate() {
                         let Some((staging, before, _)) = shadow.card_sides() else {
                             continue;
                         };
-                        if own.is_none() && !ranges.is_empty() {
+                        // (Streamed: on the card already, the buffer in the
+                        // common state, from which the hash pass reads it.)
+                        let streamed = was_streamed(i);
+                        if own.is_none() && !streamed && !ranges.is_empty() {
                             if let Some(staging) = staging {
                                 for &(a, b) in ranges.iter() {
                                     list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
@@ -8302,7 +8332,7 @@ impl Host {
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
                         #[cfg(feature = "diagnostics")]
                         traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
-                        if own.is_none() && before.is_some() && !ranges.is_empty() {
+                        if own.is_none() && !streamed && before.is_some() && !ranges.is_empty() {
                             let raw = shadow.buffer.as_raw();
                             if !transitioned.contains(&raw) {
                                 transitioned.push(raw);
@@ -8332,7 +8362,7 @@ impl Host {
                         // hashed again, all of them the first time; the
                         // compare after the lists hashes the declared
                         // pieces and flags those whose hash is another.
-                        let joins = rehash_runs() || own.is_some();
+                        let joins = rehash_runs() || own.is_some() || streamed.is_some();
                         let is_whole = whole.iter().any(|s| Arc::ptr_eq(s, shadow));
                         let runs: Vec<crate::shadow::CardSpan> = if is_whole {
                             vec![shadow.card_run(0, usize::MAX)]

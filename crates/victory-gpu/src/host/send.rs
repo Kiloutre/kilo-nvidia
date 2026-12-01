@@ -810,7 +810,7 @@ fn parallel_copy_work(beside: bool, moves: usize, total_run_bytes: u64, scatter:
 /// into contiguous task ranges `(piece_start, piece_end)` of ~[`COPY_TASK_BYTES`]
 /// so parallel workers fill upload memory concurrently without fine-grained
 /// claiming overhead.
-fn pack_copy_tasks_into(
+pub(super) fn pack_copy_tasks_into(
     moves: &[(usize, usize, usize)],
     pieces: &mut Vec<(usize, usize, usize)>,
     tasks: &mut Vec<(usize, usize)>,
@@ -916,15 +916,25 @@ fn plan_dirty_ranges<'a>(
     }
 }
 
-/// Takes what `dirty` sends up out of the CPU sides.
-pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)]) -> Option<Own> {
+/// Takes what `dirty` sends up out of the CPU sides; of the copies `skip`
+/// marks (sent already, [`super::bulk`]), nothing.
+pub(super) fn take(
+    host: &Host,
+    dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)],
+    skip: Option<&[bool]>,
+) -> Option<Own> {
     let began = std::time::Instant::now();
     pass(host)?;
     let mut scratch = TakeScratchGuard::take();
     let mut plan = PlanBuffers::take();
+    let skipped = |i: usize| skip.is_some_and(|s| s.get(i) == Some(&true));
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
-    let summary = plan_dirty_ranges(dirty.iter().map(|(_, ranges)| ranges.as_slice()), &mut plan, &mut scratch.0.chunk_plans);
+    let summary = plan_dirty_ranges(
+        dirty.iter().enumerate().map(|(i, (_, ranges))| if skipped(i) { &[][..] } else { ranges.as_slice() }),
+        &mut plan,
+        &mut scratch.0.chunk_plans,
+    );
     if summary.used == 0 {
         return None;
     }
