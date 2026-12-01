@@ -9561,6 +9561,12 @@ impl Shadow {
         if self.card.is_some() {
             self.fresh_touch(from, from + bytes.len());
             // No mirror ([`mirror_lazy`]): title memory, which the send reads, has them already.
+            // While there is none, under the lock [`Shadow::mirror_now`] takes (as `update_free`
+            // and `send_copied`): else a late mirror filled on a recording thread before these
+            // bytes were put, and published after this found none, would lack them until the
+            // watch's next refresh, and a merge before it would take its older bytes for the
+            // "before". (Lock order: the merge pages above, then the copy's lock, as everywhere.)
+            let _lock = self.mirrorless().then(|| self.copy_lock.lock().unwrap_or_else(|e| e.into_inner()));
             let data = self.data();
             if !data.is_null() {
                 // SAFETY: inside the mapping of the CPU's side, in a range no
@@ -13774,6 +13780,31 @@ mod lazy_tests {
         assert!(copy.take_dirty().is_empty());
         // Diagnostics read title memory.
         assert_eq!(copy.card_held(100, 64), vec![7; 64]);
+    }
+
+    /// Placed bytes on a copy with no mirror wait for a late mirror being made ([`Shadow::mirror_now`]
+    /// holds the copy's lock from the fill to the publish), so that they land in it once published,
+    /// not before it is filled. (Can pass without the lock if the thread is slow to start; never
+    /// fails with it.)
+    #[test]
+    fn placed_bytes_on_a_copy_with_no_mirror_wait_for_a_mirror_being_made() {
+        const LEN: usize = 2 * PIECE;
+        let (_room, t) = title(LEN, 0x44);
+        let copy = Shadow::unbacked_lazy(t as u64, LEN as u64);
+        refresh(&copy, t, t + LEN);
+        copy.take_dirty();
+        write(t + 200, &[9; 32]);
+        let making = copy.copy_lock.lock().unwrap();
+        std::thread::scope(|s| {
+            let placing = s.spawn(|| copy.placed_copy(t + 200, &[9; 32]));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!placing.is_finished(), "placed_copy did not wait for the copy's lock");
+            drop(making);
+            placing.join().unwrap();
+        });
+        assert!(copy.mirrorless(), "no mirror was made");
+        assert!(copy.take_dirty().is_empty(), "title memory has them: nothing goes up");
+        assert_eq!(copy.card_held(200, 32), vec![9; 32]);
     }
 
     /// A copy shaders may write from a submission on: the mirror is made when the range is
