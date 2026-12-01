@@ -651,17 +651,35 @@ static ADAPTIVE_PRESSURE: std::sync::atomic::AtomicU8 = std::sync::atomic::Atomi
 /// The card's numbers [`crate::cardadmit::admit`] weighs a copy against: `None` without them.
 fn adaptive_card(memory: Option<[u64; 4]>) -> Option<crate::cardadmit::Card> {
     let [budget, used, ..] = memory?;
+    let targets_kept = crate::resource::targets_room_kept(memory);
+    // The line is drawn from the budget the burst will have once the system cuts it
+    // (`cardadmit::planned_budget`); today's rule, the floor, from the budget as it is.
+    let first = match FIRST_BUDGET.compare_exchange(0, budget, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => budget,
+        Err(first) => first,
+    };
+    if crate::cardadmit::is_cut(first, budget) {
+        BUDGET_CUT.store(true, Ordering::Relaxed);
+    }
+    let plan = adaptive().map_or(budget, |s| {
+        crate::cardadmit::planned_budget(s, budget, first, BUDGET_CUT.load(Ordering::Relaxed), targets_kept)
+    });
     Some(crate::cardadmit::Card {
-        budget,
+        budget: plan,
         used,
-        room_line: crate::resource::room_line(budget),
-        targets_kept: crate::resource::targets_room_kept(memory),
+        room_line: crate::resource::room_line(plan),
+        targets_kept,
         copies: CARD_VRAM_BYTES.load(Ordering::Relaxed),
         // Today's rule (`card_room_for` below the switch), its cap on device-local copies alone.
         floor_line: budget / 100 * if card_room_kept_on() { 97 } else { 80 },
         floor_most: card_limits().1,
     })
 }
+
+/// The first budget [`adaptive_card`] saw, and whether the system has cut it since
+/// (`cardadmit::is_cut`; stays set).
+static FIRST_BUDGET: AtomicU64 = AtomicU64::new(0);
+static BUDGET_CUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// [`crate::cardadmit::admit`] for a copy of `size` bytes, with the card's numbers now.
 fn adaptive_verdict(settings: &crate::cardadmit::Settings, memory: Option<[u64; 4]>, size: u64) -> crate::cardadmit::Verdict {

@@ -69,6 +69,12 @@ pub(crate) struct Settings {
     /// (`VICTORY_CARD_BUFFERS_ADAPTIVE_MOVE=1`; off by default): taken over as `grow` takes over
     /// windows, the old copy kept until no slot shows it ([`way`]).
     pub move_held: bool,
+    /// Until the system has cut the budget once (it does so at the world's first frame, 15,229 to
+    /// 13,429 MB on the RTX 5070 Ti) and while room is still kept for render targets, the line is
+    /// drawn from the first budget less this ([`planned_budget`]), so that what the world-load burst
+    /// admits still fits once the budget is cut (`VICTORY_CARD_BUFFERS_ADAPTIVE_CUT_MB`, 1,792 by
+    /// default; 0: the budget as it is).
+    pub cut_reserve: u64,
 }
 
 impl Default for Settings {
@@ -85,6 +91,7 @@ impl Default for Settings {
             demote_bytes: 0,
             floor: true,
             move_held: false,
+            cut_reserve: 1792 * MIB,
         }
     }
 }
@@ -109,6 +116,7 @@ pub(crate) fn settings_from(get: impl Fn(&str) -> Option<String>) -> Option<Sett
         demote_bytes: num("VICTORY_CARD_BUFFERS_ADAPTIVE_DEMOTE_MB").map_or(d.demote_bytes, |mb| mb.min(4096) * MIB),
         floor: get("VICTORY_CARD_BUFFERS_ADAPTIVE_FLOOR").is_none_or(|v| v.trim() != "0"),
         move_held: get("VICTORY_CARD_BUFFERS_ADAPTIVE_MOVE").is_some_and(|v| v.trim() == "1"),
+        cut_reserve: num("VICTORY_CARD_BUFFERS_ADAPTIVE_CUT_MB").map_or(d.cut_reserve, |mb| mb.min(8192) * MIB),
     })
 }
 
@@ -131,6 +139,27 @@ pub(crate) struct Card {
     /// ...while the device-local copies with it stay within this (`VICTORY_CARD_BUFFERS_MB`'s
     /// cap, 2,048 MiB on a 16 GB card).
     pub floor_most: u64,
+}
+
+/// How far under the first budget a budget must be to count as the system's cut ([`is_cut`]).
+pub(crate) const CUT_SEEN: u64 = 512 * MIB;
+
+/// Whether `budget` is a cut of `first`, the first budget seen: [`CUT_SEEN`] or more under it.
+pub(crate) fn is_cut(first: u64, budget: u64) -> bool {
+    first > 0 && budget.saturating_add(CUT_SEEN) <= first
+}
+
+/// The budget [`Card::budget`] and [`Card::room_line`] are drawn from: the budget now, but while
+/// the system has not cut it yet (`cut_seen`) and room is still kept for render targets
+/// (`targets_kept` > 0, the world loading), no more than `first` less [`Settings::cut_reserve`].
+/// The copies of the world-load burst are made against the budget of the menus, and the system
+/// cuts it at the world's first frame: without this they would fill room that is gone a moment
+/// later, and textures would pay for it.
+pub(crate) fn planned_budget(s: &Settings, budget: u64, first: u64, cut_seen: bool, targets_kept: u64) -> u64 {
+    if cut_seen || first == 0 || targets_kept == 0 {
+        return budget;
+    }
+    budget.min(first.saturating_sub(s.cut_reserve))
 }
 
 /// The card's use, with a new copy, may come up to this ([`admit`]).
@@ -646,6 +675,28 @@ mod tests {
         assert_eq!(pick(cands.clone(), 2_000, 400 * MIB), vec![2, 1]);
         assert!(pick(cands.clone(), 2_000, 0).is_empty());
         assert!(pick(Vec::<Candidate<u8>>::new(), 0, 1 << 40).is_empty());
+    }
+
+    #[test]
+    fn the_burst_plans_for_the_budget_cut() {
+        assert_eq!(Settings::default().cut_reserve, 1792 * MIB);
+        let set = settings_from(env(&[("VICTORY_CARD_BUFFERS_ADAPTIVE", "1"), ("VICTORY_CARD_BUFFERS_ADAPTIVE_CUT_MB", "99999")])).unwrap();
+        assert_eq!(set.cut_reserve, 8192 * MIB);
+        let s = Settings::default();
+        let first = 15_229 * MIB;
+        // Loading (targets' room kept), no cut yet: the first budget less 1,792 MiB.
+        assert_eq!(planned_budget(&s, first, first, false, 3 * GB), (15_229 - 1792) * MIB);
+        // Never above the budget now.
+        assert_eq!(planned_budget(&s, 12_000 * MIB, first, false, 3 * GB), 12_000 * MIB);
+        // Once cut, or once the targets settled, or with no reserve: the budget as it is.
+        assert_eq!(planned_budget(&s, 13_429 * MIB, first, true, 3 * GB), 13_429 * MIB);
+        assert_eq!(planned_budget(&s, first, first, false, 0), first);
+        let none = Settings { cut_reserve: 0, ..s };
+        assert_eq!(planned_budget(&none, first, first, false, 3 * GB), first);
+        // The cut the system makes at the world's first frame is seen; a wobble is not.
+        assert!(is_cut(first, 13_429 * MIB));
+        assert!(!is_cut(first, 15_000 * MIB));
+        assert!(!is_cut(0, 13_429 * MIB));
     }
 
     #[test]
