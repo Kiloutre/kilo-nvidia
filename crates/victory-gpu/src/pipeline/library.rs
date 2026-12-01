@@ -1176,9 +1176,20 @@ fn store_waiting(library: &Library) {
 /// those pages pushed the title's own out, and its threads stalled on page
 /// faults. The save at exit (`now`) is unchanged, so nothing made is lost
 /// unless the process ends without one.
+///
+/// It does end without one when a harness kills it (`taskkill /F`): with
+/// the 32 GB target pressured from world entry on, a run's one save came
+/// 180 s into its burst and the some 300 compiles after it, with the early
+/// and slow lists, were not kept (run 20261201-064946-nb-floor256, library
+/// of 141 MB). `VICTORY_LIBRARY_SAVE_PRESSURED_S=<seconds>` (live; default
+/// 600) sets the interval under pressure; the size-based interval
+/// ([`save_every`]) still applies when it is longer.
 pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    const SAVE_EVERY_PRESSURED: std::time::Duration = std::time::Duration::from_secs(600);
+    static PRESSURED_S: OnceLock<u64> = OnceLock::new();
+    let save_every_pressured = std::time::Duration::from_secs(crate::live_once!("VICTORY_LIBRARY_SAVE_PRESSURED_S", PRESSURED_S, |live| {
+        crate::live::var(&live, "VICTORY_LIBRARY_SAVE_PRESSURED_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(600)
+    }));
     let Some(dir) = DIR.get() else { return };
     // Keep periodic and shutdown saves in order through publication.
     let mut last = if now {
@@ -1190,11 +1201,8 @@ pub(crate) fn save(now: bool) {
             Err(std::sync::TryLockError::WouldBlock) => return,
         }
     };
-    let every = if crate::residency::pressured() {
-        SAVE_EVERY_PRESSURED
-    } else {
-        save_every(SAVED.load(Ordering::Relaxed).max(BLOB.load(Ordering::Relaxed)))
-    };
+    let by_size = save_every(SAVED.load(Ordering::Relaxed).max(BLOB.load(Ordering::Relaxed)));
+    let every = if crate::residency::pressured() { save_every_pressured.max(by_size) } else { by_size };
     let quiet = save_quiet_ms();
     if !now && (last.is_some_and(|t| t.elapsed() < every)
         || quiet > 0 && crate::host::now_ms() < LOADED_AT.load(Ordering::Relaxed) + quiet)
