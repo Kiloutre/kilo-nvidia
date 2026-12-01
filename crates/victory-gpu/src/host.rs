@@ -7369,7 +7369,7 @@ fn late_line(frames: f64) {
                     own[7] >> 20
                 );
             }
-            if crate::sparse::on() {
+            if crate::sparse::any_on() {
                 crate::sparse::log_line();
             }
             if crate::zeroskip::shared_on() {

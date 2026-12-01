@@ -1,5 +1,17 @@
-//! Sparse host copies (`VICTORY_SPARSE_ONE_SIDED=1`; off by default, read
-//! once at the start).
+//! Sparse host copies: GPU sides in the PC's memory that hold only their
+//! non-zero 64 KiB tiles. Three launch-time switches, each off by default and
+//! read once, one per population ([`Kind`]):
+//! - `VICTORY_SPARSE_ONE_SIDED=1`: title buffers' copies the card refused that
+//!   would be one-sided in a write-back buffer of their own;
+//! - `VICTORY_SPARSE_WINDOWS=1`: windows of title memory outside buffers that
+//!   the card refused (one-sided ones, and `VICTORY_WINDOWS_OWN`'s second
+//!   sides);
+//! - `VICTORY_SPARSE_CARD_ALL=1`: `VICTORY_CARD_ALL`'s second sides in system
+//!   memory of title buffers' copies the card refused.
+//!
+//! The text below tells the story for the first population; the others are
+//! the same mechanism on another population of the same kind of buffer (a
+//! write-back side in the PC's memory that shaders read).
 //!
 //! A title buffer's copy that the card's memory refused, bigger than the
 //! pool cuts (4 MiB), was one write-back buffer of its own in the PC's memory
@@ -51,24 +63,99 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 pub(crate) const TILE: usize = 64 << 10;
 /// Tiles of one pool heap (64 MiB).
 const HEAP_TILES: u32 = 1024;
-/// Copies bigger than this are made sparse: the smaller ones are pieces of
-/// the pool's shared blocks (`pool::BUFFER_MOST`), not buffers of their own.
+/// Copies of this size or more are made sparse (unless `VICTORY_SPARSE_LEAST_KB`
+/// says otherwise, [`least`]): the smaller ones are pieces of the pool's shared
+/// blocks (`pool::BUFFER_MOST`), not buffers of their own, and a mapping call
+/// for a few tiles costs more than the tiles.
 pub(crate) const LEAST: u64 = 4 << 20;
 
-/// `VICTORY_SPARSE_ONE_SIDED=1`: copies that would be one-sided in a
-/// write-back buffer of their own are made with a mirror and a sparse side.
-/// Read once: a launch-time switch (memory ownership cannot change under
-/// copies already made).
-pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SPARSE_ONE_SIDED").is_some_and(|v| v == "1"))
+/// The populations of sparse sides, each behind its own switch.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Kind {
+    /// A title buffer's copy that would have been one-sided (`VICTORY_SPARSE_ONE_SIDED`).
+    OneSided = 0,
+    /// A window that would have been one-sided (`VICTORY_SPARSE_WINDOWS`).
+    Window = 1,
+    /// A window's second side in system memory with `VICTORY_WINDOWS_OWN`
+    /// (`VICTORY_SPARSE_WINDOWS`).
+    WindowOwn = 2,
+    /// A title buffer's second side in system memory with `VICTORY_CARD_ALL`
+    /// (`VICTORY_SPARSE_CARD_ALL`). Counted in the card's bytes as the side it
+    /// replaces was (`shadow::card_for`).
+    CardAll = 3,
 }
+
+const KINDS: usize = 4;
+
+fn switch(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| v == "1")
+}
+
+/// `VICTORY_SPARSE_ONE_SIDED=1`: title buffers' copies that would be one-sided
+/// in a write-back buffer of their own are made with a mirror and a sparse
+/// side. Read once: a launch-time switch (memory ownership cannot change under
+/// copies already made).
+pub(crate) fn one_sided_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| switch("VICTORY_SPARSE_ONE_SIDED"))
+}
+
+/// `VICTORY_SPARSE_WINDOWS=1`: windows the card refused get a mirror (or none,
+/// with `VICTORY_MIRROR_LAZY`) and a sparse side instead of one write-back side,
+/// and `VICTORY_WINDOWS_OWN`'s second sides are sparse. Read once.
+pub(crate) fn windows_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| switch("VICTORY_SPARSE_WINDOWS"))
+}
+
+/// `VICTORY_SPARSE_CARD_ALL=1`: `VICTORY_CARD_ALL`'s second sides in system
+/// memory are sparse. Read once.
+pub(crate) fn card_all_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| switch("VICTORY_SPARSE_CARD_ALL"))
+}
+
+/// Whether any of the three is on (the memory line).
+pub(crate) fn any_on() -> bool {
+    one_sided_on() || windows_on() || card_all_on()
+}
+
+/// The least size of a sparse side in bytes: [`LEAST`], or
+/// `VICTORY_SPARSE_LEAST_KB` (a multiple of 64, 64 at least). Read once.
+pub(crate) fn least() -> u64 {
+    static LEAST_BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LEAST_BYTES.get_or_init(|| least_of(std::env::var("VICTORY_SPARSE_LEAST_KB").ok().and_then(|v| v.trim().parse().ok())))
+}
+
+/// [`least`] for a setting in KiB.
+pub(crate) fn least_of(kb: Option<u64>) -> u64 {
+    match kb {
+        Some(kb) if kb >= 64 && kb % 64 == 0 => kb << 10,
+        _ => LEAST,
+    }
+}
+
+/// Whether a side of `size` bytes may be sparse: the switch of its population
+/// is on and the size is from [`least`] to below 1 GiB (the compare counts in 32
+/// bits).
+pub(crate) fn wanted(on: bool, size: u64, least: u64) -> bool {
+    on && size >= least && size < 1 << 30
+}
+
 
 /// Since the start, or now: sparse sides alive; their bytes (the address
 /// ranges); tiles given (now); the pool's heaps' bytes (now); mapping calls;
 /// their microseconds; sides made dense; sides made in all; tiles given in
 /// all; mappings that failed.
 pub(crate) static STATS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+/// By [`Kind`]: sides alive, their bytes (the address ranges), tiles given now.
+pub(crate) static BY_KIND: [[AtomicU64; 3]; KINDS] = [const { [const { AtomicU64::new(0) }; 3] }; KINDS];
+
+/// The pool's heaps' bytes now: the PC's memory the sparse sides take.
+pub(crate) fn pool_bytes() -> u64 {
+    STATS[3].load(Ordering::Relaxed)
+}
 
 /// A pool heap: write-back, in the PC's memory, with a buffer placed over
 /// all of it that the CPU maps (to clear tiles).
@@ -188,14 +275,19 @@ impl Pool {
     }
 }
 
-/// The tiles a reserved buffer holds; given back when it is destroyed.
-#[derive(Default)]
-struct Held(Mutex<Vec<(u32, u32)>>);
+/// The tiles a reserved buffer holds; given back when it is destroyed. And
+/// its side, for [`side_of`].
+struct Held {
+    tiles: Mutex<Vec<(u32, u32)>>,
+    side: std::sync::OnceLock<std::sync::Weak<Side>>,
+    kind: Kind,
+}
 
 /// A copy's sparse side: the reserved buffer, and which of its tiles have
 /// memory.
 pub(crate) struct Side {
     resource: ID3D12Resource,
+    kind: Kind,
     tiles: u32,
     /// A bit per tile: given memory.
     mapped: Box<[AtomicU64]>,
@@ -218,6 +310,10 @@ impl Side {
 
     pub(crate) fn is_dense(&self) -> bool {
         self.dense.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn kind(&self) -> Kind {
+        self.kind
     }
 
     /// Tiles given memory now.
@@ -243,8 +339,9 @@ impl Side {
             (taken, heaps)
         };
         // Held from now on: given back with the buffer even if the mapping fails.
-        self.held.0.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&taken);
+        self.held.tiles.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&taken);
         STATS[2].fetch_add(taken.len() as u64, Ordering::Relaxed);
+        BY_KIND[self.kind as usize][2].fetch_add(taken.len() as u64, Ordering::Relaxed);
         // One call per heap: its tiles' coordinates and the heap's tiles.
         let mut by_heap: std::collections::BTreeMap<u32, (Vec<D3D12_TILED_RESOURCE_COORDINATE>, Vec<u32>)> = Default::default();
         for (&tile, &(h, t)) in want.iter().zip(&taken) {
@@ -313,7 +410,7 @@ impl Side {
         let tiles: Vec<u32> = (0..self.tiles).filter(|&t| !self.is_mapped(t)).collect();
         self.map(&tiles)?;
         if STATS[6].fetch_add(1, Ordering::Relaxed) < 8 {
-            tracing::info!(tiles = self.tiles, "a sparse host copy was given memory in every tile (shaders may write it)");
+            tracing::info!(tiles = self.tiles, kind = ?self.kind, "a sparse host copy was given memory in every tile (shaders may write it)");
         }
         Ok(())
     }
@@ -358,7 +455,7 @@ pub(crate) fn all_zero(bytes: &[u8]) -> bool {
 }
 
 /// A reserved buffer of `size` bytes with no memory yet, and its side.
-pub(crate) fn make(device: &ID3D12Device, size: u64) -> Option<(ID3D12Resource, Arc<Side>)> {
+pub(crate) fn make(device: &ID3D12Device, size: u64, kind: Kind) -> Option<(ID3D12Resource, Arc<Side>)> {
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: plain creation.
     let ok = unsafe { device.CreateReservedResource(&buffer_desc(size.max(1)), D3D12_RESOURCE_STATE_COMMON, None, &mut made) };
@@ -371,33 +468,69 @@ pub(crate) fn make(device: &ID3D12Device, size: u64) -> Option<(ID3D12Resource, 
     }
     let resource = made?;
     let tiles = size.div_ceil(TILE as u64).max(1) as u32;
-    let held = Arc::new(Held::default());
+    let held = Arc::new(Held { tiles: Mutex::new(Vec::new()), side: std::sync::OnceLock::new(), kind });
     give_back_when_gone(&resource, held.clone(), size);
     STATS[0].fetch_add(1, Ordering::Relaxed);
     STATS[1].fetch_add(size, Ordering::Relaxed);
     STATS[7].fetch_add(1, Ordering::Relaxed);
+    BY_KIND[kind as usize][0].fetch_add(1, Ordering::Relaxed);
+    BY_KIND[kind as usize][1].fetch_add(size, Ordering::Relaxed);
     let side = Side {
         resource: resource.clone(),
+        kind,
         tiles,
         mapped: (0..tiles.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
         dense: AtomicBool::new(false),
-        held,
+        held: held.clone(),
         lock: Mutex::new(()),
     };
-    Some((resource, Arc::new(side)))
+    let side = Arc::new(side);
+    let _ = held.side.set(Arc::downgrade(&side));
+    Some((resource, side))
 }
 
-/// The memory line: sides alive and their bytes, tiles given, the pool.
+/// The side of a reserved buffer [`make`] made, while the side is alive: for a
+/// caller that was handed only the buffer (`shadow::card_for` and
+/// `shadow::window_card_for` give the card side as a buffer).
+pub(crate) fn side_of(resource: &ID3D12Resource) -> Option<Arc<Side>> {
+    let mut object: *mut c_void = std::ptr::null_mut();
+    let mut size = size_of::<*mut c_void>() as u32;
+    // SAFETY: asks for the interface set by `give_back_when_gone` under KEY: D3D12 writes its
+    // pointer with a reference added, which `from_raw` takes over and drops at the end.
+    unsafe {
+        resource.GetPrivateData(&KEY, &mut size, Some((&raw mut object).cast())).ok()?;
+        if object.is_null() || size as usize != size_of::<*mut c_void>() {
+            return None;
+        }
+        let object = IUnknown::from_raw(object);
+        // Only ours are set under KEY: a `Release`.
+        let release = &*object.as_raw().cast::<Release>();
+        release.held.side.get().and_then(std::sync::Weak::upgrade)
+    }
+}
+
+/// The memory line: sides alive and their bytes, tiles given, the pool; and
+/// by population.
 pub(crate) fn log_line() {
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
+    let k = |kind: Kind| {
+        let b = &BY_KIND[kind as usize];
+        let [n, bytes, tiles] = [0, 1, 2].map(|i| b[i].load(Ordering::Relaxed));
+        format!("{n} of {} MB with {} MB given", bytes >> 20, (tiles * TILE as u64) >> 20)
+    };
     tracing::info!(
-        "sparse host copies (VICTORY_SPARSE_ONE_SIDED=1): {} alive of {} MB, {} MB of them given memory ({} tiles); the pool's heaps {} MB; \
+        "sparse host copies (VICTORY_SPARSE_ONE_SIDED/_WINDOWS/_CARD_ALL): {} alive of {} MB, {} MB of them given memory ({} tiles); the pool's heaps {} MB; \
+         title buffers {}, windows {}, windows' second sides {}, CARD_ALL's second sides {}; \
          since the start {} made, {} made dense, {} mapping calls in {} ms ({} failed), {} tiles given",
         s[0],
         s[1] >> 20,
         (s[2] * TILE as u64) >> 20,
         s[2],
         s[3] >> 20,
+        k(Kind::OneSided),
+        k(Kind::Window),
+        k(Kind::WindowOwn),
+        k(Kind::CardAll),
         s[7],
         s[6],
         s[4],
@@ -467,10 +600,14 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         let left = (*this.cast::<Release>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Release>());
-            let tiles = std::mem::take(&mut *gone.held.0.lock().unwrap_or_else(|e| e.into_inner()));
+            let tiles = std::mem::take(&mut *gone.held.tiles.lock().unwrap_or_else(|e| e.into_inner()));
             STATS[0].fetch_sub(1, Ordering::Relaxed);
             STATS[1].fetch_sub(gone.size, Ordering::Relaxed);
             STATS[2].fetch_sub(tiles.len() as u64, Ordering::Relaxed);
+            let by = &BY_KIND[gone.held.kind as usize];
+            by[0].fetch_sub(1, Ordering::Relaxed);
+            by[1].fetch_sub(gone.size, Ordering::Relaxed);
+            by[2].fetch_sub(tiles.len() as u64, Ordering::Relaxed);
             pool().give(&tiles);
         }
         left
@@ -487,7 +624,7 @@ pub(crate) mod tests {
 
     const TILE: u64 = 64 << 10;
 
-    fn state() -> (u64, u64, u64) {
+    pub(crate) fn state() -> (u64, u64, u64) {
         // SAFETY: plain queries into zeroed structures of the right size.
         unsafe {
             let mut m: MEMORYSTATUSEX = std::mem::zeroed();
@@ -500,7 +637,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn say(what: &str, was: (u64, u64, u64), now: (u64, u64, u64)) {
+    pub(crate) fn say(what: &str, was: (u64, u64, u64), now: (u64, u64, u64)) {
         let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
         eprintln!(
             "{what}: available physical {:+.0} MiB, working set {:+.0} MiB, private commit {:+.0} MiB",
@@ -866,7 +1003,7 @@ pub(crate) mod tests {
         let before = state();
 
         // Sparse: the sides, tiles given where the bytes are not zeros, the bytes sent by the card.
-        let sides: Vec<_> = (0..N).map(|_| super::make(device, LEN as u64).expect("a sparse side")).collect();
+        let sides: Vec<_> = (0..N).map(|_| super::make(device, LEN as u64, super::Kind::OneSided).expect("a sparse side")).collect();
         let made = state();
         say("sparse: reserved buffers made", before, made);
         let mut rig = Rig::new(device);
@@ -1052,5 +1189,240 @@ pub(crate) mod tests {
         eprintln!("after: tiles given {}, sides alive {}, the pool's heaps {} MiB (one kept)", s(2), s(0), s(3) >> 20);
         assert_eq!(s(2), 0);
         assert_eq!(s(0), 0);
+    }
+
+    /// `VICTORY_SPARSE_LEAST_KB` and the size rule.
+    #[test]
+    fn least_and_wanted() {
+        assert_eq!(super::least_of(None), super::LEAST);
+        assert_eq!(super::least_of(Some(1024)), 1 << 20);
+        assert_eq!(super::least_of(Some(64)), 64 << 10);
+        assert_eq!(super::least_of(Some(100)), super::LEAST, "not a multiple of 64");
+        assert_eq!(super::least_of(Some(0)), super::LEAST);
+        let least = super::LEAST;
+        assert!(!super::wanted(false, 8 << 20, least), "switch off");
+        assert!(!super::wanted(true, least - 1, least));
+        assert!(super::wanted(true, least, least), "a 4 MiB window (a pool piece today) is taken");
+        assert!(super::wanted(true, 6 << 20, least), "a 6 MiB window (unsized ask: 4 MiB cell and 2 MiB reach)");
+        assert!(!super::wanted(true, 1 << 30, least), "the compare counts in 32 bits");
+    }
+
+    /// Vertex and index fetch (the input assembler) from a sparse side whose
+    /// tiles have memory in places: what lies in tiles without memory is read
+    /// as zeros, and the draw runs. Tier 4 says so; this card shows it.
+    ///
+    /// A point list of 64 points, all on the one pixel, each point's pixel
+    /// shader writing what its vertex brought (a word of the vertex buffer and
+    /// `SV_VertexID`) to a buffer at `SV_PrimitiveID`. The side has 4 tiles:
+    /// 0 and 2 with memory (bytes), 1 and 3 without.
+    /// - Not indexed, the vertex buffer's view begins 32 vertices before tile
+    ///   1: points 0-31 read tile 0, 32-63 tile 1 (no memory: zeros).
+    /// - Indexed (32-bit), the index buffer's view begins 32 indices before
+    ///   tile 3: indices 0-31 from tile 2 (31 down to 0), 32-63 from tile 3
+    ///   (no memory: index 0, vertex 0).
+    #[test]
+    #[ignore = "needs the card; run by hand"]
+    fn input_assembler_reads_tiles_without_memory_as_zeros() {
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_POINTLIST, ID3DBlob};
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32B32A32_UINT};
+        use windows::core::s;
+        let Some(host) = crate::host::host() else {
+            eprintln!("no D3D12 device");
+            return;
+        };
+        let device = &host.device;
+        const LEN: usize = 4 * super::TILE;
+        const STRIDE: usize = 16;
+        const POINTS: usize = 64;
+        let vb_at = super::TILE - 32 * STRIDE;
+        let ib_at = 3 * super::TILE - 32 * 4;
+        // The copy's bytes: vertices 0-31 (in tile 0) hold 0x1000 + i, then 0xa, 0xb, 0xc;
+        // indices 0-31 (in tile 2) are 31 - j; tiles 1 and 3 all zeros.
+        let mut bytes = vec![0u8; LEN];
+        for i in 0..32 {
+            for (k, w) in [0x1000 + i as u32, 0xa, 0xb, 0xc].into_iter().enumerate() {
+                let at = vb_at + i * STRIDE + 4 * k;
+                bytes[at..at + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            let at = ib_at + 4 * i;
+            bytes[at..at + 4].copy_from_slice(&(31 - i as u32).to_le_bytes());
+        }
+        let (resource, side) = super::make(device, LEN as u64, super::Kind::OneSided).expect("a sparse side");
+        side.map_nonzero(&[(0, LEN)], |at, to| to.copy_from_slice(&bytes[at..at + to.len()])).expect("mapped");
+        assert!(side.is_mapped(0) && !side.is_mapped(1) && side.is_mapped(2) && !side.is_mapped(3));
+        let mut rig = Rig::new(device);
+        let upload = committed(device, D3D12_HEAP_TYPE_UPLOAD, LEN as u64, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let mut up = std::ptr::null_mut();
+        // SAFETY: the upload buffer's own mapping.
+        unsafe {
+            upload.Map(0, None, Some(&mut up)).expect("mapped");
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), up.cast::<u8>(), LEN);
+            upload.Unmap(0, None);
+        }
+        // The send, as the host does it: the whole copy (zeros into tiles 1 and 3 are dropped).
+        rig.run(|list| unsafe { list.CopyBufferRegion(&resource, 0, &upload, 0, LEN as u64) });
+
+        const SOURCE: &str = "#define RS \"RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT), UAV(u0)\"\n\
+            struct VI { uint4 v : V; uint id : SV_VertexID; };\n\
+            struct VO { float4 p : SV_Position; nointerpolation uint2 d : D; };\n\
+            [RootSignature(RS)] VO vs(VI i) { VO o; o.p = float4(0, 0, 0.5, 1); o.d = uint2(i.v.x, i.id); return o; }\n\
+            RWByteAddressBuffer o : register(u0);\n\
+            [RootSignature(RS)] void ps(VO i, uint prim : SV_PrimitiveID) { o.Store2(prim * 8, i.d); }\n";
+        let compile = |entry: windows::core::PCSTR, target: windows::core::PCSTR| -> Vec<u8> {
+            let mut code: Option<ID3DBlob> = None;
+            let mut errors: Option<ID3DBlob> = None;
+            // SAFETY: the source and names live through the call; then the blobs' bytes.
+            unsafe {
+                let made = D3DCompile(SOURCE.as_ptr().cast(), SOURCE.len(), s!("ia"), None, None, entry, target, 0, 0, &mut code, Some(&mut errors));
+                if made.is_err() {
+                    let e = errors.expect("errors");
+                    panic!("{}", String::from_utf8_lossy(std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize())));
+                }
+                let code = code.expect("code");
+                std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize()).to_vec()
+            }
+        };
+        let (vs, ps) = (compile(s!("vs"), s!("vs_5_1")), compile(s!("ps"), s!("ps_5_1")));
+        // SAFETY: plain creation from the compiled bytes.
+        let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &vs) }.expect("a root signature");
+        let elements = [D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: s!("V"),
+            SemanticIndex: 0,
+            Format: DXGI_FORMAT_R32G32B32A32_UINT,
+            InputSlot: 0,
+            AlignedByteOffset: 0,
+            InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+            InstanceDataStepRate: 0,
+        }];
+        let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            // SAFETY: a borrowed pointer, not released by the description.
+            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+            VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs.as_ptr().cast(), BytecodeLength: vs.len() },
+            PS: D3D12_SHADER_BYTECODE { pShaderBytecode: ps.as_ptr().cast(), BytecodeLength: ps.len() },
+            SampleMask: u32::MAX,
+            RasterizerState: D3D12_RASTERIZER_DESC {
+                FillMode: D3D12_FILL_MODE_SOLID,
+                CullMode: D3D12_CULL_MODE_NONE,
+                DepthClipEnable: true.into(),
+                ..Default::default()
+            },
+            InputLayout: D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: elements.as_ptr(), NumElements: elements.len() as u32 },
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT,
+            NumRenderTargets: 0,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        desc.BlendState.RenderTarget[0].RenderTargetWriteMask = 0;
+        // SAFETY: a description whose arrays live through the call.
+        let pso: ID3D12PipelineState = unsafe { device.CreateGraphicsPipelineState(&desc) }.expect("a pipeline");
+
+        let out_bytes = (POINTS * 8) as u64;
+        let out = {
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation.
+            unsafe {
+                device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &buffer_desc(out_bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_TEXTURE_LAYOUT_ROW_MAJOR),
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        None,
+                        &mut made,
+                    )
+                    .expect("a buffer");
+            }
+            made.expect("a buffer")
+        };
+        let marks = committed(device, D3D12_HEAP_TYPE_UPLOAD, out_bytes, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let readback = committed(device, D3D12_HEAP_TYPE_READBACK, out_bytes, D3D12_RESOURCE_STATE_COPY_DEST);
+        // SAFETY: the upload buffer's own mapping: 0xffffffff where no point wrote.
+        unsafe {
+            let mut at = std::ptr::null_mut();
+            marks.Map(0, None, Some(&mut at)).expect("mapped");
+            std::ptr::write_bytes(at.cast::<u8>(), 0xff, out_bytes as usize);
+            marks.Unmap(0, None);
+        }
+        let barrier = |before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES| D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    // SAFETY: a borrowed pointer, not released by the barrier.
+                    pResource: unsafe { std::mem::transmute_copy(&out) },
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: before,
+                    StateAfter: after,
+                }),
+            },
+            ..Default::default()
+        };
+        // SAFETY: a live buffer.
+        let base = unsafe { resource.GetGPUVirtualAddress() };
+        let draw = |rig: &mut Rig, indexed: bool| -> Vec<[u32; 2]> {
+            rig.run(|list| unsafe {
+                list.CopyBufferRegion(&out, 0, &marks, 0, out_bytes);
+                list.ResourceBarrier(&[barrier(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                list.SetGraphicsRootSignature(&root);
+                list.SetPipelineState(&pso);
+                list.SetGraphicsRootUnorderedAccessView(0, out.GetGPUVirtualAddress());
+                list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_POINTLIST);
+                list.RSSetViewports(&[D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: 1.0, Height: 1.0, MinDepth: 0.0, MaxDepth: 1.0 }]);
+                list.RSSetScissorRects(&[windows::Win32::Foundation::RECT { left: 0, top: 0, right: 1, bottom: 1 }]);
+                if indexed {
+                    // The vertex buffer over tile 0's vertices only (0-31 begin at `vb_at`).
+                    list.IASetVertexBuffers(
+                        0,
+                        Some(&[D3D12_VERTEX_BUFFER_VIEW { BufferLocation: base + vb_at as u64, SizeInBytes: (32 * STRIDE) as u32, StrideInBytes: STRIDE as u32 }]),
+                    );
+                    list.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW { BufferLocation: base + ib_at as u64, SizeInBytes: (POINTS * 4) as u32, Format: DXGI_FORMAT_R32_UINT }));
+                    list.DrawIndexedInstanced(POINTS as u32, 1, 0, 0, 0);
+                } else {
+                    list.IASetVertexBuffers(
+                        0,
+                        Some(&[D3D12_VERTEX_BUFFER_VIEW { BufferLocation: base + vb_at as u64, SizeInBytes: (POINTS * STRIDE) as u32, StrideInBytes: STRIDE as u32 }]),
+                    );
+                    list.DrawInstanced(POINTS as u32, 1, 0, 0);
+                }
+                list.ResourceBarrier(&[barrier(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.CopyBufferRegion(&readback, 0, &out, 0, out_bytes);
+                list.ResourceBarrier(&[barrier(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            });
+            let mut at = std::ptr::null_mut();
+            // SAFETY: read after the run was waited for.
+            unsafe {
+                readback.Map(0, None, Some(&mut at)).expect("mapped");
+                let got = std::slice::from_raw_parts(at.cast::<[u32; 2]>(), POINTS).to_vec();
+                readback.Unmap(0, None);
+                got
+            }
+        };
+        let vertices = draw(&mut rig, false);
+        let want_vertices: Vec<[u32; 2]> = (0..POINTS as u32).map(|i| [if i < 32 { 0x1000 + i } else { 0 }, i]).collect();
+        eprintln!(
+            "not indexed: points 0-31 (tile 0, memory) read {:x?}..; points 32-63 (tile 1, no memory) read {:x?}..; as expected {}; {}",
+            &vertices[..2],
+            &vertices[32..34],
+            vertices == want_vertices,
+            removed(device)
+        );
+        assert_eq!(vertices, want_vertices, "vertex fetch: tiles with memory read their bytes, tiles without read zeros");
+        let indexed = draw(&mut rig, true);
+        let want_indexed: Vec<[u32; 2]> = (0..POINTS as u32)
+            .map(|j| {
+                let v = if j < 32 { 31 - j } else { 0 };
+                [0x1000 + v, v]
+            })
+            .collect();
+        eprintln!(
+            "indexed: indices 0-31 (tile 2, memory) gave {:x?}..; indices 32-63 (tile 3, no memory) gave {:x?}..; as expected {}; {}",
+            &indexed[..2],
+            &indexed[32..34],
+            indexed == want_indexed,
+            removed(device)
+        );
+        assert_eq!(indexed, want_indexed, "index fetch: tiles without memory read as index 0");
+        // SAFETY: a plain query.
+        assert!(unsafe { device.GetDeviceRemovedReason() }.is_ok());
     }
 }

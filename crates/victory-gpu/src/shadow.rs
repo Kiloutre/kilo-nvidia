@@ -357,12 +357,15 @@ impl Drop for CardCpu {
 /// The last is set for a one-sided copy in a buffer of its own
 /// ([`ONE_SIDED_OWN`]), whatever the switch.
 ///
-/// With `VICTORY_SPARSE_ONE_SIDED=1`, a copy the card refused that would be one-sided in a
-/// write-back buffer of its own (bigger than [`crate::sparse::LEAST`]) gets two sides instead:
+/// With `sparse` (the caller's population's switch is on: `VICTORY_SPARSE_ONE_SIDED=1` for title
+/// buffers, `VICTORY_SPARSE_WINDOWS=1` for windows), a copy the card refused that would be
+/// one-sided in a write-back buffer (of [`crate::sparse::least`] or more) gets two sides instead:
 /// a CPU mirror as a copy in the card's memory has, and a sparse card side in the PC's memory
-/// (the last: [`crate::sparse::Side`]). Not counted in the card's bytes.
+/// (the last: [`crate::sparse::Side`]). Not counted in the card's bytes. A card side `make_card`
+/// gave that is sparse (`VICTORY_SPARSE_CARD_ALL`'s second sides, `VICTORY_SPARSE_WINDOWS`'s
+/// second sides of windows with `VICTORY_WINDOWS_OWN`) is given as the last too.
 #[allow(clippy::type_complexity)]
-fn buffer_sides_fresh(size: u64, make_card: fn(u64) -> Option<ID3D12Resource>, counted: &AtomicU64)
+fn buffer_sides_fresh(size: u64, make_card: fn(u64) -> Option<ID3D12Resource>, counted: &AtomicU64, sparse: Option<crate::sparse::Kind>)
     -> Option<(ID3D12Resource, *mut u8, Option<CardCpu>, Option<crate::zeroskip::Fresh>, bool, Option<Arc<crate::sparse::Side>>)>
 {
     let host = host()?;
@@ -375,22 +378,22 @@ fn buffer_sides_fresh(size: u64, make_card: fn(u64) -> Option<ID3D12Resource>, c
     };
     if CardCpu::private_enabled() {
         if let Some(gpu) = make_card(size) {
+            let side = crate::sparse::side_of(&gpu);
             if mirror_lazy() {
                 LAZY_CPU[0].fetch_add(size, Ordering::Relaxed);
-                return Some((gpu, std::ptr::null_mut(), Some(CardCpu::Lazy { size, late: std::sync::OnceLock::new() }), None, false, None));
+                return Some((gpu, std::ptr::null_mut(), Some(CardCpu::Lazy { size, late: std::sync::OnceLock::new() }), None, false, side));
             }
             if let Some((cpu, data)) = CardCpu::allocate(size) {
-                return Some((gpu, data, Some(cpu), None, false, None));
+                return Some((gpu, data, Some(cpu), None, false, side));
             }
             counted.fetch_sub(size, Ordering::Relaxed);
             return None;
         }
-        if crate::sparse::on()
-            && size > crate::sparse::LEAST
-            && size < 1 << 30
+        if let Some(kind) = sparse
+            && crate::sparse::wanted(true, size, crate::sparse::least())
             && cards()
             && host.card_ready()
-            && let Some((gpu, side)) = crate::sparse::make(&host.device, size)
+            && let Some((gpu, side)) = crate::sparse::make(&host.device, size, kind)
         {
             if mirror_lazy() {
                 LAZY_CPU[0].fetch_add(size, Ordering::Relaxed);
@@ -405,7 +408,10 @@ fn buffer_sides_fresh(size: u64, make_card: fn(u64) -> Option<ID3D12Resource>, c
     }
     let (buffer, data) = host.shared_buffer(size)?;
     Some(match make_card(size) {
-        Some(gpu) => (gpu, data, Some(CardCpu::Shared(buffer)), None, false, None),
+        Some(gpu) => {
+            let side = crate::sparse::side_of(&gpu);
+            (gpu, data, Some(CardCpu::Shared(buffer)), None, false, side)
+        }
         None => (buffer, data, None, None, false, None),
     })
 }
@@ -1464,7 +1470,16 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     if !cards() || !host.card_ready() {
         return None;
     }
-    let (buffer, _) = host.shared_buffer(size)?;
+    // With `VICTORY_SPARSE_CARD_ALL=1` a reserved buffer whose tiles get memory only where the
+    // copy holds bytes other than zeros ([`crate::sparse`]; the caller finds its side with
+    // `sparse::side_of`). Counted in the card's bytes as the write-back side it replaces.
+    let buffer = match crate::sparse::wanted(crate::sparse::card_all_on(), size, crate::sparse::least())
+        .then(|| crate::sparse::make(&host.device, size, crate::sparse::Kind::CardAll))
+        .flatten()
+    {
+        Some((buffer, _side)) => buffer,
+        None => host.shared_buffer(size)?.0,
+    };
     CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
     Some(buffer)
 }
@@ -2308,7 +2323,12 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     // The second side is system memory: it is counted in the placement ledger, not against
-    // the windows' device-local budget.
+    // the windows' device-local budget. Sparse with `VICTORY_SPARSE_WINDOWS=1` ([`crate::sparse`]).
+    if crate::sparse::wanted(crate::sparse::windows_on(), size, crate::sparse::least())
+        && let Some((buffer, _side)) = crate::sparse::make(&host.device, size, crate::sparse::Kind::WindowOwn)
+    {
+        return Some(buffer);
+    }
     let (buffer, _) = host.shared_buffer(size)?;
     Some(buffer)
 }
@@ -6682,7 +6702,7 @@ impl Drop for Shadow {
         }
         crate::residency::fallback_freed(self.fallback.0, self.fallback.1);
         sys_side(self.window, self.card.is_some(), self.fallback.0, self.fallback.1, false);
-        if self.card.is_some() && self.fallback.0 > 0 {
+        if self.second_side_counted() {
             SYSTEM_SECOND_SIDE_BYTES.fetch_sub(self.fallback.0, Ordering::Relaxed);
         }
         if let Some((class, size)) = self.own_class {
@@ -6709,8 +6729,9 @@ impl Drop for Shadow {
             CARD_BYTES[0].fetch_sub(self.width(), Ordering::Relaxed);
         }
         if let Some(card) = &mut self.card {
-            if self.sparse.is_some() {
-                // Never counted in the card's bytes ([`buffer_sides_fresh`]).
+            if self.sparse.as_ref().is_some_and(|s| s.kind() != crate::sparse::Kind::CardAll) {
+                // Never counted in the card's bytes ([`buffer_sides_fresh`], [`window_card_for`]).
+                // (`VICTORY_SPARSE_CARD_ALL`'s are, by [`card_for`], as the side they replace.)
             } else if card.arena == Arena::OnCard {
                 ARENA_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else if card.arena == Arena::Spilled {
@@ -7213,7 +7234,8 @@ pub(crate) fn copy_places() -> [u64; 5] {
         FILE_CPU_BYTES.load(Ordering::Relaxed),
         PRIVATE_CPU_BYTES.load(Ordering::Relaxed),
         crate::residency::fallback_live_bytes(),
-        SYSTEM_SECOND_SIDE_BYTES.load(Ordering::Relaxed),
+        // Sparse sides take the pool's heaps, not their lengths ([`Shadow::second_side_counted`]).
+        SYSTEM_SECOND_SIDE_BYTES.load(Ordering::Relaxed) + crate::sparse::pool_bytes(),
         ARENA_SPILLED_BYTES.load(Ordering::Relaxed),
     ]
 }
@@ -7705,8 +7727,14 @@ impl Shadow {
     /// ([`title_memory_gpu_readonly`]) when `VICTORY_GPU_RO_SKIP` is enabled.
     pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64, pipeline: usize) {
         let _ = pipeline;
-        // Shaders may store anywhere in a sparse card side: memory in every tile first.
+        // Shaders may store anywhere in a sparse card side: memory in every tile first. Also in
+        // the copies this one took the place of ([`grow`], held moves) that a slot still shows:
+        // the shaders may write through that slot. (A view made on such a copy made it dense when
+        // it was made, [`Shadow::uav_made`]; this is for a write declared on the newer copy only.)
         self.sparse_dense();
+        if self.sparse.is_some() {
+            self.forward(address, len, |before, _, _| before.sparse_dense());
+        }
         if self.place.is_some() {
             list.note_batch_write(address, len);
             return;
@@ -9430,6 +9458,14 @@ impl Shadow {
         self.sparse_dense();
     }
 
+    /// Whether this copy's GPU side is a second copy of its bytes in system memory
+    /// ([`SYSTEM_SECOND_SIDE_BYTES`]): it has a CPU side and its GPU side is not the card's own
+    /// memory. Not for a sparse side: what it takes is the pool's heaps
+    /// ([`crate::sparse::pool_bytes`], added in [`copy_places`]).
+    fn second_side_counted(&self) -> bool {
+        self.card.is_some() && self.fallback.0 > 0 && self.sparse.is_none()
+    }
+
     /// Of a sparse copy ([`Shadow::sparse`]), before the sends of `ranges` (offsets in the copy,
     /// [`card_dirty`]): the tiles without memory where the CPU side's bytes there (the mirror's,
     /// or title memory's for a copy with none) are not all zeros get memory, so the sends land.
@@ -10431,7 +10467,7 @@ mod land_tests {
             title_bytes()[t * TILE + 8192..t * TILE + 12288].iter_mut().enumerate().for_each(|(i, b)| *b = (i as u8) | 1);
         }
         let mirror = memory(LEN, false) as *mut u8;
-        let (resource, side) = crate::sparse::make(&host.device, LEN as u64).expect("a sparse side");
+        let (resource, side) = crate::sparse::make(&host.device, LEN as u64, crate::sparse::Kind::OneSided).expect("a sparse side");
         let (staging, _) = host.shared_buffer(4096).expect("a name for the staging");
         let shadow = std::sync::Arc::new_cyclic(|me| {
             let mut shadow = Shadow::new(resource.clone(), mirror, 0, title as u64, LEN as u64);
@@ -10531,6 +10567,328 @@ mod land_tests {
         assert!(card_side(&mut rig) == title_bytes().to_vec(), "made dense, the bytes are the same");
         eprintln!("after the title wrote a zero tile: {} tiles; made dense: all {tiles}; {}", tiles / 4 + 1, crate::sparse::STATS[2].load(std::sync::atomic::Ordering::Relaxed));
         drop(shadow);
+    }
+
+    /// Census-shaped title bytes of copy `c`, `len` long. `runs`: the bytes come in blocks of
+    /// 16-512 KiB (4 KiB aligned) with zeros between them, about 31% of the 4 KiB pages holding
+    /// bytes, as the page census found in the 1-16 MB write-back buffers (1,125 of 1,620 resident
+    /// MB zero pages); the 64 KiB-tile fraction this gives is what the test reports. Not `runs`:
+    /// the same share of pages holding bytes, each page on its own (the worst case for tiles).
+    fn census_bytes(c: usize, len: usize, runs: bool) -> Vec<u8> {
+        const PAGE: usize = 4096;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64 ^ (c as u64).wrapping_mul(0x1000_0001);
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut bytes = vec![0u8; len];
+        let mut fill = |at: usize, n: usize, salt: u64| {
+            for (i, b) in bytes[at..at + n].iter_mut().enumerate() {
+                *b = ((i as u64).wrapping_mul(31) ^ salt) as u8 | 1;
+            }
+        };
+        let pages = len / PAGE;
+        if runs {
+            let mut at = 0;
+            while at < pages {
+                // A gap of zeros, then a block: on average 31% of pages hold bytes.
+                let block = 4 + (next() % 125) as usize; // 16 KiB to 512 KiB
+                let gap = (block as f64 * 69.0 / 31.0 * (0.5 + (next() % 1000) as f64 / 1000.0)) as usize;
+                at += gap;
+                let n = block.min(pages.saturating_sub(at));
+                if n > 0 {
+                    let salt = next();
+                    fill(at * PAGE, n * PAGE, salt);
+                }
+                at += block;
+            }
+        } else {
+            for p in 0..pages {
+                if next() % 100 < 31 {
+                    let salt = next();
+                    fill(p * PAGE, PAGE, salt);
+                }
+            }
+        }
+        bytes
+    }
+
+    /// The shape of [`census_bytes`] for the census-shaped tests: bytes in blocks, or with
+    /// `VICTORY_TEST_SPARSE_SHAPE=pages` pages on their own. One per process: the driver keeps
+    /// what a first population let go and gives it to the next, which hides today's cost.
+    fn census_runs() -> bool {
+        std::env::var("VICTORY_TEST_SPARSE_SHAPE").map_or(true, |v| v != "pages")
+    }
+
+    /// A copy as `made_window` (`window`) or `lookup_buffer` makes it with the bench's
+    /// `VICTORY_MIRROR_LAZY=1`: no CPU mirror yet, and the sparse side `side` (over `resource`)
+    /// as its card side.
+    fn lazy_sparse_copy(
+        resource: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        side: std::sync::Arc<crate::sparse::Side>,
+        title: usize,
+        len: usize,
+        window: bool,
+    ) -> std::sync::Arc<Shadow> {
+        // SAFETY: a live buffer.
+        let gpu = unsafe { resource.GetGPUVirtualAddress() };
+        std::sync::Arc::new_cyclic(|me| {
+            let mut shadow = Shadow::new(resource.clone(), std::ptr::null_mut(), gpu, title as u64, len as u64);
+            super::LAZY_CPU[0].fetch_add(len as u64, Ordering::Relaxed);
+            shadow.window = window;
+            shadow.card = Some(Card {
+                staging: super::CardCpu::Lazy { size: len as u64, late: std::sync::OnceLock::new() },
+                before: std::sync::OnceLock::new(),
+                before_lock: Mutex::new(()),
+                dirty: Mutex::default(),
+                sent: Mutex::default(),
+                touched: Default::default(),
+                me: std::sync::OnceLock::from(me.clone()),
+                size: len as u64,
+                arena: super::Arena::No,
+            });
+            if side.kind() == crate::sparse::Kind::CardAll {
+                // Counted in the card's bytes as `card_for` counts it (`Drop` takes it off).
+                super::CARD_BYTES[0].fetch_add(len as u64, Ordering::Relaxed);
+            }
+            shadow.sparse = Some(side);
+            shadow.know_zeros_as_made();
+            shadow
+        })
+    }
+
+    /// One census-shaped population, as today and sparse, on this card: the PC's memory each
+    /// takes, and that the card reads every title byte through the sparse sides after the
+    /// refresh, the sends' one place ([`super::card_dirty`]: tiles given) and the host's send.
+    /// `today` makes today's GPU side of a copy of `len` bytes (a write-back buffer the CPU
+    /// writes, as the refresh of a one-sided copy does, or the send of a second side).
+    #[allow(clippy::type_complexity)]
+    fn sparse_population(
+        name: &str,
+        sizes: &[usize],
+        window: bool,
+        kind: crate::sparse::Kind,
+        runs: bool,
+        today: &dyn Fn(u64) -> (windows::Win32::Graphics::Direct3D12::ID3D12Resource, *mut u8),
+    ) -> Option<[f64; 3]> {
+        use crate::sparse::TILE;
+        use crate::sparse::tests::{Rig, committed, say, state};
+        use windows::Win32::Graphics::Direct3D12::*;
+        let host = crate::host::host()?;
+        let total: usize = sizes.iter().sum();
+        let titles: Vec<(usize, usize)> = sizes
+            .iter()
+            .enumerate()
+            .map(|(c, &len)| {
+                let title = memory(len, false);
+                // SAFETY: the title memory, `len` bytes.
+                unsafe { std::slice::from_raw_parts_mut(title as *mut u8, len) }.copy_from_slice(&census_bytes(c, len, runs));
+                (title, len)
+            })
+            .collect();
+        // SAFETY: each title memory, its length.
+        let bytes_of = |&(title, len): &(usize, usize)| unsafe { std::slice::from_raw_parts(title as *const u8, len) };
+        let tiles: usize = titles.iter().map(|t| bytes_of(t).chunks(TILE).filter(|c| !crate::sparse::all_zero(c)).count()).sum();
+        let pages: usize = titles.iter().map(|t| bytes_of(t).chunks(4096).filter(|c| !crate::sparse::all_zero(c)).count()).sum();
+        eprintln!(
+            "{name}: {} copies, {} MiB; 4 KiB pages holding bytes {:.0}%, 64 KiB tiles holding bytes {:.0}% ({})",
+            sizes.len(),
+            total >> 20,
+            100.0 * (pages * 4096) as f64 / total as f64,
+            100.0 * (tiles * TILE) as f64 / total as f64,
+            if runs { "bytes in blocks" } else { "pages on their own" }
+        );
+
+        let most = *sizes.iter().max().expect("copies");
+        let mut rig = Rig::new(&host.device);
+        let upload = committed(&host.device, D3D12_HEAP_TYPE_UPLOAD, most as u64, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let readback = committed(&host.device, D3D12_HEAP_TYPE_READBACK, most as u64, D3D12_RESOURCE_STATE_COPY_DEST);
+        // As today.
+        let start = state();
+        let made: Vec<_> = titles.iter().map(|t| today(t.1 as u64)).collect();
+        for ((_, data), t) in made.iter().zip(&titles) {
+            // SAFETY: inside the buffer's mapping.
+            unsafe { std::ptr::copy_nonoverlapping(bytes_of(t).as_ptr(), *data, t.1) };
+        }
+        let as_today = state();
+        say(&format!("{name}, as today"), start, as_today);
+        drop(made);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+
+        // Sparse, through the copies.
+        let before = state();
+        let made_at = crate::sparse::STATS[4].load(Ordering::Relaxed);
+        let copies: Vec<_> = titles
+            .iter()
+            .map(|&(title, len)| {
+                let (resource, side) = crate::sparse::make(&host.device, len as u64, kind).expect("a sparse side");
+                // As `buffer_sides_fresh` finds a sparse side `card_for` / `window_card_for` made.
+                let found = crate::sparse::side_of(&resource).expect("the side of the buffer");
+                assert!(std::sync::Arc::ptr_eq(&found, &side) && found.kind() == kind);
+                drop(found);
+                let shadow = lazy_sparse_copy(&resource, side.clone(), title, len, window);
+                (resource, side, shadow)
+            })
+            .collect();
+        let began = std::time::Instant::now();
+        for (_, _, shadow) in &copies {
+            shadow.copy(shadow.start as usize, (shadow.start + shadow.len) as usize);
+        }
+        // The sends' one place: every copy's ranges, tiles given where the title's bytes are not zeros.
+        let taken = super::card_dirty(0);
+        let looked = began.elapsed();
+        let mut sent = 0usize;
+        for (resource, _, shadow) in &copies {
+            let Some((_, ranges)) = taken.iter().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) else {
+                panic!("a copy with nothing to send");
+            };
+            let mut up = std::ptr::null_mut();
+            // SAFETY: the upload buffer's mapping; the title's ranges.
+            unsafe {
+                upload.Map(0, None, Some(&mut up)).expect("mapped");
+                for &(a, b) in ranges.iter() {
+                    std::ptr::copy_nonoverlapping((shadow.start as usize + a) as *const u8, up.cast::<u8>().add(a), b - a);
+                }
+                upload.Unmap(0, None);
+            }
+            rig.run(|list| {
+                for &(a, b) in ranges.iter() {
+                    // SAFETY: live buffers, the range inside both.
+                    unsafe { list.CopyBufferRegion(resource, a as u64, &upload, a as u64, (b - a) as u64) };
+                }
+            });
+            sent += ranges.iter().map(|r| r.1 - r.0).sum::<usize>();
+        }
+        drop(taken);
+        let sparse = state();
+        let given: u32 = copies.iter().map(|(_, s, _)| s.mapped_tiles()).sum();
+        say(
+            &format!(
+                "{name}, sparse ({given} tiles given, {} MiB; the pool's heaps {} MiB; {} MiB sent)",
+                (given as usize * TILE) >> 20,
+                crate::sparse::pool_bytes() >> 20,
+                sent >> 20
+            ),
+            before,
+            sparse,
+        );
+        eprintln!(
+            "({name}: refresh and tile mapping {:.1} ms in {} mapping calls)",
+            looked.as_secs_f64() * 1e3,
+            crate::sparse::STATS[4].load(Ordering::Relaxed) - made_at,
+        );
+        assert_eq!(given as usize, tiles, "tiles given exactly where the title holds bytes");
+        // The card reads the title's bytes, zeros and others.
+        let same = copies.iter().all(|(resource, _, shadow)| {
+            let len = shadow.len;
+            // SAFETY: live buffers.
+            rig.run(|list| unsafe { list.CopyBufferRegion(&readback, 0, resource, 0, len) });
+            let mut at = std::ptr::null_mut();
+            // SAFETY: read after the copy was waited for.
+            unsafe {
+                readback.Map(0, None, Some(&mut at)).expect("mapped");
+                let same = std::slice::from_raw_parts(at.cast::<u8>(), len as usize) == std::slice::from_raw_parts(shadow.start as *const u8, len as usize);
+                readback.Unmap(0, None);
+                same
+            }
+        });
+        eprintln!("{name}: the card reads every title byte through the sparse sides: {same}");
+        assert!(same);
+        let mib = |a: u64, b: u64| (b as f64 - a as f64) / (1u64 << 20) as f64;
+        // What today takes less what sparse takes, of each.
+        let saved = [
+            mib(as_today.0, start.0) - mib(sparse.0, before.0),
+            mib(start.1, as_today.1) - mib(before.1, sparse.1),
+            mib(start.2, as_today.2) - mib(before.2, sparse.2),
+        ];
+        eprintln!(
+            "{name}: sparse saves {:.0} MiB of available physical, {:.0} MiB of working set, {:.0} MiB of private commit ({:.0} / {:.0} / {:.0} MB per GB of copies)",
+            saved[0],
+            saved[1],
+            saved[2],
+            saved[0] * 1024.0 / (total >> 20) as f64,
+            saved[1] * 1024.0 / (total >> 20) as f64,
+            saved[2] * 1024.0 / (total >> 20) as f64
+        );
+        drop(copies);
+        for &(title, _) in &titles {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            // SAFETY: the base of a VirtualAlloc of ours, released once.
+            unsafe { VirtualFree(title as *mut _, 0, MEM_RELEASE) };
+        }
+        Some(saved)
+    }
+
+    /// `VICTORY_SPARSE_WINDOWS=1`, census-shaped: 48 windows of 6 MiB (an ask without a length:
+    /// the 4 MiB cell and the 2 MiB reach) and 16 of 4 MiB, as one-sided windows are today (a
+    /// write-back buffer of their own, or a pool piece for 4 MiB) and as lazy windows with a
+    /// sparse side ([`census_runs`] says the shape). Then growth: a longer window that took a shorter one's place forwards a
+    /// declared write's tiles, and a shader write's density, to the shorter one a slot still
+    /// shows (with `VICTORY_WINDOW_GROW=1` in the environment; said and skipped without).
+    #[test]
+    #[ignore = "needs the card; run by hand"]
+    fn sparse_windows_census_shaped() {
+        use crate::sparse::Kind;
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU
+        };
+        let sizes: Vec<usize> = std::iter::repeat_n(6 << 20, 48).chain(std::iter::repeat_n(4 << 20, 16)).collect();
+        let today = |len: u64| {
+            let (buffer, data, _own) = host.shared_buffer_fresh(len).expect("a write-back buffer");
+            (buffer, data)
+        };
+        sparse_population("windows", &sizes, true, Kind::Window, census_runs(), &today);
+
+        if !super::takeovers() {
+            eprintln!("growth: skipped (set VICTORY_WINDOW_GROW=1 in the environment to run it)");
+            return;
+        }
+        const OLD: usize = 6 << 20;
+        const NEW: usize = 8 << 20;
+        let title = memory(NEW, false);
+        // SAFETY: the title memory.
+        let first = unsafe { std::slice::from_raw_parts_mut(title as *mut u8, NEW) };
+        first[..4096].fill(7);
+        let (old_buffer, old_side) = crate::sparse::make(&host.device, OLD as u64, Kind::Window).expect("a sparse side");
+        let (new_buffer, new_side) = crate::sparse::make(&host.device, NEW as u64, Kind::Window).expect("a sparse side");
+        let old = lazy_sparse_copy(&old_buffer, old_side.clone(), title, OLD, true);
+        let new = lazy_sparse_copy(&new_buffer, new_side.clone(), title, NEW, true);
+        *new.before_me.lock().unwrap() = vec![std::sync::Arc::downgrade(&old)];
+        // A slot still shows the shorter window's buffer.
+        let slot = old.buffer.clone();
+        let list = host.new_list().expect("a list");
+        // A declared write (a copy into it) through the longer one, in tiles 10-11.
+        let at = title as u64 + 10 * crate::sparse::TILE as u64 + 100;
+        new.gpu_writes(&list, at, crate::sparse::TILE as u64);
+        let declared = (old_side.is_mapped(10) && old_side.is_mapped(11), new_side.is_mapped(10) && new_side.is_mapped(11));
+        eprintln!("growth: a declared write through the longer window gives tiles in it {} and in the shorter one {}", declared.1, declared.0);
+        assert!(declared.0 && declared.1);
+        // A shader write declared on the longer one: both dense.
+        new.shader_writes(&list, title as u64, 256, 0);
+        eprintln!("growth: a shader write declared on the longer window makes it dense {} and the shorter one {}", new_side.is_dense(), old_side.is_dense());
+        assert!(new_side.is_dense() && old_side.is_dense());
+        drop(list);
+        drop(slot);
+    }
+
+    /// `VICTORY_SPARSE_CARD_ALL=1`, census-shaped: refused title buffers' copies of 4-32 MiB with
+    /// `VICTORY_CARD_ALL`'s second side in system memory, today a write-back buffer
+    /// (`Host::shared_buffer`: a pool piece up to 4 MiB, a buffer of its own above) the send
+    /// fills, and sparse; with lazy mirrors, as the bench runs ([`census_runs`] says the shape).
+    #[test]
+    #[ignore = "needs the card; run by hand"]
+    fn sparse_card_all_census_shaped() {
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU
+        };
+        let sizes: Vec<usize> = [(4usize << 20, 8usize), (8 << 20, 8), (16 << 20, 8), (32 << 20, 4)]
+            .into_iter()
+            .flat_map(|(len, n)| std::iter::repeat_n(len, n))
+            .collect();
+        let today = |len: u64| host.shared_buffer(len).expect("a write-back buffer");
+        sparse_population("CARD_ALL second sides", &sizes, false, crate::sparse::Kind::CardAll, census_runs(), &today);
     }
 
     /// `VICTORY_ZERO_SKIP_SHARED=1`: a one-sided host copy in a write-back
@@ -11350,7 +11708,8 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
             entry.shadow = Some(shadow);
             return BufferHit::Found(entry.shadow.clone());
         }
-        let Some((buffer, data, cpu, one_fresh, own, sparse)) = buffer_sides_fresh(size, card_for, &CARD_BYTES[0]) else {
+        let sparse = crate::sparse::one_sided_on().then_some(crate::sparse::Kind::OneSided);
+        let Some((buffer, data, cpu, one_fresh, own, sparse)) = buffer_sides_fresh(size, card_for, &CARD_BYTES[0], sparse) else {
             // The copy made on a later ask forwards to the old one still.
             if let Some(chain) = moved {
                 MOVED_FROM.lock().unwrap_or_else(|e| e.into_inner()).push((key, chain, crate::host::now_ms()));
@@ -11406,7 +11765,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
             shadow.fallback = (size, admission.err().unwrap_or(crate::residency::Fallback::AllocationFailed));
             crate::residency::fallback_add(shadow.fallback.0, shadow.fallback.1);
             sys_side(false, shadow.card.is_some(), shadow.fallback.0, shadow.fallback.1, true);
-            if shadow.card.is_some() {
+            if shadow.second_side_counted() {
                 SYSTEM_SECOND_SIDE_BYTES.fetch_add(shadow.fallback.0, Ordering::Relaxed);
             }
         } else if shadow.card.is_some() {
@@ -11950,7 +12309,11 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     }
     let card_side: fn(u64) -> Option<ID3D12Resource> =
         |len| if card_late() > 0 && !windows_own() { None } else { window_card_for(len) };
-    let (buffer, data, cpu, one_fresh, own, sparse) = buffer_sides_fresh(len, card_side, &WINDOW_CARD_BYTES)?;
+    // With `VICTORY_SPARSE_WINDOWS=1` a window the card refused gets a sparse side. Not one the
+    // card was not asked for yet (`VICTORY_CARD_WINDOWS_LATE`): [`card_late_windows`] gives only
+    // one-sided windows their card side later.
+    let sparse = (crate::sparse::windows_on() && !card_late_blocked).then_some(crate::sparse::Kind::Window);
+    let (buffer, data, cpu, one_fresh, own, sparse) = buffer_sides_fresh(len, card_side, &WINDOW_CARD_BYTES, sparse)?;
     let card = cpu.map(|staging| {
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} on the card"));
         if let Some(cpu) = staging.shared() {
@@ -11996,7 +12359,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
         shadow.fallback = (len, admission.err().unwrap_or(crate::residency::Fallback::AllocationFailed));
         crate::residency::fallback_add(shadow.fallback.0, shadow.fallback.1);
         sys_side(true, shadow.card.is_some(), shadow.fallback.0, shadow.fallback.1, true);
-        if shadow.card.is_some() {
+        if shadow.second_side_counted() {
             SYSTEM_SECOND_SIDE_BYTES.fetch_add(shadow.fallback.0, Ordering::Relaxed);
         }
     }
