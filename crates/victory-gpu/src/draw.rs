@@ -1913,7 +1913,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         // from the window's start), a title buffer made or let go since the
         // slot was. Made again once, on what is found now; what it showed is
         // retired by `keep`.
-        if crate::shadow::grow() && host.shows(index, &shadow.buffer) == Some(false) {
+        // (Also with title copies moved while held, `crate::shadow::takeovers`: one moved
+        // between the look above and here leaves the slot on the old copy.)
+        if (crate::shadow::grow() || host.shows_taken_over(index)) && host.shows(index, &shadow.buffer) == Some(false) {
             host.make_again(index);
             view = host.mirror(index, heap.handle(index)?, true)?;
             (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;

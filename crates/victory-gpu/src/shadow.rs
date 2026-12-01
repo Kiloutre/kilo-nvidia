@@ -969,6 +969,9 @@ pub(crate) fn card_reask() {
         let bytes: u64 = moved.iter().map(|(_, s)| s.fallback.0).sum();
         REASK[9].fetch_add(moved.len() as u64, Ordering::Relaxed);
         REASK[10].fetch_add(bytes, Ordering::Relaxed);
+        // Counted with the ones let go too: the line's "made again" and "not asked for" count both.
+        REASK[0].fetch_add(moved.len() as u64, Ordering::Relaxed);
+        REASK[1].fetch_add(bytes, Ordering::Relaxed);
         let n = moved.len();
         crate::host::trail(|| format!("card copies: {n} turned-down copies a slot or a list held taken over to be made again ({} KiB)", bytes >> 10));
         // Not retired: `TAKEN_OVER` holds them until nothing else does (`let_go_taken_over`).
@@ -1110,7 +1113,7 @@ fn reask_line(settings: &crate::cardadmit::Settings, card: Option<&crate::cardad
         "card copies by the card's room (VICTORY_CARD_BUFFERS_ADAPTIVE): pressure {}; the card {} MB in use of {} MB, copies made up to {} MB, \
          room now {} MB ({} MB held for copies let go and not made again); device-local copies {} MB of at most {} MB; copies of all kinds whose GPU-visible side is \
          in the PC's memory {} MB; turned down since the start: {} for room ({} MB), {} at the ceiling ({} MB), {} under pressure ({} MB); \
-         asked again since the start: {} let go ({} MB), made again on the card {} ({} MB), in the PC's memory {} ({} MB), not asked for within {} s {}; \
+         asked again since the start: {} let go or moved ({} MB), made again on the card {} ({} MB), in the PC's memory {} ({} MB), not asked for within {} s {}; \
          turned down and held by a list or a slot now: {} ({} MB); moved while held (VICTORY_CARD_BUFFERS_ADAPTIVE_MOVE) since the start: \
          {} ({} MB), their old copies let go once nothing showed them {} ({} MB); under pressure since the start: {} looks held, {} shedding, \
          {} copies let go from the card ({} MB)",
@@ -6699,6 +6702,18 @@ impl Shadow {
         }
     }
 
+    /// Whether [`Shadow::forward`] has a copy to forward to now: one this one took the place of
+    /// that a slot still shows.
+    pub(crate) fn forwards(&self) -> bool {
+        takeovers()
+            && self
+                .before_me
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|w| w.upgrade().is_some_and(|s| crate::host::references(&s.buffer) > 1))
+    }
+
     /// With [`grow`]: whether a longer window took this one's place.
     pub(crate) fn is_taken_over(&self) -> bool {
         self.taken_over.load(Ordering::Relaxed)
@@ -9578,7 +9593,12 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(resource, start);
+    let mut state = buffers();
+    state.remove(resource, start);
+    // A buffer made later at the same key starts with no moves ([`MOVES`]).
+    if moves_held() {
+        MOVES.lock().unwrap_or_else(|e| e.into_inner()).remove(&(start, resource));
+    }
 }
 
 /// The title buffer holding `address`, as (start, length), without making
@@ -9998,6 +10018,10 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
             return BufferHit::Found(entry.shadow.clone());
         }
         let Some((buffer, data, cpu)) = buffer_sides(size, card_for, &CARD_BYTES[0]) else {
+            // The copy made on a later ask forwards to the old one still.
+            if let Some(chain) = moved {
+                MOVED_FROM.lock().unwrap_or_else(|e| e.into_inner()).push((key, chain, crate::host::now_ms()));
+            }
             return BufferHit::Found(None);
         };
         let card = cpu.map(|staging| {

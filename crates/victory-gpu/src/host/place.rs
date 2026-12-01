@@ -505,7 +505,9 @@ impl HostList {
         let Some(host) = host() else {
             return false;
         };
-        let Some(to) = crate::shadow::peek(dst as u64, len as u64).filter(|s| !s.in_place()) else {
+        // Not into a copy that slots made on the one it took the place of may still read
+        // (`crate::shadow::takeovers`): done at submission, the refresh reaches both.
+        let Some(to) = crate::shadow::peek(dst as u64, len as u64).filter(|s| !s.in_place() && !s.forwards()) else {
             return false;
         };
         let own = shaders_own(src, len);
