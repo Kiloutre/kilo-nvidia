@@ -1203,7 +1203,14 @@ mod tests {
         let settings = Settings { after: Duration::from_millis(200), stalls: 1, samples: 2, every: Duration::from_millis(200) };
         let progress: fn() -> u64 = || FRAMES.load(std::sync::atomic::Ordering::Relaxed);
         std::thread::spawn(move || Watch::new(settings, file, true, progress).run());
-        std::thread::sleep(Duration::from_millis(900));
+        // Two samples are asked for: under a full test run (other tests
+        // busy) the second can come after a fixed 900 ms, so wait for it.
+        let waited = Instant::now();
+        while !std::fs::read_to_string(&path).unwrap().contains("=== stall 1 sample 2:")
+            && waited.elapsed() < Duration::from_secs(15)
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
         FRAMES.store(2, std::sync::atomic::Ordering::Relaxed);
         // The ended block comes after the names, and the first naming after
         // a build loads the test's PDB cold (once over 400 ms): wait for it.
