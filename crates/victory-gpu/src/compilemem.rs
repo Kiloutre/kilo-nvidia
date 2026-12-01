@@ -34,6 +34,20 @@
 //! `VICTORY_COMPILE_MEMORY=0` leaves the admission out (compiles are still
 //! measured and logged).
 //!
+//! `VICTORY_COMPILE_PRESSURED_MB=<MB>` (live; 0, the default: one at a time
+//! as above): under the soft floor, compiles may still run together while
+//! what they are expected to take in all, the one asked for included, stays
+//! within that many MB and the commit after them stays over the commit
+//! floor. The soft floor is a count where the measured cost is small: on
+//! the 32 GB target with the title at 25-27 GB private, free physical memory
+//! sat at 270-900 MB for minutes after world entry; compiles measured 0-27
+//! MB on average and at most 275 MB, yet went one at a time, about one a
+//! second, and the pipelines a draw waited for queued behind them (337
+//! compiles waited 726 s in all; run 20261201-065805-nb-warm-default). When
+//! free memory came back over the floor, four ran at once and 135 were made
+//! in 5 s with free memory holding at 1.5-1.9 GB. The allocation-just-failed
+//! rule above is kept, and commit stays the hard limit.
+//!
 //! shortcut: the private bytes of the process are the process's, not the
 //! compile's. Persistent allocations that stay committed when the compile
 //! ends are excluded by taking `max(private_at_start, private_now)` as the
@@ -65,6 +79,17 @@ const LINE_MS: u64 = 5_000;
 /// draw that cannot wait) waits less.
 const WAIT_WORKER: Duration = Duration::from_secs(10);
 const WAIT_OTHER: Duration = Duration::from_millis(1000);
+
+/// What compiles may be expected to take together under the soft floor of
+/// free physical memory (`VICTORY_COMPILE_PRESSURED_MB`, 0: one at a time).
+fn pressured_budget() -> u64 {
+    static BUDGET: OnceLock<u64> = OnceLock::new();
+    crate::live_once!("VICTORY_COMPILE_PRESSURED_MB", BUDGET, |live| {
+        let mb = crate::live::var(&live, "VICTORY_COMPILE_PRESSURED_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+        tracing::info!(mb, "compile memory: under the soft floor, compiles run together while their expected cost stays within this (VICTORY_COMPILE_PRESSURED_MB; 0: one at a time)");
+        mb.saturating_mul(MB)
+    })
+}
 
 /// Whether compiles are admitted by memory (`VICTORY_COMPILE_MEMORY`, on).
 fn on() -> bool {
@@ -115,8 +140,34 @@ impl Estimator {
 /// the PC itself has room. `just_failed`: an allocation failed a moment ago
 /// (`residency::upload_refused`): while others run, wait.
 pub(crate) fn admit(figures: Option<Figures>, floors: Floors, running: usize, expected: u64, just_failed: bool) -> Verdict {
+    admit_within(figures, floors, running, expected, just_failed, 0)
+}
+
+/// As [`admit`]; under the soft floor alone (`Throttle`) a compile may still
+/// start beside the `running` ones while all of them, it included, are
+/// expected to take no more than `pressured` bytes and the commit after
+/// them stays over its floor ([`pressured_budget`]; 0: not). Not while an
+/// allocation has just failed.
+pub(crate) fn admit_within(
+    figures: Option<Figures>,
+    floors: Floors,
+    running: usize,
+    expected: u64,
+    just_failed: bool,
+    pressured: u64,
+) -> Verdict {
     let verdict = crate::memguard::decide((running as u64).saturating_mul(expected), figures, floors);
-    if verdict == Verdict::Allow && just_failed && running > 0 { Verdict::Throttle } else { verdict }
+    if verdict == Verdict::Allow && just_failed && running > 0 {
+        return Verdict::Throttle;
+    }
+    if verdict == Verdict::Throttle && !just_failed && running > 0 && pressured > 0 {
+        let all = (running as u64 + 1).saturating_mul(expected);
+        let commit_only = Floors { physical: 0, ..floors };
+        if all <= pressured && crate::memguard::decide(all, figures, commit_only) == Verdict::Allow {
+            return Verdict::Allow;
+        }
+    }
+    verdict
 }
 
 /// One compile in progress.
@@ -145,6 +196,10 @@ struct State {
     /// The biggest compiles measured: (bytes, program name).
     biggest: Vec<(u64, String)>,
     started_since_line: u64,
+    /// [`pressured_budget`] as last read, and the compiles it let start
+    /// beside others under the soft floor.
+    pressured: u64,
+    pressured_starts: u64,
 }
 
 impl State {
@@ -160,7 +215,13 @@ impl State {
         just_failed: bool,
     ) -> (Verdict, u64) {
         let mut verdict = if gated {
-            admit(figures, floors, self.running.len(), self.estimator.expected(), just_failed)
+            let expected = self.estimator.expected();
+            let alone = admit(figures, floors, self.running.len(), expected, just_failed);
+            let within = admit_within(figures, floors, self.running.len(), expected, just_failed, self.pressured);
+            if alone == Verdict::Throttle && within == Verdict::Allow {
+                self.pressured_starts += 1;
+            }
+            within
         } else {
             Verdict::Allow
         };
@@ -257,6 +318,7 @@ pub(crate) fn begin(name: &str) -> Option<Permit> {
     let mut waited = false;
     let mut state = g.state.lock().unwrap_or_else(|e| e.into_inner());
     loop {
+        state.pressured = pressured_budget();
         let figures = crate::memguard::figures_now();
         let private = process_memory().private;
         let (verdict, id) = state.try_start(name, figures, floors, private, gated, crate::residency::upload_refused());
@@ -344,7 +406,7 @@ fn line(g: &Gate) {
         format!(
             "{} running (most at once {}), {} started, {} finished, {} waited to start ({} ms in all), {} put off after waiting; \
              one is expected to take {} MB (first guess {} MB; learned from {}: the mean {} MB, the biggest lately {} MB); \
-             biggest measured: {}",
+             biggest measured: {}; {} started beside others under the soft floor (VICTORY_COMPILE_PRESSURED_MB={})",
             s.running.len(),
             s.most_at_once,
             s.started,
@@ -358,6 +420,8 @@ fn line(g: &Gate) {
             (s.estimator.mean as u64) >> 20,
             (s.estimator.peak as u64) >> 20,
             if biggest.is_empty() { "none yet".to_owned() } else { biggest.join(", ") },
+            s.pressured_starts,
+            s.pressured >> 20,
         )
     };
     let p = process_memory();
@@ -447,6 +511,42 @@ mod tests {
         // leaves room for three of 1 GB, not four.
         assert_eq!(admit(figures(30 * GB, 7 * GB), floors(), 3, GB, false), Verdict::Allow);
         assert_eq!(admit(figures(30 * GB, 7 * GB), floors(), 4, GB, false), Verdict::Commit);
+    }
+
+    #[test]
+    fn under_the_soft_floor_a_budget_lets_compiles_run_together() {
+        let short = figures(GB / 2, 20 * GB);
+        let e = 256 * MB;
+        // Off (0): one at a time, as before.
+        assert_eq!(admit_within(short, floors(), 1, e, false, 0), Verdict::Throttle);
+        // 1 GB: four of 256 MB may run, not five.
+        assert_eq!(admit_within(short, floors(), 1, e, false, GB), Verdict::Allow);
+        assert_eq!(admit_within(short, floors(), 3, e, false, GB), Verdict::Allow);
+        assert_eq!(admit_within(short, floors(), 4, e, false, GB), Verdict::Throttle);
+        // None running: allowed by the state anyway (one always runs).
+        assert_eq!(admit_within(short, floors(), 0, e, false, GB), Verdict::Throttle);
+        // Commit stays the hard limit: 4.5 GB left, floor 4 GB, three of 256 MB do not fit.
+        let tight = figures(GB / 2, 4 * GB + GB / 2);
+        assert_eq!(admit_within(tight, floors(), 1, e, false, GB), Verdict::Allow);
+        assert_eq!(admit_within(tight, floors(), 2, e, false, GB), Verdict::Throttle);
+        assert_eq!(admit_within(figures(GB / 2, 3 * GB), floors(), 1, e, false, GB), Verdict::Commit);
+        // An allocation that just failed: one at a time whatever the budget.
+        assert_eq!(admit_within(short, floors(), 1, e, true, GB), Verdict::Throttle);
+        // Over the soft floor nothing changes.
+        assert_eq!(
+            admit_within(figures(8 * GB, 40 * GB), floors(), 7, GB, false, 64 * GB),
+            admit(figures(8 * GB, 40 * GB), floors(), 7, GB, false)
+        );
+        // The state counts the starts the budget let through.
+        let mut s = State { pressured: GB, ..State::default() };
+        for _ in 0..4 {
+            s.estimator.record(e);
+        }
+        assert_eq!(s.estimator.expected(), 384 * MB, "the mean and a half of 256 MB");
+        assert_eq!(start(&mut s, "a", short, 0), Verdict::Allow, "one always runs");
+        assert_eq!(start(&mut s, "b", short, 0), Verdict::Allow, "two of 384 MB within 1 GB");
+        assert_eq!(start(&mut s, "c", short, 0), Verdict::Throttle, "three are not");
+        assert_eq!(s.pressured_starts, 1);
     }
 
     #[test]
