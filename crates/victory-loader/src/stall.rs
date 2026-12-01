@@ -16,6 +16,14 @@
 //! `VICTORY_STALL_SYMBOLS=0` leaves the names out (the file keeps
 //! `module+offset` either way).
 //!
+//! Before any thread is suspended, each sample asks the kernel for every
+//! thread's scheduling state and wait reason (`NtQuerySystemInformation`,
+//! which suspends nothing and waits for nothing): a thread inside the memory
+//! manager with its APCs off (holding or waiting for the working-set or
+//! address-space lock) cannot be suspended until it leaves, but its state
+//! (`Waiting (WrPushLock)`, `Running`) is still known. The same snapshot gives
+//! the process's hard page faults.
+//!
 //! Nothing is written to the play log while the frames stand: the log's
 //! writer may be what waits. Each sample is written and flushed before the
 //! next thread is looked at past the first, so a stall that ends in a crash
@@ -154,6 +162,8 @@ struct Stall {
 #[derive(Clone, Copy, Default)]
 struct Counters {
     faults: u64,
+    /// Hard faults (from the kernel's snapshot; 0 when it failed).
+    hard: u64,
     working_set: u64,
     private: u64,
     /// Processor time of the whole process, 100 ns.
@@ -166,6 +176,11 @@ struct Watch {
     symbols: bool,
     progress: fn() -> u64,
     stalls: u32,
+    /// The kernel's snapshot of every process, kept between samples so a
+    /// stall seldom needs a new allocation.
+    snapshot: Vec<u64>,
+    /// This sample's thread states by id: state and wait reason.
+    states: HashMap<u32, (u32, u32)>,
     /// This sample's thread names and start addresses (looked up at each
     /// sample: ids are reused, and `procmem` makes a thread every 5 s).
     known: HashMap<u32, (String, String)>,
@@ -173,7 +188,16 @@ struct Watch {
 
 impl Watch {
     fn new(settings: Settings, file: std::fs::File, symbols: bool, progress: fn() -> u64) -> Watch {
-        Watch { settings, file, symbols, progress, stalls: 0, known: HashMap::new() }
+        Watch {
+            settings,
+            file,
+            symbols,
+            progress,
+            stalls: 0,
+            snapshot: vec![0; 1 << 18],
+            states: HashMap::new(),
+            known: HashMap::new(),
+        }
     }
 
     fn run(mut self) {
@@ -210,7 +234,7 @@ impl Watch {
                     next: Instant::now(),
                     last: HashMap::new(),
                     addresses: BTreeSet::new(),
-                    first_counters: counters(),
+                    first_counters: Counters { hard: self.take_states(), ..counters() },
                 };
                 self.sample(&mut s);
                 stall = Some(s);
@@ -223,7 +247,9 @@ impl Watch {
         stall.samples += 1;
         let began = Instant::now();
         let wall = SystemTime::now();
-        let before = counters();
+        // States first: nothing suspended, nothing waited for.
+        let hard = self.take_states();
+        let before = Counters { hard, ..counters() };
         let ids = other_threads();
         let mut seen = Vec::with_capacity(ids.len());
         let mut handles = Vec::with_capacity(ids.len());
@@ -242,7 +268,7 @@ impl Watch {
             handles.push((id, thread));
             seen.push(Seen { id, cpu, took, frames, priority: (priority, base) });
         }
-        let after = counters();
+        let after = Counters { hard, ..counters() };
         let walked = began.elapsed();
         self.known.clear();
         for (id, thread) in handles {
@@ -285,11 +311,13 @@ impl Watch {
         );
         let _ = writeln!(
             out,
-            "process: page faults {} (+{} since this stall's first sample, +{} while this one was taken), working set {} MB, \
-             private {} MB, processor time +{} ms since the first sample",
+            "process: page faults {} (+{} since this stall's first sample, +{} while this one was taken), hard faults {} \
+             (+{} since the first sample), working set {} MB, private {} MB, processor time +{} ms since the first sample",
             after.faults,
             after.faults.saturating_sub(first.faults),
             after.faults.saturating_sub(before.faults),
+            after.hard,
+            after.hard.saturating_sub(first.hard),
             after.working_set >> 20,
             after.private >> 20,
             after.cpu.saturating_sub(first.cpu) / 10_000
@@ -314,8 +342,9 @@ impl Watch {
             };
             let _ = writeln!(
                 out,
-                "thread {} \"{name}\" start {start} priority {} (base {}); {cpu_note}; stack taken in {} us",
+                "thread {} \"{name}\" start {start} {}; priority {} (base {}); {cpu_note}; stack taken in {} us",
                 s.id,
+                self.states.get(&s.id).map_or_else(|| "state unknown".to_owned(), |&(state, reason)| state_text(state, reason)),
                 s.priority.0,
                 s.priority.1,
                 s.took.as_micros()
@@ -375,6 +404,139 @@ impl Watch {
     }
 }
 
+impl Watch {
+    /// Every thread's state and wait reason now, into `self.states`; the
+    /// process's hard faults (0 when the kernel's snapshot failed).
+    fn take_states(&mut self) -> u64 {
+        use windows_sys::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
+        const TOO_SMALL: i32 = 0xC000_0004_u32 as i32;
+        self.states.clear();
+        let mut status = TOO_SMALL;
+        for _ in 0..4 {
+            let mut needed = 0u32;
+            let bytes = (self.snapshot.len() * 8).min(u32::MAX as usize) as u32;
+            // SAFETY: a buffer of `bytes` bytes, 8-aligned, that the call fills.
+            status = unsafe {
+                NtQuerySystemInformation(SystemProcessInformation, self.snapshot.as_mut_ptr().cast(), bytes, &mut needed)
+            };
+            if status != TOO_SMALL {
+                break;
+            }
+            // Room for what is asked and for processes started since.
+            self.snapshot = vec![0; (needed as usize / 8 + 1) * 2];
+        }
+        if status < 0 {
+            return 0;
+        }
+        // SAFETY: the buffer's own bytes, read as bytes.
+        let all = unsafe { std::slice::from_raw_parts(self.snapshot.as_ptr().cast::<u8>(), self.snapshot.len() * 8) };
+        let (hard, threads) = threads_of(all, std::process::id() as usize);
+        self.states.extend(threads.into_iter().map(|(id, state, reason)| (id, (state, reason))));
+        hard
+    }
+}
+
+/// From a `SystemProcessInformation` snapshot: process `pid`'s hard faults,
+/// and each of its threads' id, state and wait reason. Layouts (x64):
+/// `SYSTEM_PROCESS_INFORMATION` is 256 bytes (next entry at 0, threads at 4,
+/// hard faults at 16, process id at 80) and is followed by its threads'
+/// `SYSTEM_THREAD_INFORMATION`, 80 bytes each (thread id at 48, state at 68,
+/// wait reason at 72).
+fn threads_of(all: &[u8], pid: usize) -> (u64, Vec<(u32, u32, u32)>) {
+    const PROCESS: usize = 256;
+    const THREAD: usize = 80;
+    let u32_at = |at: usize| all.get(at..at + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap_or_default()));
+    let u64_at = |at: usize| all.get(at..at + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap_or_default()));
+    let mut at = 0usize;
+    loop {
+        if at + PROCESS > all.len() {
+            return (0, Vec::new());
+        }
+        if u64_at(at + 80) as usize == pid {
+            let count = u32_at(at + 4) as usize;
+            let threads = (0..count)
+                .map(|i| at + PROCESS + i * THREAD)
+                .take_while(|t| t + THREAD <= all.len())
+                .map(|t| (u64_at(t + 48) as u32, u32_at(t + 68), u32_at(t + 72)))
+                .collect();
+            return (u64::from(u32_at(at + 16)), threads);
+        }
+        let next = u32_at(at) as usize;
+        if next == 0 {
+            return (0, Vec::new());
+        }
+        at += next;
+    }
+}
+
+/// `Waiting (WrPushLock)`, `Running`: a thread's state (`KTHREAD_STATE`)
+/// and, when it waits, why (`KWAIT_REASON`).
+fn state_text(state: u32, reason: u32) -> String {
+    const STATES: [&str; 10] = [
+        "Initialized",
+        "Ready",
+        "Running",
+        "Standby",
+        "Terminated",
+        "Waiting",
+        "Transition",
+        "DeferredReady",
+        "GateWait",
+        "WaitingForProcessInSwap",
+    ];
+    const REASONS: [&str; 42] = [
+        "Executive",
+        "FreePage",
+        "PageIn",
+        "PoolAllocation",
+        "DelayExecution",
+        "Suspended",
+        "UserRequest",
+        "WrExecutive",
+        "WrFreePage",
+        "WrPageIn",
+        "WrPoolAllocation",
+        "WrDelayExecution",
+        "WrSuspended",
+        "WrUserRequest",
+        "WrSpare0",
+        "WrQueue",
+        "WrLpcReceive",
+        "WrLpcReply",
+        "WrVirtualMemory",
+        "WrPageOut",
+        "WrRendezvous",
+        "WrKeyedEvent",
+        "WrTerminated",
+        "WrProcessInSwap",
+        "WrCpuRateControl",
+        "WrCalloutStack",
+        "WrKernel",
+        "WrResource",
+        "WrPushLock",
+        "WrMutex",
+        "WrQuantumEnd",
+        "WrDispatchInt",
+        "WrPreempted",
+        "WrYieldExecution",
+        "WrFastMutex",
+        "WrGuardedMutex",
+        "WrRundown",
+        "WrAlertByThreadId",
+        "WrDeferredPreempt",
+        "WrPhysicalFault",
+        "WrIoRing",
+        "WrMdlCache",
+    ];
+    let name = STATES.get(state as usize).map_or_else(|| format!("state {state}"), |s| (*s).to_owned());
+    if state == 5 {
+        let why = REASONS.get(reason as usize).map_or_else(|| format!("reason {reason}"), |r| (*r).to_owned());
+        format!("{name} ({why})")
+    } else {
+        name
+    }
+}
+
 fn thread_cpu(thread: HANDLE) -> (u64, u64) {
     // SAFETY: zeroed is a valid FILETIME; the call writes them.
     let mut t: [FILETIME; 4] = unsafe { std::mem::zeroed() };
@@ -399,6 +561,7 @@ fn counters() -> Counters {
     unsafe { GetProcessTimes(GetCurrentProcess(), a, b, k, u) };
     Counters {
         faults: u64::from(c.PageFaultCount),
+        hard: 0,
         working_set: c.WorkingSetSize as u64,
         private: c.PagefileUsage as u64,
         cpu: ticks(&t[2]) + ticks(&t[3]),
@@ -512,6 +675,42 @@ mod tests {
     }
 
     #[test]
+    fn states_read_as_the_kernel_names_them() {
+        assert_eq!(state_text(5, 28), "Waiting (WrPushLock)");
+        assert_eq!(state_text(5, 37), "Waiting (WrAlertByThreadId)");
+        assert_eq!(state_text(2, 0), "Running");
+        assert_eq!(state_text(5, 99), "Waiting (reason 99)");
+    }
+
+    /// This process's snapshot finds this thread running and a thread
+    /// parked on a channel waiting; a buffer too small grows.
+    #[test]
+    fn the_kernels_snapshot_finds_this_processs_threads() {
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        let (id_tx, id_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let parked = std::thread::spawn(move || {
+            // SAFETY: plain query.
+            id_tx.send(unsafe { GetCurrentThreadId() }).unwrap();
+            stop_rx.recv().ok();
+        });
+        let id = id_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let mut watch = Watch::new(DEFAULTS, tempfile::tempfile().unwrap(), false, || 0);
+        watch.snapshot = vec![0; 16];
+        watch.take_states();
+        // SAFETY: plain query.
+        let me = unsafe { GetCurrentThreadId() };
+        assert_eq!(watch.states.get(&me).map(|s| s.0), Some(2), "this thread runs: {:?}", watch.states);
+        let parked_state = watch.states.get(&id).copied();
+        assert_eq!(parked_state.map(|s| s.0), Some(5), "{:?}", watch.states);
+        assert!(watch.snapshot.len() > 16, "a small buffer grows");
+        stop_tx.send(()).unwrap();
+        parked.join().unwrap();
+        println!("parked thread: {}", parked_state.map_or_else(String::new, |(s, r)| state_text(s, r)));
+    }
+
+    #[test]
     fn times_are_utc_of_day() {
         let at = UNIX_EPOCH + Duration::from_millis(((6 * 3600 + 14 * 60 + 9) * 1000 + 883) as u64);
         assert_eq!(utc(at), "06:14:09.883");
@@ -547,6 +746,7 @@ mod tests {
         assert!(text.contains("=== stall 1 sample 2:"), "{text}");
         assert!(text.contains("\"parked-for-the-test\""), "{text}");
         assert!(text.contains("the same stack as the last sample"), "{text}");
+        assert!(text.contains("\"parked-for-the-test\" start") && text.contains("Waiting ("), "states are written: {text}");
         assert!(text.contains("=== stall 1 ended:"), "{text}");
         assert!(!text.contains("=== stall 2"), "one stall a run was asked for: {text}");
         assert!(text.contains("names of stall 1's frames") || text.contains("(no names"), "{text}");
