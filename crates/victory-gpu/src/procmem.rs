@@ -343,11 +343,17 @@ pub(crate) fn line() {
 
 fn log() {
     static N: AtomicU64 = AtomicU64::new(0);
+    // The walk's start and end, each on a line of its own, so a stall of the
+    // whole process can be lined up with it (the summary line below comes
+    // after the counters are gathered too).
+    let n = N.fetch_add(1, Relaxed) + 1;
+    tracing::info!(n, "process memory: the walk of the address space begins");
     let started = std::time::Instant::now();
     let (working, private) = process_memory();
     let (regions, arenas) = walk();
     let census = tally(regions, |at| at < HOST);
     let walked = started.elapsed();
+    tracing::info!(n, ms = walked.as_millis() as u64, regions = census.regions, "process memory: the walk of the address space ends");
     let mb = |b: u64| b >> 20;
     let (free, _) = system_memory();
     let [shaders, shader_bytes, translated, translated_bytes, library, saved, trimmed] = crate::pipeline::kept();
@@ -402,7 +408,7 @@ fn log() {
         .map(|&(at, b, k)| format!("{at:#x} {} MB {}", mb(b), if k == Kind::Private { "private" } else { "mapped" }))
         .collect();
     tracing::info!(
-        n = N.fetch_add(1, Relaxed) + 1,
+        n,
         "process memory: {} MB private by the system ({} MB in memory), {} MB committed found by address in {} regions \
          ({} ms): at console addresses (the title's own) {} MB private and {} MB mapped ({} sections made, {} MB \
          reserved), at host addresses {} MB private (the layer's heap, stacks, the driver) and {} MB mapped (without the \

@@ -491,11 +491,23 @@ pub(crate) fn trim() {
         return;
     }
     let work = move || {
+        // Said at info, with the walk of `procmem` (same target, so one log
+        // filter shows both): one call over the whole view takes the
+        // process's working set lock while it drops the pages, and how long
+        // that is was never measured (stall study, 2026-12-01).
+        tracing::info!(target: "victory_gpu::procmem", mb = len >> 20, "pipeline library: the mapped file's pages are let go from memory (VirtualUnlock) begins");
+        let began = std::time::Instant::now();
         // SAFETY: the view lives as long as the library, which is never
         // dropped. Unlocking pages that are not locked fails, as expected,
         // and takes them out of the working set: the documented way to let
         // pages of a mapped file go.
         unsafe { windows_sys::Win32::System::Memory::VirtualUnlock(at as *const _, len) };
+        tracing::info!(
+            target: "victory_gpu::procmem",
+            mb = len >> 20,
+            ms = began.elapsed().as_millis() as u64,
+            "pipeline library: the mapped file's pages are let go from memory (VirtualUnlock) ends"
+        );
         TRIMMED_BYTES.fetch_add(len as u64, Ordering::Relaxed);
         TRIMMED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
         crate::host::trail(|| format!("pipeline library: the mapped file's pages let go from memory ({len} bytes)"));
