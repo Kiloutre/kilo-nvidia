@@ -296,7 +296,7 @@ fn joined_upload_list_exact_bytes_and_order() {
     let host = host().expect("D3D12 device");
     let _submitted = host.submitted.lock().unwrap();
     const A: usize = MIB;
-    const B: usize = 256 << 10;
+    const B: usize = MIB; // (a smaller one gets no card copy on this base)
     let a = Source::new(A);
     let b = Source::new(B);
     let (readback, data) = host.shared_buffer_own((2 * (A + B)) as u64).unwrap();
