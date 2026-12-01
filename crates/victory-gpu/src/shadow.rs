@@ -584,6 +584,225 @@ fn adaptive_verdict(settings: &crate::cardadmit::Settings, memory: Option<[u64; 
 /// ceiling, and under pressure; counts then bytes.
 static ADAPTIVE_REFUSED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+/// Title buffers whose copy [`card_reask`] let go to be asked again, by their key in
+/// [`BUFFERS`], with the copy's bytes and when (`crate::host::now_ms`): until the next ask
+/// makes the copy again ([`reasked_made`]) or [`REASK_WAIT_MS`] pass, their bytes are counted
+/// as taken from the room, so that one pass does not let go what the next could not place.
+/// (Locked after [`BUFFERS`] when both are, never before.)
+static REASKED: Mutex<Vec<((u64, usize), u64, u64)>> = Mutex::new(Vec::new());
+
+/// How long a copy let go to be asked again keeps its room ([`REASKED`]).
+const REASK_WAIT_MS: u64 = 10_000;
+
+/// Since the start: copies let go to be asked again and their bytes; of them made again with
+/// the card side in the card's memory, and their bytes; made again in the PC's memory, and
+/// their bytes; not asked for within [`REASK_WAIT_MS`]; and, at the last pass, the turned-down
+/// copies a list or a slot held (count, bytes), which wait for a later pass.
+static REASK: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+/// With [`adaptive`]: when a title buffer's copy was last asked for (`Shadow::used`; windows
+/// have theirs set by [`loose`]), so that [`card_reask`] lets go of the idlest first.
+fn stamp_buffer_use(shadow: &Shadow) {
+    if shadow.window || adaptive().is_none() {
+        return;
+    }
+    let now = crate::host::moment();
+    // (Read first: the lines are shared by all recording threads.)
+    if shadow.used.load(Ordering::Relaxed) != now {
+        shadow.used.store(now, Ordering::Relaxed);
+    }
+}
+
+/// Milliseconds since `moment` (`crate::host::moment`), to its tenths of a second.
+fn idle_ms(moment: u64) -> u64 {
+    ((crate::host::moment() & 0xffff_ffff).saturating_sub(moment & 0xffff_ffff)) * 100
+}
+
+/// A title buffer's copy at `key` of `size` bytes was just made ([`lookup_buffer`]), with its
+/// card side in the card's own memory or not: if [`card_reask`] had let it go, the outcome is
+/// counted and its room is no longer held for it.
+fn reasked_made(key: (u64, usize), on_card: bool) {
+    let mut reasked = REASKED.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(i) = reasked.iter().position(|(k, ..)| *k == key) else {
+        return;
+    };
+    let (_, bytes, _) = reasked.swap_remove(i);
+    let at = if on_card { 2 } else { 4 };
+    REASK[at].fetch_add(1, Ordering::Relaxed);
+    REASK[at + 1].fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// Whether `shadow`, a title buffer's copy, is one [`adaptive`] may let go to be asked again:
+/// turned down for room or by a cap (not for its size or a switch), not placed, mapped or a
+/// window. Whether anything holds it is [`unheld`]'s.
+fn turned_down_for_room(shadow: &Shadow) -> bool {
+    use crate::residency::Fallback;
+    !shadow.window
+        && !shadow.mapped
+        && shadow.place.is_none()
+        && shadow.fallback.0 > 0
+        && matches!(shadow.fallback.1, Fallback::Budget | Fallback::Cap)
+}
+
+/// Whether nothing but [`BUFFERS`] holds `shadow` (its `Arc` is the map's alone), so that it can
+/// be let go and made again with nothing lost, as [`let_go_idle`] does with windows: no list not
+/// yet reset reads or writes it, no pass over the heap keeps its range, no descriptor slot views
+/// its buffer (a slot keeps the buffer it views) or its CPU side's, and no shader write declared
+/// for it waits to be copied back (title memory then holds all the copy holds).
+fn unheld(shadow: &Arc<Shadow>) -> bool {
+    Arc::strong_count(shadow) == 1
+        && crate::host::references(&shadow.buffer) == 1
+        && shadow.card.as_ref().is_none_or(|c| c.staging.shared().is_none_or(|b| crate::host::references(b) == 1))
+        && !shadow.has_pending.load(Ordering::Acquire)
+}
+
+/// Once a second, with [`adaptive`] (`let_go_idle`): copies turned down a card side for want of
+/// room are asked again. Today a copy turned down is not asked again (`lookup` asks once), so
+/// the copies the world's first frame turned down (the burst, while the queue keeps 3 GiB for
+/// render targets) stay in the PC's memory, with their file mirrors, for as long as the title
+/// keeps their buffers, while the room comes free a few seconds later.
+///
+/// The ones nothing holds now ([`unheld`]) are let go, the idlest first, within the room
+/// [`crate::cardadmit::room`] finds under the line, at most `retry_bytes` a pass, less what
+/// copies let go before and not made again yet still hold ([`REASKED`]). The next ask makes
+/// the copy again through [`card_admission`] and [`card_for`], in the card's memory if there is
+/// room then, from title memory, as when it was first made. Nothing is moved under a running
+/// submission: what holds a copy, a list or a slot, keeps it from being let go, and the
+/// copy goes ([`crate::host::retire`]) only once the submissions running now have finished.
+/// With `VICTORY_CARD_ALL` the copy made again has its two sides as any other.
+///
+/// shortcut: copies a descriptor slot views stay where they are; moving those would take the
+/// slot remaking of `grow` (`Shadow::forward`, `draw.rs` `shows_taken_over`) for title buffers.
+/// The line's "held" count says how many those are.
+pub(crate) fn card_reask() {
+    let Some(settings) = adaptive() else {
+        return;
+    };
+    let now = crate::host::now_ms();
+    // What was let go before and is not made again yet keeps its room, for a while.
+    let pending = {
+        let mut reasked = REASKED.lock().unwrap_or_else(|e| e.into_inner());
+        let before = reasked.len();
+        reasked.retain(|(_, _, at)| now.saturating_sub(*at) < REASK_WAIT_MS);
+        REASK[6].fetch_add((before - reasked.len()) as u64, Ordering::Relaxed);
+        reasked.iter().map(|(_, bytes, _)| bytes).sum::<u64>()
+    };
+    let memory = host().and_then(|h| h.video_memory());
+    let pressure = crate::cardadmit::Pressure::from_u8(ADAPTIVE_PRESSURE.load(Ordering::Relaxed));
+    let card = adaptive_card(memory);
+    let room = card.map_or(0, |c| crate::cardadmit::room(settings, &c, pressure)).saturating_sub(pending).min(settings.retry_bytes);
+    reask_line(settings, card.as_ref(), pressure, room, pending);
+    if room == 0 {
+        return;
+    }
+    // Looked over under the readers' lock; checked again under the writers'.
+    let (candidates, held) = {
+        let state = buffers_read();
+        let mut held = (0u64, 0u64);
+        let mut candidates = Vec::new();
+        for (key, entry) in state.map.iter() {
+            let Some(shadow) = entry.shadow.as_ref() else {
+                continue;
+            };
+            if !turned_down_for_room(shadow) {
+                continue;
+            }
+            if !unheld(shadow) {
+                held.0 += 1;
+                held.1 += shadow.fallback.0;
+                continue;
+            }
+            let idle_ms = idle_ms(shadow.used.load(Ordering::Relaxed));
+            candidates.push(crate::cardadmit::Candidate { key: *key, bytes: shadow.fallback.0, idle_ms });
+        }
+        (candidates, held)
+    };
+    REASK[7].store(held.0, Ordering::Relaxed);
+    REASK[8].store(held.1, Ordering::Relaxed);
+    let picked = crate::cardadmit::pick(candidates, settings.retry_idle_ms, room);
+    if picked.is_empty() {
+        return;
+    }
+    let gone: Vec<((u64, usize), Arc<Shadow>)> = {
+        // Taking the map for writing makes what threads remember of it stale ([`found`]): from
+        // here none hands out a copy this lets go.
+        let mut state = buffers();
+        let gone: Vec<((u64, usize), Arc<Shadow>)> = picked
+            .into_iter()
+            .filter_map(|key| {
+                let entry = state.map.get_mut(&key)?;
+                let still = entry.shadow.as_ref().is_some_and(|s| turned_down_for_room(s) && unheld(s));
+                if !still {
+                    return None;
+                }
+                entry.shadow.take().map(|s| (key, s))
+            })
+            .collect();
+        // Noted before the map is given back, so the ask that makes one again finds it.
+        let mut reasked = REASKED.lock().unwrap_or_else(|e| e.into_inner());
+        for (key, shadow) in &gone {
+            reasked.push((*key, shadow.fallback.0, now));
+        }
+        gone
+    };
+    if gone.is_empty() {
+        return;
+    }
+    let bytes: u64 = gone.iter().map(|(_, s)| s.fallback.0).sum();
+    REASK[0].fetch_add(gone.len() as u64, Ordering::Relaxed);
+    REASK[1].fetch_add(bytes, Ordering::Relaxed);
+    let n = gone.len();
+    crate::host::trail(|| format!("card copies: {n} turned-down copies let go to be asked again ({} KiB), held by no list and no slot", bytes >> 10));
+    for (_, shadow) in gone {
+        crate::host::retire(shadow);
+    }
+}
+
+/// [`card_reask`]'s line, every 10th pass (about every 10 s): where the line is,
+/// the pressure, and what was asked again since the start.
+fn reask_line(settings: &crate::cardadmit::Settings, card: Option<&crate::cardadmit::Card>, pressure: crate::cardadmit::Pressure, room: u64, pending: u64) {
+    static PASSES: AtomicU64 = AtomicU64::new(0);
+    let n = PASSES.fetch_add(1, Ordering::Relaxed);
+    if !n.is_multiple_of(10) {
+        return;
+    }
+    let r = REASK.each_ref().map(|c| c.load(Ordering::Relaxed));
+    let refused = ADAPTIVE_REFUSED.each_ref().map(|c| c.load(Ordering::Relaxed));
+    let mb = |b: u64| b >> 20;
+    tracing::info!(
+        "card copies by the card's room (VICTORY_CARD_BUFFERS_ADAPTIVE): pressure {}; the card {} MB in use of {} MB, copies made up to {} MB, \
+         room now {} MB ({} MB held for copies let go and not made again); device-local copies {} MB of at most {} MB; copies of all kinds whose GPU-visible side is \
+         in the PC's memory {} MB; turned down since the start: {} for room ({} MB), {} at the ceiling ({} MB), {} under pressure ({} MB); \
+         asked again since the start: {} let go ({} MB), made again on the card {} ({} MB), in the PC's memory {} ({} MB), not asked for within {} s {}; \
+         turned down and held by a list or a slot now: {} ({} MB)",
+        pressure.name(),
+        card.map_or(0, |c| mb(c.used)),
+        card.map_or(0, |c| mb(c.budget)),
+        card.map_or(0, |c| mb(crate::cardadmit::line(settings, c))),
+        mb(room),
+        mb(pending),
+        mb(CARD_VRAM_BYTES.load(Ordering::Relaxed)),
+        card.map_or(0, |c| mb(crate::cardadmit::most(settings, c.budget))),
+        mb(crate::residency::fallback_live_bytes()),
+        refused[0],
+        mb(refused[3]),
+        refused[1],
+        mb(refused[4]),
+        refused[2],
+        mb(refused[5]),
+        r[0],
+        mb(r[1]),
+        r[2],
+        mb(r[3]),
+        r[4],
+        mb(r[5]),
+        REASK_WAIT_MS / 1000,
+        r[6],
+        r[7],
+        mb(r[8]),
+    );
+}
+
 /// Whether the texture queue leaves room on the card for the card copies
 /// of title buffers that are not made yet
 /// (`VICTORY_CARD_ROOM_FOR_BUFFERS=1`; off by default).
@@ -5794,6 +6013,7 @@ pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
     trim_exact_pool(crate::residency::pressured());
     let_go_taken_over();
+    card_reask();
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -9306,7 +9526,12 @@ enum BufferHit {
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     match lookup_buffer(address, len) {
-        BufferHit::Found(shadow) => shadow,
+        BufferHit::Found(shadow) => {
+            if let Some(shadow) = &shadow {
+                stamp_buffer_use(shadow);
+            }
+            shadow
+        }
         BufferHit::Miss => {
             let end = address.checked_add(len.max(1))?;
             loose(address, end, len <= 1, any)
@@ -9450,6 +9675,9 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
         } else if shadow.card.is_some() {
             // Let go in `Drop for Shadow` under the same test.
             CARD_VRAM_BYTES.fetch_add(size, Ordering::Relaxed);
+        }
+        if adaptive().is_some() {
+            reasked_made(key, shadow.fallback.0 == 0 && shadow.card.is_some());
         }
         let shadow = Arc::new(shadow);
         if shadow.card.is_some() {
