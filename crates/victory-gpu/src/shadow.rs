@@ -9275,7 +9275,7 @@ impl Shadow {
             for (x, y) in skip_look_pieces(a, b) {
                 if !(x / KERNEL_PAGE..y.div_ceil(KERNEL_PAGE)).any(|block| zero_bit(bits, block)) {
                     // SAFETY: inside the mapping (offsets within the buffer).
-                    crate::host::copy_mapped(unsafe { self.data.add(x) }, (start + x) as *const u8, y - x, false);
+                    crate::host::copy_mapped(unsafe { self.data().add(x) }, (start + x) as *const u8, y - x, false);
                     push_run(&mut runs, (x, y));
                     continue;
                 }
@@ -9288,7 +9288,7 @@ impl Shadow {
                 for (p, q) in piece {
                     // SAFETY: `[p, q)` lies in `[x, y)`: inside the mapping and inside `looked`,
                     // which is our own buffer, not the mapping.
-                    unsafe { std::ptr::copy_nonoverlapping(looked[p - x..].as_ptr(), self.data.add(p), q - p) };
+                    unsafe { std::ptr::copy_nonoverlapping(looked[p - x..].as_ptr(), self.data().add(p), q - p) };
                     push_run(&mut runs, (p, q));
                 }
                 left += piece_left;
