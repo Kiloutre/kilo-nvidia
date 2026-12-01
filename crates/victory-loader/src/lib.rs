@@ -39,8 +39,10 @@ pub mod resolve;
 pub mod scenes;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 mod stacks;
+#[cfg(windows)]
+mod stall;
 #[cfg(windows)]
 mod threads;
 #[cfg(windows)]
@@ -64,6 +66,8 @@ pub use resolve::{ImportResolver, Provenance, Resolution};
 pub use stacks::{dump_stacks, dump_stacks_on_schedule};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use profile::profile_on_schedule;
+#[cfg(windows)]
+pub use stall::watch_stalls;
 #[cfg(windows)]
 pub use threads::disable_thread_calls;
 #[cfg(windows)]

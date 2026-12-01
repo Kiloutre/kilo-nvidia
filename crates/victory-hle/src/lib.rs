@@ -40,6 +40,8 @@ pub use victory_gpu::frame::enable_live_menu_cap;
 pub use victory_gpu::frame_phase;
 pub use victory_gpu::frames_begun;
 #[cfg(windows)]
+pub use victory_gpu::frames_presented;
+#[cfg(windows)]
 pub use victory_gpu::cpu_mirror_files;
 
 pub mod awake;

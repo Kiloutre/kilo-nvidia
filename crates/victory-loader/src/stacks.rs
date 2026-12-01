@@ -14,12 +14,15 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
+#[cfg_attr(not(feature = "diagnostics"), allow(unused_imports))]
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, OpenThread, ResumeThread,
     SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 
-use crate::crash::{MAX_FRAMES, locate, unwind_copy};
+use crate::crash::{MAX_FRAMES, unwind_copy};
+#[cfg(feature = "diagnostics")]
+use crate::crash::locate;
 
 /// The most of a stack copied for a walk ([rames_of]), and the zeros after.
 const COPY_BYTES: usize = 512 << 10;
@@ -30,6 +33,7 @@ thread_local! {
     static COPY: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0; COPY_BYTES + COPY_SLACK]);
 }
 
+#[cfg(feature = "diagnostics")]
 /// Reads `VICTORY_STACKS` and, if set, starts a thread that prints every
 /// thread's stack at each listed time (seconds from now).
 pub fn dump_stacks_on_schedule() {
@@ -46,6 +50,7 @@ pub fn dump_stacks_on_schedule() {
     });
 }
 
+#[cfg(feature = "diagnostics")]
 /// The times in a `VICTORY_STACKS` list (seconds, comma-separated), in
 /// order. Negative times are now; times no `Duration` holds (`inf`, `NaN`,
 /// `1e20`) are left out instead of panicking the dump thread.
@@ -106,6 +111,7 @@ pub(crate) fn other_threads() -> Vec<u32> {
     ids
 }
 
+#[cfg(feature = "diagnostics")]
 /// Prints every other thread's stack to stderr. Each thread is suspended
 /// only while its context is read and unwound into a buffer allocated
 /// beforehand (it may hold the heap lock).
@@ -270,11 +276,13 @@ mod tests {
         assert!(start_of(thread) != 0);
         // SAFETY: opened above.
         unsafe { CloseHandle(thread) };
+        #[cfg(feature = "diagnostics")]
         dump_stacks();
         stop_tx.send(()).unwrap();
         parked.join().unwrap();
     }
 
+    #[cfg(feature = "diagnostics")]
     /// Times no `Duration` holds are left out instead of panicking the dump
     /// thread (`from_secs_f64` panicked on `inf`); the rest come in order.
     #[test]

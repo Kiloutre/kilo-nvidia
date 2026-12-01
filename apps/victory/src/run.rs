@@ -789,6 +789,8 @@ pub fn run(
     }
     victory_loader::report_crashes();
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    // Every thread's stack when the frames stop (`VICTORY_STALL_STACKS`, off by default).
+    victory_loader::watch_stalls(victory_hle::frames_presented, temp.with_file_name("stalls.txt"));
     victory_hle::runtime::use_console_timers();
     // SAFETY: the title image is mapped and bound, and no title thread runs yet.
     unsafe { victory_hle::mousehook::install(image.base()) };

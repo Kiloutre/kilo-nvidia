@@ -333,6 +333,12 @@ pub fn frames_begun() -> u64 {
     frame::current()
 }
 
+/// Frames presented so far (the stall sampler's heartbeat, `VICTORY_STALL_STACKS`).
+#[cfg(windows)]
+pub fn frames_presented() -> u64 {
+    queue::presented()
+}
+
 /// When the first frame of 500 draws or more was presented: the world, past
 /// the menus and loading screens (the same test as `VICTORY_CAPTURE_WORLD`).
 /// Scripted keys count from it with `VICTORY_KEYS_FROM=world`.
