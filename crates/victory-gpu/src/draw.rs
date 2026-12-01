@@ -528,6 +528,24 @@ fn windows() -> bool {
     crate::live_once!("VICTORY_INDIRECT_WINDOW", ON, |live| crate::live::var_os(&live, "VICTORY_INDIRECT_WINDOW").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_SKIP_DRAWS=1`: every draw is made ready as always (translated,
+/// bound, its data copied) but not sent to the card; compute still runs, as
+/// the title reads some of it back. The frame rate is then what the CPU's
+/// side allows, the title's and ours: the most a faster card could give.
+/// For measuring only: the picture is gone. Port of
+/// DoubleGhosty/cool_fox@75b1568. Read at launch, not live: it is asked at
+/// every draw of the recording threads.
+pub(crate) fn skip_draws() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_SKIP_DRAWS").is_some_and(|v| v == "1");
+        if on {
+            tracing::warn!("VICTORY_SKIP_DRAWS=1: no draw reaches the card (measuring the CPU's side)");
+        }
+        on
+    })
+}
+
 /// Whether indirect executions of one record are clamped in batches
 /// (`crate::indirect::batch`; `VICTORY_INDIRECT_BATCH=0`: each on its own,
 /// or in windows ([`windows`])).
@@ -5828,7 +5846,10 @@ impl State {
                         list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, _total, &self.user);
                     }
                     // SAFETY: an open list with the pipeline bound and a grid within host limits.
-                    unsafe { l6.DispatchMesh(x, y, z) };
+                    if !skip_draws() {
+                        // SAFETY: as above.
+                        unsafe { l6.DispatchMesh(x, y, z) };
+                    }
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
                     self.finish_depth_writes(list);
@@ -6523,10 +6544,13 @@ impl State {
                 viewports(list, &[viewport]);
             }
             // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawInstanced(count, instances, from, first_instance)
-            };
+            if !skip_draws() {
+                // SAFETY: as above.
+                unsafe {
+                    list.list
+                        .DrawInstanced(count, instances, from, first_instance)
+                };
+            }
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
@@ -6709,10 +6733,13 @@ impl State {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
             // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawIndexedInstanced(indices, instances, first, base, first_instance)
-            };
+            if !skip_draws() {
+                // SAFETY: as above.
+                unsafe {
+                    list.list
+                        .DrawIndexedInstanced(indices, instances, first, base, first_instance)
+                };
+            }
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             self.finish_depth_writes(list);
             DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -7228,16 +7255,19 @@ impl State {
                 }
                 // SAFETY: an open list with everything set; the scratch buffer and
                 // host copies are kept alive by the list, and the signature is cached.
-                unsafe {
-                    list.list.ExecuteIndirect(
-                        signature,
-                        max,
-                        &bounded,
-                        at,
-                        counter.as_ref().map(|(s, _)| &s.buffer),
-                        counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-                    )
-                };
+                if !(skip_draws() && kind != DISPATCH) {
+                    // SAFETY: as above.
+                    unsafe {
+                        list.list.ExecuteIndirect(
+                            signature,
+                            max,
+                            &bounded,
+                            at,
+                            counter.as_ref().map(|(s, _)| &s.buffer),
+                            counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                        )
+                    };
+                }
                 if kind == MESH {
                     self.mesh_scissor(list, false);
                 }
