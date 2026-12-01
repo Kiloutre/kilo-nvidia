@@ -100,12 +100,12 @@ pub(crate) fn one_sided_on() -> bool {
     *ON.get_or_init(|| switch("VICTORY_SPARSE_ONE_SIDED"))
 }
 
-/// `VICTORY_SPARSE_WINDOWS=1`: windows the card refused get a mirror (or none,
-/// with `VICTORY_MIRROR_LAZY`) and a sparse side instead of one write-back side,
-/// and `VICTORY_WINDOWS_OWN`'s second sides are sparse. Read once.
+/// `VICTORY_SPARSE_WINDOWS` (on unless `=0`; default since 2026-12-01): windows the card refused
+/// get a mirror (or none, with `VICTORY_MIRROR_LAZY`) and a sparse side instead of one
+/// write-back side, and `VICTORY_WINDOWS_OWN`'s second sides are sparse. Read once.
 pub(crate) fn windows_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| switch("VICTORY_SPARSE_WINDOWS"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPARSE_WINDOWS").is_none_or(|v| v != "0"))
 }
 
 /// `VICTORY_SPARSE_CARD_ALL=1`: `VICTORY_CARD_ALL`'s second sides in system
