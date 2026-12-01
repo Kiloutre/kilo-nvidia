@@ -1435,8 +1435,10 @@ fn second_side_in_system_memory(on_card: bool, card_all: bool, one_side: bool, s
 /// bytes than the CPU's. So it serves copies shaders only read (vertices, indices, constants,
 /// shader resources); GPU-output buffers are left out.
 ///
-/// What it costs: the title's bytes of a 4 KiB still known zero are read twice when they are
-/// not zeros (once to look, once to copy), and again each time the copy takes zeros there.
+/// What it costs: a 256 KiB piece of the range with a block still known zero is read once into
+/// a per-thread buffer, looked at there and copied from it ([`Shadow::copy_skipping_zero`]): one
+/// memcpy more than a straight copy; and its zeros are looked at again each time the copy takes
+/// zeros there.
 fn skip_zero() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     crate::live_once!("VICTORY_COPY_SKIP_ZERO", ON, |live| {
@@ -1519,6 +1521,30 @@ fn zero_skip_runs(
     (runs, left)
 }
 
+/// The piece of title memory [`Shadow::copy_skipping_zero`] reads at once: 64 blocks of 4 KiB.
+const SKIP_LOOK: usize = 64 * KERNEL_PAGE;
+
+/// `[from, to)` cut on the [`SKIP_LOOK`] grid of offsets.
+fn skip_look_pieces(from: usize, to: usize) -> impl Iterator<Item = (usize, usize)> {
+    let mut at = from;
+    std::iter::from_fn(move || {
+        (at < to).then(|| {
+            let next = ((at / SKIP_LOOK + 1) * SKIP_LOOK).min(to);
+            let piece = (at, next);
+            at = next;
+            piece
+        })
+    })
+}
+
+/// Appends `run` to `runs`, joined to the last one when they touch.
+fn push_run(runs: &mut Vec<(usize, usize)>, run: (usize, usize)) {
+    match runs.last_mut() {
+        Some(last) if last.1 == run.0 => last.1 = run.1,
+        _ => runs.push(run),
+    }
+}
+
 /// Whether every byte is zero.
 fn all_zero(bytes: &[u8]) -> bool {
     let mut words = bytes.chunks_exact(8);
@@ -1527,7 +1553,10 @@ fn all_zero(bytes: &[u8]) -> bool {
 
 #[cfg(test)]
 mod skip_zero_tests {
-    use super::{KERNEL_PAGE, all_zero, clear_zero_bits, zero_bit, zero_bit_bytes, zero_bits, zero_skip_runs};
+    use super::{
+        KERNEL_PAGE, SKIP_LOOK, all_zero, clear_zero_bits, push_run, skip_look_pieces, zero_bit, zero_bit_bytes,
+        zero_bits, zero_skip_runs,
+    };
 
     const K: usize = KERNEL_PAGE;
 
@@ -1609,6 +1638,68 @@ mod skip_zero_tests {
             }
             assert_eq!(cpu[from..to], title[from..to], "round {round}");
             assert_eq!(card, cpu, "round {round}");
+        }
+    }
+
+    #[test]
+    fn pieces_cut_on_the_look_grid_cover_the_range() {
+        for (from, to) in [(0, 0), (0, 1), (5, SKIP_LOOK), (SKIP_LOOK - 1, SKIP_LOOK + 1), (3, 5 * SKIP_LOOK + 7)] {
+            let pieces: Vec<_> = skip_look_pieces(from, to).collect();
+            let mut at = from;
+            for &(x, y) in &pieces {
+                assert_eq!(x, at, "{from}..{to}: contiguous");
+                assert!(x < y && (y - 1) / SKIP_LOOK == x / SKIP_LOOK, "{from}..{to}: {x}..{y} in one piece");
+                at = y;
+            }
+            assert_eq!(at, from.max(to), "{from}..{to}: covered");
+        }
+    }
+
+    /// `Shadow::copy_skipping_zero` looks at the range piece by piece and goes straight through
+    /// pieces with no block known zero: what it writes and leaves must be what one look over the
+    /// whole range gives.
+    #[test]
+    fn looking_piece_by_piece_gives_the_runs_of_one_look() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..200 {
+            let len = (next() as usize % (5 * SKIP_LOOK)) + 1;
+            let bits = zero_bits(len);
+            let blocks = len.div_ceil(K);
+            // Some blocks no longer known zero; whole pieces of them now and then.
+            for _ in 0..next() % 40 {
+                let b = next() as usize % blocks;
+                let n = if round % 4 == 0 { 64 } else { 1 + next() as usize % 3 };
+                clear_zero_bits(&bits, b, (b + n).min(blocks));
+            }
+            // Title memory mostly zero, with some bytes set.
+            let mut title = vec![0u8; len];
+            for _ in 0..next() % 30 {
+                title[next() as usize % len] = 1 + (next() % 255) as u8;
+            }
+            let a = next() as usize % len;
+            let b = a + 1 + next() as usize % (len - a);
+            let whole = zero_skip_runs(a, b, |k| zero_bit(&bits, k), |x, y| all_zero(&title[x..y]));
+            let mut runs = Vec::new();
+            let mut left = 0;
+            for (x, y) in skip_look_pieces(a, b) {
+                if !(x / K..y.div_ceil(K)).any(|k| zero_bit(&bits, k)) {
+                    push_run(&mut runs, (x, y));
+                    continue;
+                }
+                let looked = &title[x..y];
+                let (piece, piece_left) = zero_skip_runs(x, y, |k| zero_bit(&bits, k), |p, q| all_zero(&looked[p - x..q - x]));
+                for run in piece {
+                    push_run(&mut runs, run);
+                }
+                left += piece_left;
+            }
+            assert_eq!((runs, left), whole, "round {round}: {a}..{b} of {len}");
         }
     }
 
@@ -8966,25 +9057,41 @@ impl Shadow {
     /// [`Shadow::copy`] of offsets `[a, b)` with [`skip_zero`]: the title's zeros in blocks
     /// `bits` says both sides hold as zeros are left as they are and not sent; the rest is
     /// copied and sent as by [`Shadow::copy`].
+    ///
+    /// Title memory is read once per [`SKIP_LOOK`] piece (one kernel read, as by
+    /// [`Shadow::copy`]): a piece with no block known zero goes straight into the copy; any other
+    /// is read into a per-thread buffer, looked at there, and its runs to write are taken from it.
     fn copy_skipping_zero(&self, bits: &[AtomicU64], a: usize, b: usize) -> usize {
         thread_local! {
-            /// Up to 4 KiB of title memory, as read to look at it.
+            /// Up to [`SKIP_LOOK`] bytes of title memory, as read to look at them.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let start = self.start as usize;
-        let (runs, left) = TITLE.with_borrow_mut(|title| {
-            title.resize(KERNEL_PAGE, 0);
-            zero_skip_runs(a, b, |block| zero_bit(bits, block), |x, y| {
-                let title = &mut title[..y - x];
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut left = 0;
+        TITLE.with_borrow_mut(|title| {
+            for (x, y) in skip_look_pieces(a, b) {
+                if !(x / KERNEL_PAGE..y.div_ceil(KERNEL_PAGE)).any(|block| zero_bit(bits, block)) {
+                    // SAFETY: inside the mapping (offsets within the buffer).
+                    crate::host::copy_mapped(unsafe { self.data.add(x) }, (start + x) as *const u8, y - x, false);
+                    push_run(&mut runs, (x, y));
+                    continue;
+                }
+                title.resize(SKIP_LOOK, 0);
                 // (Pages that are not there read as zeros.)
                 crate::host::copy_mapped(title.as_mut_ptr(), (start + x) as *const u8, y - x, false);
-                all_zero(title)
-            })
+                let looked = &title[..y - x];
+                let (piece, piece_left) =
+                    zero_skip_runs(x, y, |block| zero_bit(bits, block), |p, q| all_zero(&looked[p - x..q - x]));
+                for (p, q) in piece {
+                    // SAFETY: `[p, q)` lies in `[x, y)`: inside the mapping and inside `looked`,
+                    // which is our own buffer, not the mapping.
+                    unsafe { std::ptr::copy_nonoverlapping(looked[p - x..].as_ptr(), self.data.add(p), q - p) };
+                    push_run(&mut runs, (p, q));
+                }
+                left += piece_left;
+            }
         });
-        for &(x, y) in &runs {
-            // SAFETY: inside the mapping (offsets within the buffer).
-            crate::host::copy_mapped(unsafe { self.data.add(x) }, (start + x) as *const u8, y - x, false);
-        }
         if left != 0 {
             ZERO_SKIP[0].fetch_add(left as u64, Ordering::Relaxed);
         }
