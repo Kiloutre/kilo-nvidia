@@ -9782,6 +9782,11 @@ impl Shadow {
         // SAFETY: inside the mapping (checked above); only the submitting
         // thread writes it.
         let old = unsafe { std::slice::from_raw_parts_mut(self.data().add(at), gpu.len()) };
+        // Zeros from the card over pages never written: the CPU side holds
+        // them already (nothing differs), and is not read.
+        if self.fresh().is_some_and(|f| crate::zeroskip::untouched_zero(f, at, gpu)) {
+            return 0;
+        }
         self.fresh_touch(at, at + gpu.len());
         let Some(first) = first_difference(gpu, old) else {
             return 0;
@@ -9857,6 +9862,11 @@ impl Shadow {
         // does write it (the title's bytes put in under shader writes)
         // holds the lock held here.
         let held = unsafe { std::slice::from_raw_parts_mut(self.data().add(at), gpu.len()) };
+        // Zeros from the card over pages never written: the CPU side holds
+        // them already (nothing differs), and is not read.
+        if self.fresh().is_some_and(|f| crate::zeroskip::untouched_zero(f, at, gpu)) {
+            return 0;
+        }
         self.fresh_touch(at, at + gpu.len());
         let Some(first) = first_difference(gpu, held) else {
             return 0;
