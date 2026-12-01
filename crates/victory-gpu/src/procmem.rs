@@ -324,6 +324,15 @@ fn on() -> bool {
     crate::live_once!("VICTORY_PROCESS_MEMORY", ON, |live| crate::live::var_os(&live, "VICTORY_PROCESS_MEMORY").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_PROCESS_MEMORY_ONE_THREAD=1`: every walk on one thread kept for
+/// the run, instead of a new thread each time (stall study, 2026-12-01: the
+/// two 7 s parks began 60–80 ms after a walk ended, about when its thread
+/// ends; this arm keeps the walk and drops the thread's start and end).
+fn one_thread() -> bool {
+    static ONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::live_once!("VICTORY_PROCESS_MEMORY_ONE_THREAD", ONE, |live| crate::live::var_os(&live, "VICTORY_PROCESS_MEMORY_ONE_THREAD").is_some_and(|v| v == "1"))
+}
+
 /// Starts the line on a thread of its own; called with the frame-rate
 /// line's five-second part. A walk still running when the next is due is
 /// not doubled.
@@ -332,8 +341,39 @@ pub(crate) fn line() {
     if !on() || WALKING.swap(true, Relaxed) {
         return;
     }
+    if one_thread() {
+        // One thread for every walk, woken here: no thread starts or ends
+        // (with the title's thread notices, under the loader lock) every 5 s.
+        static DUE: AtomicBool = AtomicBool::new(false);
+        static WALKER: std::sync::OnceLock<Option<std::thread::Thread>> = std::sync::OnceLock::new();
+        let walker = WALKER.get_or_init(|| {
+            std::thread::Builder::new()
+                .name("victory-process-memory".into())
+                .spawn(|| {
+                    loop {
+                        std::thread::park();
+                        if DUE.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                            log();
+                            WALKS[0].fetch_add(1, Relaxed);
+                            WALKING.store(false, Relaxed);
+                        }
+                    }
+                })
+                .ok()
+                .map(|h| h.thread().clone())
+        });
+        match walker {
+            Some(walker) => {
+                DUE.store(true, std::sync::atomic::Ordering::Release);
+                walker.unpark();
+            }
+            None => WALKING.store(false, Relaxed),
+        }
+        return;
+    }
     let started = std::thread::Builder::new().name("victory-process-memory".into()).spawn(|| {
         log();
+        WALKS[0].fetch_add(1, Relaxed);
         WALKING.store(false, Relaxed);
     });
     if started.is_err() {
@@ -341,8 +381,13 @@ pub(crate) fn line() {
     }
 }
 
+/// Walks done, and the thread id of the last walk (tests: one thread arm).
+static WALKS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
 fn log() {
     static N: AtomicU64 = AtomicU64::new(0);
+    // SAFETY: no arguments.
+    WALKS[1].store(u64::from(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }), Relaxed);
     // The walk's start and end, each on a line of its own, so a stall of the
     // whole process can be lined up with it (the summary line below comes
     // after the counters are gathered too).
@@ -664,5 +709,25 @@ mod tests {
         assert!(c.image > 0);
         assert!(c.regions > 10);
         drop(big);
+    }
+
+    #[test]
+    fn with_one_thread_every_walk_runs_on_the_same_thread() {
+        // SAFETY: no other test reads or writes this variable.
+        unsafe { std::env::set_var("VICTORY_PROCESS_MEMORY_ONE_THREAD", "1") };
+        let mut walkers = Vec::new();
+        for _ in 0..3 {
+            let done = WALKS[0].load(Relaxed);
+            line();
+            let began = std::time::Instant::now();
+            while WALKS[0].load(Relaxed) == done {
+                assert!(began.elapsed() < std::time::Duration::from_secs(60), "the walk did not come");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            walkers.push(WALKS[1].load(Relaxed));
+        }
+        // SAFETY: no arguments.
+        let me = u64::from(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() });
+        assert!(walkers.iter().all(|&w| w == walkers[0] && w != me), "{walkers:?}");
     }
 }
