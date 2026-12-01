@@ -127,6 +127,10 @@ pub(crate) struct Shadow {
     /// Of a one-sided copy in a buffer of its own: its [`ONE_SIDED_OWN`]
     /// class and bytes.
     own_class: Option<(u8, u64)>,
+    /// With `VICTORY_SPARSE_ONE_SIDED=1`, of a copy that would have been one-sided in a
+    /// write-back buffer of its own: its card side is a reserved buffer whose tiles get memory
+    /// only where the copy holds bytes other than zeros ([`crate::sparse`]).
+    sparse: Option<Arc<crate::sparse::Side>>,
     /// A number no other copy has had. Its address is no name for a copy:
     /// one let go and another made may share it.
     id: u64,
@@ -352,8 +356,14 @@ impl Drop for CardCpu {
 ///
 /// The last is set for a one-sided copy in a buffer of its own
 /// ([`ONE_SIDED_OWN`]), whatever the switch.
+///
+/// With `VICTORY_SPARSE_ONE_SIDED=1`, a copy the card refused that would be one-sided in a
+/// write-back buffer of its own (bigger than [`crate::sparse::LEAST`]) gets two sides instead:
+/// a CPU mirror as a copy in the card's memory has, and a sparse card side in the PC's memory
+/// (the last: [`crate::sparse::Side`]). Not counted in the card's bytes.
+#[allow(clippy::type_complexity)]
 fn buffer_sides_fresh(size: u64, make_card: fn(u64) -> Option<ID3D12Resource>, counted: &AtomicU64)
-    -> Option<(ID3D12Resource, *mut u8, Option<CardCpu>, Option<crate::zeroskip::Fresh>, bool)>
+    -> Option<(ID3D12Resource, *mut u8, Option<CardCpu>, Option<crate::zeroskip::Fresh>, bool, Option<Arc<crate::sparse::Side>>)>
 {
     let host = host()?;
     // (`shared_buffer_fresh` takes a buffer where `shared_buffer` would, and says whether it
@@ -361,26 +371,42 @@ fn buffer_sides_fresh(size: u64, make_card: fn(u64) -> Option<ID3D12Resource>, c
     let one_sided = |size: u64| {
         let (buffer, data, own) = host.shared_buffer_fresh(size)?;
         let fresh = (own && crate::zeroskip::shared_on()).then(|| crate::zeroskip::Fresh::shared(size as usize));
-        Some((buffer, data, None, fresh, own))
+        Some((buffer, data, None, fresh, own, None))
     };
     if CardCpu::private_enabled() {
         if let Some(gpu) = make_card(size) {
             if mirror_lazy() {
                 LAZY_CPU[0].fetch_add(size, Ordering::Relaxed);
-                return Some((gpu, std::ptr::null_mut(), Some(CardCpu::Lazy { size, late: std::sync::OnceLock::new() }), None, false));
+                return Some((gpu, std::ptr::null_mut(), Some(CardCpu::Lazy { size, late: std::sync::OnceLock::new() }), None, false, None));
             }
             if let Some((cpu, data)) = CardCpu::allocate(size) {
-                return Some((gpu, data, Some(cpu), None, false));
+                return Some((gpu, data, Some(cpu), None, false, None));
             }
             counted.fetch_sub(size, Ordering::Relaxed);
             return None;
+        }
+        if crate::sparse::on()
+            && size > crate::sparse::LEAST
+            && size < 1 << 30
+            && cards()
+            && host.card_ready()
+            && let Some((gpu, side)) = crate::sparse::make(&host.device, size)
+        {
+            if mirror_lazy() {
+                LAZY_CPU[0].fetch_add(size, Ordering::Relaxed);
+                return Some((gpu, std::ptr::null_mut(), Some(CardCpu::Lazy { size, late: std::sync::OnceLock::new() }), None, false, Some(side)));
+            }
+            if let Some((cpu, data)) = CardCpu::allocate(size) {
+                return Some((gpu, data, Some(cpu), None, false, Some(side)));
+            }
+            // No mirror: one-sided as before (the reserved buffer goes with `gpu`).
         }
         return one_sided(size);
     }
     let (buffer, data) = host.shared_buffer(size)?;
     Some(match make_card(size) {
-        Some(gpu) => (gpu, data, Some(CardCpu::Shared(buffer)), None, false),
-        None => (buffer, data, None, None, false),
+        Some(gpu) => (gpu, data, Some(CardCpu::Shared(buffer)), None, false, None),
+        None => (buffer, data, None, None, false, None),
     })
 }
 
@@ -2736,6 +2762,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, DirtyRanges)> {
         if let Some(ranges) = ranges
             && !ranges.is_empty()
         {
+            shadow.sparse_ready(&ranges);
             out.push((shadow, ranges));
         }
     }
@@ -6682,7 +6709,9 @@ impl Drop for Shadow {
             CARD_BYTES[0].fetch_sub(self.width(), Ordering::Relaxed);
         }
         if let Some(card) = &mut self.card {
-            if card.arena == Arena::OnCard {
+            if self.sparse.is_some() {
+                // Never counted in the card's bytes ([`buffer_sides_fresh`]).
+            } else if card.arena == Arena::OnCard {
                 ARENA_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else if card.arena == Arena::Spilled {
                 ARENA_SPILLED_BYTES.fetch_sub(card.size, Ordering::Relaxed);
@@ -7538,6 +7567,7 @@ impl Shadow {
             written: Default::default(),
             one_fresh: None,
             own_class: None,
+            sparse: None,
             id: {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 NEXT.fetch_add(1, Ordering::Relaxed)
@@ -7602,6 +7632,8 @@ impl Shadow {
         // A slot made before a longer window took the place of this one's
         // window may be what the shaders write through.
         self.forward(address, len, |before, address, len| before.gpu_writes(list, address, len));
+        // (A sparse card side has memory there before the list can run.)
+        self.sparse_writes(address, len);
         #[cfg(feature = "diagnostics")]
         crate::facewatch::wrote(self.face_side(), address, len);
         // In place the shaders write title memory itself: no snapshot, no
@@ -7673,6 +7705,8 @@ impl Shadow {
     /// ([`title_memory_gpu_readonly`]) when `VICTORY_GPU_RO_SKIP` is enabled.
     pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64, pipeline: usize) {
         let _ = pipeline;
+        // Shaders may store anywhere in a sparse card side: memory in every tile first.
+        self.sparse_dense();
         if self.place.is_some() {
             list.note_batch_write(address, len);
             return;
@@ -9335,8 +9369,11 @@ impl Shadow {
     /// sides as made. Only for a copy with two sides that has its CPU mirror: one with none yet
     /// ([`mirror_lazy`]) has no mirror pages a refresh could leave untouched, and its late mirror
     /// is filled from title memory ([`Shadow::mirror_now`]), not made as zeros.
+    ///
+    /// A sparse copy ([`Shadow::sparse`]) has them whatever the switch: a refresh that wrote the
+    /// title's zeros into its mirror would put file pages in memory for nothing.
     fn zero_known_as_made(&self, on: bool) -> Option<Box<[AtomicU64]>> {
-        (on && self.card.is_some() && !self.mirrorless()).then(|| zero_bits(self.len as usize))
+        ((on || self.sparse.is_some()) && self.card.is_some() && !self.mirrorless()).then(|| zero_bits(self.len as usize))
     }
 
     /// Sets [`Shadow::zero_known`] as [`Shadow::zero_known_as_made`] says, for a copy just made
@@ -9389,6 +9426,49 @@ impl Shadow {
     pub(crate) fn uav_made(&self) {
         if self.zero_known.is_some() {
             self.unzero(0, self.len as usize);
+        }
+        self.sparse_dense();
+    }
+
+    /// Of a sparse copy ([`Shadow::sparse`]), before the sends of `ranges` (offsets in the copy,
+    /// [`card_dirty`]): the tiles without memory where the CPU side's bytes there (the mirror's,
+    /// or title memory's for a copy with none) are not all zeros get memory, so the sends land.
+    /// Zeros sent into a tile without memory are dropped and it reads zeros, as before.
+    fn sparse_ready(&self, ranges: &[(usize, usize)]) {
+        let Some(side) = &self.sparse else {
+            return;
+        };
+        let len = self.len as usize;
+        let read = |at: usize, to: &mut [u8]| {
+            // SAFETY: `[at, at + to.len())` lies in the copy; the caller is the thread that
+            // prepares, which alone writes the CPU side (as for the sends' own reads).
+            unsafe { self.card_read(at, to.as_mut_ptr(), to.len()) }
+        };
+        let clipped: Vec<(usize, usize)> = ranges.iter().map(|&(a, b)| (a.min(len), b.min(len))).filter(|r| r.0 < r.1).collect();
+        if let Err(error) = side.map_nonzero(&clipped, read) {
+            crate::host::fail(format_args!("no memory for a sparse host copy's tiles ({error})"));
+        }
+    }
+
+    /// Of a sparse copy: the card writes title addresses `[address, address + len)` of it (a
+    /// declared write): those tiles get memory first.
+    fn sparse_writes(&self, address: u64, len: u64) {
+        let Some(side) = &self.sparse else {
+            return;
+        };
+        let from = address.saturating_sub(self.start).min(self.len) as usize;
+        let to = (address + len).saturating_sub(self.start).min(self.len) as usize;
+        if let Err(error) = side.map_range(from, to) {
+            crate::host::fail(format_args!("no memory for a sparse host copy's tiles ({error})"));
+        }
+    }
+
+    /// Of a sparse copy: shaders may store anywhere in it from now on: every tile gets memory.
+    fn sparse_dense(&self) {
+        if let Some(side) = &self.sparse
+            && let Err(error) = side.make_dense()
+        {
+            crate::host::fail(format_args!("no memory for a sparse host copy's tiles ({error})"));
         }
     }
 
@@ -9488,6 +9568,8 @@ impl Shadow {
     /// Shaders store in it what is not declared: from here on only the dwords
     /// the title changes go up ([`by_address`]).
     pub(crate) fn keep_stores(&self) {
+        // Shaders store in it by address: a sparse card side gets memory in every tile.
+        self.sparse_dense();
         // What the title changed is found against the mirror ([`mirror_lazy`]).
         self.mirror_now();
         self.changes_only.store(true, Ordering::Relaxed);
@@ -10323,6 +10405,134 @@ mod land_tests {
         Some(shadow)
     }
 
+    /// `VICTORY_SPARSE_ONE_SIDED=1`: a copy with a mirror and a sparse card side
+    /// ([`crate::sparse`]), through the refresh, the sends' one place
+    /// ([`super::card_dirty`]) and a send done here as the host does it (the
+    /// changed ranges, from the mirror, onto the card side): tiles get memory
+    /// only where the title's bytes are not zeros, the mirror's zero pages
+    /// stay untouched, and the card reads the title's bytes, after the title
+    /// writes a tile that was zeros too, and after shaders may write the copy
+    /// (every tile then).
+    #[test]
+    #[ignore = "needs the card; run by hand"]
+    fn sparse_copy_sends_only_what_is_not_zero() {
+        use crate::sparse::TILE;
+        use crate::sparse::tests::{Rig, committed};
+        use windows::Win32::Graphics::Direct3D12::*;
+        const LEN: usize = 8 << 20;
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU
+        };
+        let title = memory(LEN, false);
+        // SAFETY: the title memory, LEN bytes.
+        let title_bytes = || unsafe { std::slice::from_raw_parts_mut(title as *mut u8, LEN) };
+        // Every fourth tile holds 4 KiB of bytes, the rest zeros.
+        for t in (0..LEN / TILE).step_by(4) {
+            title_bytes()[t * TILE + 8192..t * TILE + 12288].iter_mut().enumerate().for_each(|(i, b)| *b = (i as u8) | 1);
+        }
+        let mirror = memory(LEN, false) as *mut u8;
+        let (resource, side) = crate::sparse::make(&host.device, LEN as u64).expect("a sparse side");
+        let (staging, _) = host.shared_buffer(4096).expect("a name for the staging");
+        let shadow = std::sync::Arc::new_cyclic(|me| {
+            let mut shadow = Shadow::new(resource.clone(), mirror, 0, title as u64, LEN as u64);
+            shadow.card = Some(Card {
+                staging: super::CardCpu::Shared(staging),
+                before: std::sync::OnceLock::new(),
+                before_lock: Mutex::new(()),
+                dirty: Mutex::default(),
+                sent: Mutex::default(),
+                touched: Default::default(),
+                me: std::sync::OnceLock::from(me.clone()),
+                size: LEN as u64,
+                arena: super::Arena::No,
+            });
+            shadow.sparse = Some(side.clone());
+            shadow.know_zeros_as_made();
+            shadow
+        });
+        assert!(shadow.zero_known.is_some(), "a sparse copy knows its zeros whatever the switch");
+        let mut rig = Rig::new(&host.device);
+        let upload = committed(&host.device, D3D12_HEAP_TYPE_UPLOAD, LEN as u64, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let readback = committed(&host.device, D3D12_HEAP_TYPE_READBACK, LEN as u64, D3D12_RESOURCE_STATE_COPY_DEST);
+        // The host's send: the changed ranges (taken in `card_dirty`, which gives tiles first),
+        // from the mirror onto the card side.
+        let send = |rig: &mut Rig| -> usize {
+            let taken = super::card_dirty(0);
+            let Some((_, ranges)) = taken.into_iter().find(|(s, _)| std::sync::Arc::ptr_eq(s, &shadow)) else {
+                return 0;
+            };
+            let mut up = std::ptr::null_mut();
+            // SAFETY: the upload buffer's mapping; the mirror's ranges, LEN bytes at most.
+            unsafe {
+                upload.Map(0, None, Some(&mut up)).expect("mapped");
+                for &(a, b) in ranges.iter() {
+                    std::ptr::copy_nonoverlapping(mirror.add(a), up.cast::<u8>().add(a), b - a);
+                }
+                upload.Unmap(0, None);
+            }
+            rig.run(|list| {
+                for &(a, b) in ranges.iter() {
+                    // SAFETY: live buffers, the range inside both.
+                    unsafe { list.CopyBufferRegion(&resource, a as u64, &upload, a as u64, (b - a) as u64) };
+                }
+            });
+            ranges.iter().map(|r| r.1 - r.0).sum()
+        };
+        let card_side = |rig: &mut Rig| -> Vec<u8> {
+            // SAFETY: live buffers of LEN bytes.
+            rig.run(|list| unsafe { list.CopyBufferRegion(&readback, 0, &resource, 0, LEN as u64) });
+            let mut at = std::ptr::null_mut();
+            // SAFETY: read after the copy was waited for.
+            unsafe {
+                readback.Map(0, None, Some(&mut at)).expect("mapped");
+                let got = std::slice::from_raw_parts(at.cast::<u8>(), LEN).to_vec();
+                readback.Unmap(0, None);
+                got
+            }
+        };
+        let mirror_resident = || {
+            use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            let mut q: Vec<PSAPI_WORKING_SET_EX_INFORMATION> = (0..LEN / 4096)
+                .map(|p| PSAPI_WORKING_SET_EX_INFORMATION { VirtualAddress: (mirror as usize + p * 4096) as *mut _, VirtualAttributes: unsafe { std::mem::zeroed() } })
+                .collect();
+            // SAFETY: plain query of our own pages.
+            unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), q.as_mut_ptr().cast(), (q.len() * size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32) };
+            q.iter().filter(|e| unsafe { e.VirtualAttributes.Flags } & 1 != 0).count()
+        };
+
+        shadow.copy(title, title + LEN);
+        let sent = send(&mut rig);
+        let tiles = LEN / TILE;
+        eprintln!(
+            "sparse copy of {} MiB, every fourth tile 4 KiB of bytes: {} of {tiles} tiles given memory, {} KiB sent, {} mirror pages in memory",
+            LEN >> 20,
+            side.mapped_tiles(),
+            sent >> 10,
+            mirror_resident()
+        );
+        assert_eq!(side.mapped_tiles() as usize, tiles / 4);
+        assert_eq!(mirror_resident(), tiles / 4, "only the mirror's pages with bytes were touched");
+        assert!(card_side(&mut rig) == title_bytes().to_vec(), "the card reads the title's bytes");
+
+        // The title writes a tile that was zeros, and zeros over one that held bytes.
+        let (a, b) = (TILE + 500, TILE + 700);
+        title_bytes()[a..b].fill(0x42);
+        title_bytes()[4 * TILE + 8192..4 * TILE + 12288].fill(0);
+        shadow.copy(title, title + LEN);
+        send(&mut rig);
+        assert!(side.is_mapped(1));
+        assert_eq!(side.mapped_tiles() as usize, tiles / 4 + 1);
+        assert!(card_side(&mut rig) == title_bytes().to_vec(), "the card reads the title's new bytes");
+
+        // Shaders may write it from now on: every tile has memory, the bytes unchanged.
+        shadow.uav_made();
+        assert!(side.is_dense());
+        assert!(card_side(&mut rig) == title_bytes().to_vec(), "made dense, the bytes are the same");
+        eprintln!("after the title wrote a zero tile: {} tiles; made dense: all {tiles}; {}", tiles / 4 + 1, crate::sparse::STATS[2].load(std::sync::atomic::Ordering::Relaxed));
+        drop(shadow);
+    }
+
     /// `VICTORY_ZERO_SKIP_SHARED=1`: a one-sided host copy in a write-back
     /// buffer of its own (`Host::shared_buffer_own`) leaves the zero pages
     /// of its title memory unwritten while no shader write is declared, reads
@@ -11140,7 +11350,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
             entry.shadow = Some(shadow);
             return BufferHit::Found(entry.shadow.clone());
         }
-        let Some((buffer, data, cpu, one_fresh, own)) = buffer_sides_fresh(size, card_for, &CARD_BYTES[0]) else {
+        let Some((buffer, data, cpu, one_fresh, own, sparse)) = buffer_sides_fresh(size, card_for, &CARD_BYTES[0]) else {
             // The copy made on a later ask forwards to the old one still.
             if let Some(chain) = moved {
                 MOVED_FROM.lock().unwrap_or_else(|e| e.into_inner()).push((key, chain, crate::host::now_ms()));
@@ -11187,6 +11397,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
             one_sided_own(&mut shadow, size);
         }
         shadow.card = card;
+        shadow.sparse = sparse;
         follows(&shadow, moved);
         // Both sides were just made, as zeros (a committed buffer, a pool's piece zeroed before
         // it is handed out, a fresh temporary file or private pages).
@@ -11739,7 +11950,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     }
     let card_side: fn(u64) -> Option<ID3D12Resource> =
         |len| if card_late() > 0 && !windows_own() { None } else { window_card_for(len) };
-    let (buffer, data, cpu, one_fresh, own) = buffer_sides_fresh(len, card_side, &WINDOW_CARD_BYTES)?;
+    let (buffer, data, cpu, one_fresh, own, sparse) = buffer_sides_fresh(len, card_side, &WINDOW_CARD_BYTES)?;
     let card = cpu.map(|staging| {
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} on the card"));
         if let Some(cpu) = staging.shared() {
@@ -11772,6 +11983,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     }
     shadow.window = true;
     shadow.card = card;
+    shadow.sparse = sparse;
     // Both sides were just made, as zeros, as a title buffer's are (`buffer_sides`: a fresh
     // temporary file, private pages or a shared buffer beside a `uav_buffer` on the card, or a
     // shared buffer with `VICTORY_WINDOWS_OWN`). A grown window too ([`grown`]): it is made here,

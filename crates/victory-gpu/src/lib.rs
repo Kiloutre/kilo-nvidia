@@ -271,6 +271,9 @@ mod upload;
 /// Zero pages left out of fresh CPU sides (`VICTORY_ZERO_SKIP`).
 #[cfg(windows)]
 mod zeroskip;
+/// Sparse one-sided host copies (`VICTORY_SPARSE_ONE_SIDED`).
+#[cfg(windows)]
+mod sparse;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod facewatch;
 #[cfg(windows)]
