@@ -83,13 +83,18 @@ pub fn section_made(bytes: u64) {
 /// - a copy with one side holds its bytes once, in system memory (commit);
 /// - a second side in system memory (`second`: `VICTORY_CARD_ALL`'s refused copies,
 ///   `VICTORY_WINDOWS_OWN`'s windows) and a ray-tracing arena's side spilled to system memory
-///   (`spilled`) hold them once more, beside the copy's CPU side.
+///   (`spilled`) hold them once more, beside the copy's CPU side;
+/// - a two-sided copy with no CPU mirror yet (`lazy`: `VICTORY_MIRROR_LAZY`, the `CardCpu::Lazy`
+///   bytes of [`crate::shadow::LAZY_CPU`]) holds nothing of the PC's beyond its card side, which is
+///   in the card's memory or a sparse side already in `second`. Before this term the line charged
+///   those bytes to private commit: the lazy arms of 2026-12-01 showed 6.3 GB "private commit" of
+///   copies while the process's private bytes were the same as without lazy.
 ///
 /// Mirrors' 64 KiB rounding against the copies' exact lengths can leave the first term short by
 /// the rounding; card memory the CPU maps (windows and buffers in BAR memory) counts as commit
 /// here though it is the card's (none on a host without it).
-pub(crate) fn copies_in_commit(title: u64, mirror_file: u64, second: u64, spilled: u64) -> u64 {
-    title.saturating_sub(mirror_file) + second + spilled
+pub(crate) fn copies_in_commit(title: u64, mirror_file: u64, lazy: u64, second: u64, spilled: u64) -> u64 {
+    title.saturating_sub(mirror_file.saturating_add(lazy)) + second + spilled
 }
 
 /// What a committed region of the address space is.
@@ -404,7 +409,8 @@ fn log() {
     let [shaders, shader_bytes, translated, translated_bytes, library, saved, trimmed] = crate::pipeline::kept();
     let copies = crate::shadow::live_copies();
     let [mirror_file, mirror_private, system_sides, second_sides, spilled] = crate::shadow::copy_places();
-    let copies_commit = copies_in_commit(copies[1], mirror_file, second_sides, spilled);
+    let lazy = crate::shadow::LAZY_CPU[0].load(Relaxed);
+    let copies_commit = copies_in_commit(copies[1], mirror_file, lazy, second_sides, spilled);
     let staging = crate::texture::live_staging_bytes();
     let [lists_held, lists_held_bytes] = [crate::host::ALIVE[6].load(Relaxed), crate::host::ALIVE[7].load(Relaxed)];
     let heap = [HEAP_BLOCKS[0].load(Relaxed), HEAP_BLOCKS[1].load(Relaxed)];
@@ -459,7 +465,7 @@ fn log() {
          reserved), at host addresses {} MB private (the layer's heap, stacks, the driver) and {} MB mapped (without the \
          pipeline library's file, {} MB), images {} MB; the PC has {} MB free | held by us, in the process: shader \
          containers {} ({} MB), translated shaders {} ({} MB host code), host copies of title memory {} ({} MB) [their storage \
-         in the PC's memory: {} MB private commit, {} MB CPU mirrors in temporary files; of the commit {} MB private \
+         in the PC's memory: {} MB private commit, {} MB CPU mirrors in temporary files, {} MB with no CPU mirror yet (VICTORY_MIRROR_LAZY, nothing in the PC's memory beyond the card side); of the commit {} MB private \
          mirrors, {} MB sides the card reads in system memory, of them {} MB second sides beside a mirror, {} MB \
          ray-tracing sides spilled], XMem heap blocks {} ({} MB); the pipeline library file {} MB, last save {} MB, {} MB let go from memory | in the \
          PC's memory shared with the card: staging of textures {} MB, upload buffers held by lists {} ({} MB) | named \
@@ -486,6 +492,7 @@ fn log() {
         mb(copies[1]),
         mb(copies_commit),
         mb(mirror_file),
+        mb(lazy),
         mb(mirror_private),
         mb(system_sides),
         mb(second_sides),
@@ -629,15 +636,22 @@ mod tests {
         const MB: u64 = 1 << 20;
         // Census run 2026-12-01 (PID 28880), medians: 5599 MB of title bytes, 3719 MB of them
         // two-sided with a mirror in a temporary file; ~1530 MB second sides in system memory.
-        assert_eq!(copies_in_commit(5599 * MB, 3719 * MB, 1530 * MB, 0), (1880 + 1530) * MB);
+        assert_eq!(copies_in_commit(5599 * MB, 3719 * MB, 0, 1530 * MB, 0), (1880 + 1530) * MB);
         // Every copy two-sided, card sides on the card, mirrors in files: nothing in commit.
-        assert_eq!(copies_in_commit(100 * MB, 100 * MB, 0, 0), 0);
+        assert_eq!(copies_in_commit(100 * MB, 100 * MB, 0, 0, 0), 0);
         // One side each: all of it.
-        assert_eq!(copies_in_commit(100 * MB, 0, 0, 0), 100 * MB);
+        assert_eq!(copies_in_commit(100 * MB, 0, 0, 0, 0), 100 * MB);
         // A mirror in a file, its card side in system memory: once, the second side.
-        assert_eq!(copies_in_commit(10 * MB, 10 * MB, 10 * MB, 0), 10 * MB);
+        assert_eq!(copies_in_commit(10 * MB, 10 * MB, 0, 10 * MB, 0), 10 * MB);
         // Mirror rounding (64 KiB) past the exact title lengths does not wrap.
-        assert_eq!(copies_in_commit(1000, 65536, 0, 4096), 4096);
+        assert_eq!(copies_in_commit(1000, 65536, 0, 0, 4096), 4096);
+        // VICTORY_MIRROR_LAZY, bench shift 4 arm B3 (2026-12-01 19:01, medians in the window):
+        // 5835 MB of title bytes, 352 MB file mirrors, 5676 MB with no mirror, 832 MB second
+        // sides. Without the lazy term the line said 6314 MB; the copies hold only the sides.
+        assert_eq!(copies_in_commit(5835 * MB, 352 * MB, 5676 * MB, 832 * MB, 0), 832 * MB);
+        assert_eq!(copies_in_commit(5835 * MB, 352 * MB, 0, 832 * MB, 0), 6315 * MB);
+        // No wrap if a rounding pushes mirrors plus lazy bytes past the title bytes.
+        assert_eq!(copies_in_commit(100 * MB, 60 * MB, 50 * MB, 0, 0), 0);
     }
 
     fn piece(reservation: usize, size: u64, committed: bool, private: bool) -> Piece {
