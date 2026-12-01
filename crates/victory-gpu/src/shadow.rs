@@ -622,18 +622,25 @@ fn idle_ms(moment: u64) -> u64 {
     ((crate::host::moment() & 0xffff_ffff).saturating_sub(moment & 0xffff_ffff)) * 100
 }
 
-/// A title buffer's copy at `key` of `size` bytes was just made ([`lookup_buffer`]), with its
-/// card side in the card's own memory or not: if [`card_reask`] had let it go, the outcome is
-/// counted and its room is no longer held for it.
-fn reasked_made(key: (u64, usize), on_card: bool) {
+/// A title buffer's copy at `key` is being made ([`lookup_buffer`], under [`BUFFERS`]' lock): if
+/// [`card_reask`] had let it go, its room is no longer held for it, and it is counted as made in
+/// the PC's memory (whichever way `lookup_buffer` makes it: placed, mapped, or failed too) until
+/// [`reasked_on_card`] says otherwise. Its bytes, if so.
+fn reasked_made(key: (u64, usize)) -> Option<u64> {
     let mut reasked = REASKED.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(i) = reasked.iter().position(|(k, ..)| *k == key) else {
-        return;
-    };
+    let i = reasked.iter().position(|(k, ..)| *k == key)?;
     let (_, bytes, _) = reasked.swap_remove(i);
-    let at = if on_card { 2 } else { 4 };
-    REASK[at].fetch_add(1, Ordering::Relaxed);
-    REASK[at + 1].fetch_add(bytes, Ordering::Relaxed);
+    REASK[4].fetch_add(1, Ordering::Relaxed);
+    REASK[5].fetch_add(bytes, Ordering::Relaxed);
+    Some(bytes)
+}
+
+/// A copy [`reasked_made`] counted was made with its card side in the card's memory.
+fn reasked_on_card(bytes: u64) {
+    REASK[4].fetch_sub(1, Ordering::Relaxed);
+    REASK[5].fetch_sub(bytes, Ordering::Relaxed);
+    REASK[2].fetch_add(1, Ordering::Relaxed);
+    REASK[3].fetch_add(bytes, Ordering::Relaxed);
 }
 
 /// Whether `shadow`, a title buffer's copy, is one [`adaptive`] may let go to be asked again:
@@ -645,7 +652,9 @@ fn turned_down_for_room(shadow: &Shadow) -> bool {
         && !shadow.mapped
         && shadow.place.is_none()
         && shadow.fallback.0 > 0
-        && matches!(shadow.fallback.1, Fallback::Budget | Fallback::Cap)
+        // `AllocationFailed` too: `card_admission` and `card_room_for` each read the card's use,
+        // and one admitted what the other, a moment later, turned down.
+        && matches!(shadow.fallback.1, Fallback::Budget | Fallback::Cap | Fallback::AllocationFailed)
 }
 
 /// Whether nothing but [`BUFFERS`] holds `shadow` (its `Arc` is the map's alone), so that it can
@@ -698,11 +707,8 @@ pub(crate) fn card_reask() {
     };
     let card = adaptive_card(memory);
     let room = card.map_or(0, |c| crate::cardadmit::room(settings, &c, pressure)).saturating_sub(pending).min(settings.retry_bytes);
-    reask_line(settings, card.as_ref(), pressure, room, pending);
-    if room == 0 {
-        return;
-    }
-    // Looked over under the readers' lock; checked again under the writers'.
+    // Looked over under the readers' lock (every pass, for the line's "held" count); checked
+    // again under the writers'.
     let (candidates, held) = {
         let state = buffers_read();
         let mut held = (0u64, 0u64);
@@ -726,6 +732,10 @@ pub(crate) fn card_reask() {
     };
     REASK[7].store(held.0, Ordering::Relaxed);
     REASK[8].store(held.1, Ordering::Relaxed);
+    reask_line(settings, card.as_ref(), pressure, room, pending);
+    if room == 0 {
+        return;
+    }
     let picked = crate::cardadmit::pick(candidates, settings.retry_idle_ms, room);
     if picked.is_empty() {
         return;
@@ -749,6 +759,11 @@ pub(crate) fn card_reask() {
         let mut reasked = REASKED.lock().unwrap_or_else(|e| e.into_inner());
         for (key, shadow) in &gone {
             reasked.push((*key, shadow.fallback.0, now));
+            // Its turning down is counted again if the ask that makes it again turns it down:
+            // not twice in what the texture queue no longer keeps room for (`card_room_kept`).
+            let bytes = shadow.fallback.0;
+            let _ = CARD_REFUSED[0].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(1)));
+            let _ = CARD_REFUSED[1].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(bytes)));
         }
         gone
     };
@@ -9594,7 +9609,12 @@ fn unsized_window_left(address: u64, reach: u64) -> u64 {
 ///   and root SRVs and grown windows keep their exact `shadow.left(address)`.
 pub(crate) fn find_root_cbv(address: u64) -> Option<RootCbv> {
     match lookup_buffer(address, 1) {
-        BufferHit::Found(shadow) => shadow.map(RootCbv::Shadow),
+        BufferHit::Found(shadow) => {
+            if let Some(shadow) = &shadow {
+                stamp_buffer_use(shadow);
+            }
+            shadow.map(RootCbv::Shadow)
+        }
         BufferHit::Miss => {
             if !address.is_multiple_of(256) && !grow() {
                 let len = unsized_window_left(address, reach()).min(ROOT_CBV_LEN);
@@ -9692,6 +9712,8 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
         return BufferHit::Found(None);
     };
     if entry.shadow.is_none() {
+        // Let go by `card_reask` to be asked again: this is the ask.
+        let reasked = if adaptive().is_some() { reasked_made(key) } else { None };
         let len = entry.end - key.0;
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
         // Shaders write some buffers (unordered access), so not upload memory.
@@ -9796,8 +9818,11 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
             // Let go in `Drop for Shadow` under the same test.
             CARD_VRAM_BYTES.fetch_add(size, Ordering::Relaxed);
         }
-        if adaptive().is_some() {
-            reasked_made(key, shadow.fallback.0 == 0 && shadow.card.is_some());
+        if let Some(bytes) = reasked
+            && shadow.fallback.0 == 0
+            && shadow.card.is_some()
+        {
+            reasked_on_card(bytes);
         }
         let shadow = Arc::new(shadow);
         if shadow.card.is_some() {
