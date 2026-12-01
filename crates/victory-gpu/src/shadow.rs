@@ -11480,7 +11480,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // shared buffer with `VICTORY_WINDOWS_OWN`). A grown window too ([`grown`]): it is made here,
     // new, and nothing copies the shorter window's sides into it; what the shorter one holds
     // reaches it only through title memory (copy back, then refresh), as any title byte does.
-    if shadow.card.is_some() && skip_zero() {
+    if shadow.card.is_some() && !shadow.mirrorless() && skip_zero() {
         let bits = zero_bits(len as usize);
         ZERO_SKIP[1].fetch_add(zero_bit_bytes(&bits), Ordering::Relaxed);
         shadow.zero_known = Some(bits);
