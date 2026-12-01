@@ -166,7 +166,8 @@ struct Watch {
     symbols: bool,
     progress: fn() -> u64,
     stalls: u32,
-    /// Thread names and start addresses, looked up once per thread.
+    /// This sample's thread names and start addresses (looked up at each
+    /// sample: ids are reused, and `procmem` makes a thread every 5 s).
     known: HashMap<u32, (String, String)>,
 }
 
@@ -243,10 +244,9 @@ impl Watch {
         }
         let after = counters();
         let walked = began.elapsed();
+        self.known.clear();
         for (id, thread) in handles {
-            if !self.known.contains_key(&id) {
-                self.known.insert(id, (name_of(thread), locate(start_of(thread))));
-            }
+            self.known.insert(id, (name_of(thread), locate(start_of(thread))));
             // SAFETY: opened above.
             unsafe { CloseHandle(thread) };
         }
