@@ -850,6 +850,9 @@ pub(super) fn pack_copy_tasks_into(
 }
 
 #[cfg(test)]
+mod heap_bench;
+
+#[cfg(test)]
 fn pack_copy_tasks(moves: &[(usize, usize, usize)]) -> (Vec<(usize, usize, usize)>, Vec<(usize, usize)>) {
     let mut pieces = Vec::new();
     let mut tasks = Vec::new();
