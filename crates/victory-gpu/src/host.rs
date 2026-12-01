@@ -4512,6 +4512,100 @@ impl CardPlan {
     }
 }
 
+/// Whether the list that brings copies in the card's memory up to date goes
+/// to the queue in the same `ExecuteCommandLists` as the submission's own
+/// lists, at their head, instead of in a call of its own
+/// (`VICTORY_CARD_SYNC_JOIN=1`; off by default; live, read once per
+/// submission). Only for submissions sent ahead (`late`) without bounded
+/// streaming, the upload queue or the copy check.
+///
+/// Each call costs the submitting thread time: the card copies' upload-list
+/// phase was 3.6 ms a frame on the dev box (about 24 submissions a frame in
+/// world), with the card idle 30.9 ms a frame. What the separate call gave,
+/// the joined list gives itself: the copies it touched leave it in the
+/// common state (an explicit barrier per copy), its hash stores are done (a
+/// UAV barrier), as the decay at the end of a call left them; and with the
+/// relay, the send's number ([`QUEUE_ORDER`]) is published only once the
+/// list is on the queue, so a fetch in between counts the send as later.
+fn card_sync_join() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::live_once!("VICTORY_CARD_SYNC_JOIN", ON, |live| crate::live::var_os(&live, "VICTORY_CARD_SYNC_JOIN").is_some_and(|v| v == "1"))
+}
+
+/// [`card_sync_join`]: upload lists joined to their submission's call, and
+/// of them those sent on their own after all because the submission waits
+/// for fills or beside work first.
+static CARD_SYNC_JOINED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The state the upload list leaves each copy of `dirty` in (`None`: not
+/// touched, still common): what [`send::Own::record`] or the direct copies
+/// left it in, or, untouched by those but read by a hash pass
+/// (`hashed`), the read state that read promoted it to.
+fn card_end_states(
+    own: Option<&send::Own>,
+    dirty: &[(std::sync::Arc<crate::shadow::Shadow>, crate::shadow::DirtyRanges)],
+    hashed: &[*mut std::ffi::c_void],
+) -> Vec<(*mut std::ffi::c_void, Option<D3D12_RESOURCE_STATES>)> {
+    let copied: Vec<Option<D3D12_RESOURCE_STATES>> = match own {
+        Some(own) => own.end_states(dirty),
+        None => dirty
+            .iter()
+            .map(|(shadow, ranges)| match shadow.card_sides() {
+                Some((_, before, _)) if !ranges.is_empty() => Some(if before.is_some() {
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                } else {
+                    D3D12_RESOURCE_STATE_COPY_DEST
+                }),
+                _ => None,
+            })
+            .collect(),
+    };
+    dirty
+        .iter()
+        .zip(copied)
+        .map(|((shadow, _), state)| {
+            let raw = shadow.buffer.as_raw();
+            (raw, state.or_else(|| hashed.contains(&raw).then_some(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)))
+        })
+        .collect()
+}
+
+/// The barriers that hand copies in the card's memory on in the common
+/// state: one per buffer (index into `ends`, its state at the end of the
+/// list), `None` if a buffer would be left in two states (then the list
+/// goes on its own).
+fn to_common(ends: &[(*mut std::ffi::c_void, Option<D3D12_RESOURCE_STATES>)]) -> Option<Vec<(usize, D3D12_RESOURCE_STATES)>> {
+    let mut out: Vec<(usize, D3D12_RESOURCE_STATES)> = Vec::new();
+    let mut seen: Vec<(*mut std::ffi::c_void, Option<D3D12_RESOURCE_STATES>)> = Vec::new();
+    for (i, &(raw, state)) in ends.iter().enumerate() {
+        if let Some(&(_, was)) = seen.iter().find(|(r, _)| *r == raw) {
+            if was != state {
+                return None;
+            }
+            continue;
+        }
+        seen.push((raw, state));
+        if let Some(state) = state
+            && state != D3D12_RESOURCE_STATE_COMMON
+        {
+            out.push((i, state));
+        }
+    }
+    Some(out)
+}
+
+/// A joined upload list ([`card_sync_join`]) is on the queue: its send's
+/// number, held back since it was taken, is published (`order`, held).
+fn publish_joined(order: &mut u64, sent_as: u64) {
+    *order += 1;
+    if *order != sent_as {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(order = *order, sent_as, "VICTORY_CARD_SYNC_JOIN: a joined send's number was not the next one");
+        }
+    }
+}
+
 /// What a submission does for copies in the card's memory.
 struct CardPlan {
     ranges: Vec<CardRange>,
@@ -4537,6 +4631,10 @@ struct CardPlan {
     /// With [`land_capture`]: its slots of the capture, and the run of the
     /// ring they are (given back by `Host::card_done`).
     capture: Option<(Capture, (u32, u32))>,
+    /// With [`card_sync_join`]: the closed upload list, not yet on the
+    /// queue; the submission puts it at the head of its own lists (and, with
+    /// the relay, then publishes `sent_as`).
+    joined: Option<ID3D12CommandList>,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -8283,7 +8381,16 @@ impl Host {
     /// `relay`).
     /// `picked`: ranges that may be written too, and ranges to look at
     /// (`crate::picked`).
+    /// (The submission calls [`Host::card_before_join`]; the fixtures this.)
+    #[cfg(test)]
     fn card_before(&self, declared: &[Declared], picked: &crate::picked::Ranges, flown: bool) -> Option<CardPlan> {
+        self.card_before_join(declared, picked, flown, false)
+    }
+
+    /// [`Host::card_before`]; `join`: the upload list may be left for the
+    /// submission to put at the head of its own lists ([`card_sync_join`],
+    /// `CardPlan::joined`).
+    fn card_before_join(&self, declared: &[Declared], picked: &crate::picked::Ranges, flown: bool, join: bool) -> Option<CardPlan> {
         if !crate::shadow::cards() {
             return None;
         }
@@ -8300,7 +8407,7 @@ impl Host {
         // Taken and recorded here, under the order of the queue, with nothing
         // published ahead: large sends may go up through bounded slots now.
         let take = self.card_take_prepared(card_declared, looked, order.as_deref_mut(), true)?;
-        self.card_record(take, order, flown)
+        self.card_record(take, order, flown, join)
     }
 
     /// [`Host::card_before`]'s first half: what changed on the copies' CPU
@@ -8413,7 +8520,10 @@ impl Host {
     /// [`Host::card_before`]'s second half: the list that sends what was
     /// taken goes to the queue (`order`, if held, is let go once it is
     /// there), and the compare of the declared ranges is recorded.
-    fn card_record(&self, take: CardTake<'_>, order: Option<std::sync::MutexGuard<'_, u64>>, flown: bool) -> Option<CardPlan> {
+    /// `join` ([`card_sync_join`]): the list may be left closed in
+    /// `CardPlan::joined` for the submission's own call instead (`order`'s
+    /// increment is then given back until it is on the queue).
+    fn card_record(&self, take: CardTake<'_>, mut order: Option<std::sync::MutexGuard<'_, u64>>, flown: bool, join: bool) -> Option<CardPlan> {
         use std::sync::Arc;
         let CardTake {
             declared,
@@ -8432,6 +8542,9 @@ impl Host {
         // Whether this plan is counted out yet (`take_card_jobs`).
         let mut out_counted = false;
         let mut fallback_uploads = Vec::new();
+        // The upload list may wait for the submission's own call.
+        let may_join = join && streamed.is_none() && !upcheck::on() && !upq::on();
+        let mut joined: Option<ID3D12CommandList> = None;
         if !dirty.is_empty() {
             let sync = CARD_WORK
                 .lock()
@@ -8517,6 +8630,8 @@ impl Host {
                     let differs_gpu = shared.differs.0.GetGPUVirtualAddress();
                     let jobs_gpu = shared.jobs.0.GetGPUVirtualAddress();
                     let jobs_cap = (shared.jobs.2 / 8) as u32;
+                    // The copies a hash pass reads ([`card_end_states`]).
+                    let mut hashed: Vec<*mut std::ffi::c_void> = Vec::new();
                     for (shadow, ranges) in &dirty {
                         let (Some(before_gpu), size) = (shadow.card_before_gpu(), shadow.card_hash_size()) else {
                             continue;
@@ -8548,6 +8663,9 @@ impl Host {
                             continue;
                         }
                         CARD_PASSES[1].fetch_add(total_pieces_u64, Ordering::Relaxed);
+                        if may_join {
+                            hashed.push(shadow.buffer.as_raw());
+                        }
                         let batch_pieces = (batch_enabled && runs.len() > 1)
                             .then(|| u32::try_from(total_pieces_u64).ok())
                             .flatten()
@@ -8588,12 +8706,38 @@ impl Host {
                         }
                     }
                     crate::cardmeter::end(list, timed);
+                    // Joined ([`card_sync_join`]): as the end of a call of its
+                    // own left them, every copy touched in the common state
+                    // and the hashes' stores done (`None`: a copy would end
+                    // in two states, the list goes on its own).
+                    let ends = if may_join { to_common(&card_end_states(own.as_ref(), &dirty, &hashed)) } else { None };
+                    if let Some(ends) = &ends {
+                        let mut back: Vec<D3D12_RESOURCE_BARRIER> = ends
+                            .iter()
+                            .map(|&(i, state)| transition(&dirty[i].0.buffer, state, D3D12_RESOURCE_STATE_COMMON))
+                            .collect();
+                        back.push(D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                    pResource: std::mem::ManuallyDrop::new(None),
+                                }),
+                            },
+                        });
+                        crate::barstat::rb(list, &back);
+                    }
                     list.Close()?;
                     if let Some(own) = &own {
                         own.copied();
                     }
-                    before_send(&self.queue);
-                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    if ends.is_some() {
+                        // At the head of the submission's own lists.
+                        joined = Some(list.cast()?);
+                    } else {
+                        before_send(&self.queue);
+                        self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    }
                     Ok(())
                 })()
             };
@@ -8601,6 +8745,13 @@ impl Host {
                 fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
             }
             used.push((false, sync));
+        }
+        if joined.is_some()
+            && let Some(order) = order.as_mut()
+        {
+            // Not on the queue yet: its number is published when it is
+            // ([`publish_joined`]).
+            **order -= 1;
         }
         drop(order);
         let mut plan = CardPlan {
@@ -8614,6 +8765,7 @@ impl Host {
             _fallback_uploads: fallback_uploads,
             upload_slot,
             capture: None,
+            joined,
         };
         // Each byte once, as the copy-back joins the declared ranges. Prepare
         // the merged spans outside `CARD_WORK` so the lock is held only to
@@ -10027,7 +10179,7 @@ impl Host {
             sender_wait(|line| !line.settling && !line.line.iter().any(|l| matches!(l, Late::Run(f) if f.fence < h.fence)));
             SEND_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
-        let card = h.take.take().and_then(|take| self.card_record(take, None, h.flown));
+        let card = h.take.take().and_then(|take| self.card_record(take, None, h.flown, false));
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             h.lists.push(Some(check));
         }
@@ -10666,10 +10818,11 @@ impl Host {
         // Published: what goes up is taken here, before the next
         // submission's steps and refreshes write the CPU sides ([`send`]);
         // the list that sends it is recorded by the thread that sends.
-        let (card, take) = if publish {
+        let (mut card, take) = if publish {
             (None, self.card_take(&declared, &picked, Some(&mut *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()))))
         } else {
-            (self.card_before(&declared, &picked, flown), None)
+            // (`VICTORY_CARD_SYNC_JOIN` read once for the submission.)
+            (self.card_before_join(&declared, &picked, flown, late && card_sync_join()), None)
         };
         // (Before anything writes the copies again.)
         snapped(&mut snapping);
@@ -10761,10 +10914,38 @@ impl Host {
                 lists.push(Some(behind));
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
-            let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             // Fills on learned pages, done when the card gets here
             // ([`card_steps::put_off`]).
-            if let Some(fills) = own.as_ref().map(|own| own.put_off()).filter(|fills| !fills.is_empty())
+            let fills = own.as_ref().map(|own| own.put_off()).filter(|fills| !fills.is_empty());
+            // The upload list of copies in the card's memory, if it was left
+            // for this call ([`card_sync_join`]): at the head of the lists.
+            // A submission that first waits for fills or beside work sends
+            // it on its own ahead of those, where it went before.
+            let mut joined = card.as_mut().and_then(|c| c.joined.take().map(|list| (list, c.sent_as)));
+            if fills.is_some() || !put_beside.is_empty() {
+                if let Some((list, sent_as)) = joined.take() {
+                    CARD_SYNC_JOINED[1].fetch_add(1, Ordering::Relaxed);
+                    let mut order = relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
+                    // SAFETY: a closed list of ours, live buffers.
+                    unsafe {
+                        before_send(&self.queue);
+                        self.queue.ExecuteCommandLists(&[Some(list)]);
+                    }
+                    if let Some(order) = order.as_deref_mut() {
+                        publish_joined(order, sent_as);
+                    }
+                }
+            }
+            let joined_as = joined.as_ref().map(|j| j.1);
+            if let Some((list, _)) = joined {
+                if CARD_SYNC_JOINED[0].fetch_add(1, Ordering::Relaxed) == 0 {
+                    tracing::info!("VICTORY_CARD_SYNC_JOIN: card-copy upload lists go at the head of their submission's call");
+                }
+                lists.insert(0, Some(list));
+                firsts.iter_mut().for_each(|first| *first += 1);
+            }
+            let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            if let Some(fills) = fills
                 && let Some((fence, value)) = card_steps::put_off::send(&self.device, &self.fence, *submitted - 1, fills)
             {
                 // SAFETY: a live fence its thread always signals.
@@ -10773,12 +10954,18 @@ impl Host {
             if !put_beside.is_empty() {
                 beside::send(&self.device, &self.queue, runs, &put_beside);
             }
+            // With the relay, a joined send's number is published once it is
+            // on the queue (`QUEUE_ORDER`): a fetch before that is ahead of it.
+            let mut order = joined_as.filter(|_| relay()).map(|_| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;
                 for to in cuts.into_iter().chain([lists.len()]) {
                     before_send(&self.queue);
                     self.queue.ExecuteCommandLists(&lists[from..to]);
+                    if let (Some(mut held), Some(sent_as)) = (order.take(), joined_as) {
+                        publish_joined(&mut held, sent_as);
+                    }
                     from = to;
                 }
                 self.queue.Signal(&self.fence, *submitted)
@@ -10828,6 +11015,7 @@ impl Host {
         };
         #[cfg(not(feature = "diagnostics"))]
         let groups = [&lists[..]];
+        debug_assert!(card.as_ref().is_none_or(|c| c.joined.is_none()), "an upload list is joined only to a late send");
         submitting(2, runs.len());
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;

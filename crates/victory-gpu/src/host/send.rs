@@ -1215,11 +1215,39 @@ impl Own {
         }
     }
 
+    /// The state [`Own::record`] leaves each copy of `dirty` in (`None`: not
+    /// touched by a copy or a store, so still as it came, the common state),
+    /// with `looked` false. For a list that has to hand the copies on in
+    /// the common state ([`super::card_sync_join`]).
+    pub(super) fn end_states(
+        &self,
+        dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)],
+    ) -> Vec<Option<D3D12_RESOURCE_STATES>> {
+        dirty
+            .iter()
+            .zip(&self.plan.copies)
+            .map(|((shadow, _), copy)| end_state(!self.plan.copy_runs(copy).is_empty(), copy.pairs.1 > 0, shadow.card_has_before()))
+            .collect()
+    }
+
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
         self.copied();
         self.memory
     }
+}
+
+/// The state [`Own::record`] leaves a copy in, from whether it got copies
+/// (`runs`), stores (`pairs`) and has hashes (`hashed`), `looked` false.
+pub(super) fn end_state(runs: bool, pairs: bool, hashed: bool) -> Option<D3D12_RESOURCE_STATES> {
+    let mut state = runs.then_some(D3D12_RESOURCE_STATE_COPY_DEST);
+    if pairs {
+        state = Some(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
+    if state.is_some() && hashed {
+        state = Some(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
+    state
 }
 
 #[cfg(test)]

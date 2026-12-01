@@ -211,3 +211,190 @@ fn bounded_send_lands_the_bytes_taken_with_slots_only() {
     FORCE.store(false, Ordering::Relaxed);
     assert_eq!(host.log_messages(), None);
 }
+
+/// `VICTORY_CARD_SYNC_JOIN`: the upload list left for the submission's own
+/// call (`CardPlan::joined`) carries exactly the bytes taken (long runs and
+/// scattered words), nothing reaches the card before it is on the queue, a
+/// list ahead of it in the queue reads the old bytes, and lists behind it in
+/// the same `ExecuteCommandLists` read the new ones from the common state.
+/// With the relay, the send's number is held back until it is queued.
+#[test]
+#[ignore = "requires native D3D12, in its own process"]
+fn joined_upload_list_exact_bytes_and_order() {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+
+    struct Source {
+        start: usize,
+        shadow: std::sync::Arc<crate::shadow::Shadow>,
+    }
+    impl Source {
+        fn new(len: usize) -> Self {
+            // SAFETY: a private range standing for a title allocation.
+            let start = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+            assert_ne!(start, 0);
+            crate::shadow::register(start, start as u64, len as u64);
+            let shadow = crate::shadow::find(start as u64, len as u64).unwrap();
+            assert!(shadow.carded(), "the test needs room for a card buffer of {len} bytes");
+            Self { start, shadow }
+        }
+        fn write(&self, from: usize, to: usize, version: u8) {
+            let data = self.shadow.card_data() as *mut u8;
+            // SAFETY: the CPU side of the copy, the test holds the
+            // submission lock and nothing else writes it.
+            let bytes = unsafe { std::slice::from_raw_parts_mut(data.add(from), to - from) };
+            for (i, b) in bytes.iter_mut().enumerate() {
+                *b = pattern(from + i, version);
+            }
+            self.shadow.resend(from, to);
+        }
+    }
+    impl Drop for Source {
+        fn drop(&mut self) {
+            crate::shadow::unregister(self.start, self.start as u64);
+            // SAFETY: the test's own allocation, no list uses it any more.
+            let _ = unsafe { VirtualFree(self.start as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+    fn pattern(at: usize, version: u8) -> u8 {
+        ((at ^ (at >> 8) ^ (at >> 19)) as u8).wrapping_add(version)
+    }
+    fn finish(host: &Host) {
+        // SAFETY: test-owned fence and event, held until completion.
+        unsafe {
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let event = CreateEventW(None, false, false, None).unwrap();
+            host.queue.Signal(&fence, 1).unwrap();
+            wait_host_fence(&fence, 1, event, "joined upload fixture");
+            let _ = windows::Win32::Foundation::CloseHandle(event);
+        }
+    }
+    fn equal(bytes: &[u8], start: usize, version: u8) {
+        if let Some((i, &got)) = bytes.iter().enumerate().find(|&(i, v)| *v != pattern(start + i, version)) {
+            panic!("byte {:#x}: {got:#x}, expected {:#x}", start + i, pattern(start + i, version));
+        }
+    }
+    /// A closed list that copies `len` bytes of `source`'s card buffer from
+    /// `at` into `readback` at `dst`, not yet on the queue.
+    fn reader_list(host: &Host, readback: &ID3D12Resource, dst: u64, source: &Source, at: usize, len: usize) -> Prelude {
+        let reader = host.make_prelude().unwrap();
+        // SAFETY: a private list; source and readback live through the caller's finish.
+        unsafe {
+            reader.1.Reset(&reader.0, None).unwrap();
+            reader.1.CopyBufferRegion(readback, dst, &source.shadow.buffer, at as u64, len as u64);
+            reader.1.Close().unwrap();
+        }
+        reader
+    }
+    /// [`reader_list`], put on the queue now.
+    fn enqueue_reader(host: &Host, readback: &ID3D12Resource, dst: u64, source: &Source, at: usize, len: usize) -> Prelude {
+        let reader = reader_list(host, readback, dst, source, at, len);
+        // SAFETY: a closed list of ours.
+        unsafe { host.queue.ExecuteCommandLists(&[Some(reader.1.cast().unwrap())]) };
+        reader
+    }
+
+    let host = host().expect("D3D12 device");
+    let _submitted = host.submitted.lock().unwrap();
+    const A: usize = MIB;
+    const B: usize = 256 << 10;
+    let a = Source::new(A);
+    let b = Source::new(B);
+    let (readback, data) = host.shared_buffer_own((2 * (A + B)) as u64).unwrap();
+
+    // Seed both card buffers (version 1) the ordinary way.
+    a.write(0, A, 1);
+    b.write(0, B, 1);
+    let seed = host.card_before(&[], &Default::default(), false).unwrap();
+    assert!(seed.joined.is_none(), "join=false keeps its own call");
+    finish(host);
+    host.card_done(seed);
+
+    // New bytes: a long run, 200 short word runs (scattered as pairs with
+    // the owned send), and a whole second copy.
+    a.write(0, 300_000, 3);
+    let shorts: Vec<(usize, usize)> = (0..200).map(|k| (400_000 + k * 512, 64 + (k % 4) * 64)).collect();
+    for &(at, len) in &shorts {
+        a.write(at, at + len, 5);
+    }
+    b.write(0, B, 9);
+    let order_before = *QUEUE_ORDER.lock().unwrap();
+    let mut plan = host.card_before_join(&[], &Default::default(), false, true).expect("dirty copies");
+    let joined = plan.joined.take().expect("joined upload list (no bulk, upload queue or copy check in this fixture)");
+    if relay() {
+        assert_eq!(plan.sent_as, order_before + 1);
+        assert_eq!(*QUEUE_ORDER.lock().unwrap(), order_before, "not published before it is queued");
+    }
+    // Nothing went to the queue: readers queued now, ahead of the joined
+    // list, see version 1 everywhere.
+    let ahead_a = enqueue_reader(host, &readback, 0, &a, 0, A);
+    let ahead_b = enqueue_reader(host, &readback, A as u64, &b, 0, B);
+    // The send: the joined list first, readers behind it in the same call.
+    let behind_a = reader_list(host, &readback, (A + B) as u64, &a, 0, A);
+    let behind_b = reader_list(host, &readback, (2 * A + B) as u64, &b, 0, B);
+    {
+        let mut order = relay().then(|| QUEUE_ORDER.lock().unwrap());
+        // SAFETY: closed lists, live buffers.
+        unsafe {
+            host.queue.ExecuteCommandLists(&[Some(joined), Some(behind_a.1.cast().unwrap()), Some(behind_b.1.cast().unwrap())]);
+        }
+        if let Some(order) = order.as_deref_mut() {
+            publish_joined(order, plan.sent_as);
+            assert_eq!(*order, plan.sent_as);
+        }
+    }
+    finish(host);
+    // SAFETY: every reader completed; slices inside the mapping.
+    let got = unsafe { std::slice::from_raw_parts(data, 2 * (A + B)) };
+    equal(&got[..A], 0, 1);
+    equal(&got[A..A + B], 0, 1);
+    let after = &got[A + B..2 * A + B];
+    let mut expected: Vec<u8> = (0..A).map(|i| pattern(i, 1)).collect();
+    for (i, byte) in expected[..300_000].iter_mut().enumerate() {
+        *byte = pattern(i, 3);
+    }
+    for &(at, len) in &shorts {
+        for (i, byte) in expected.iter_mut().enumerate().skip(at).take(len) {
+            *byte = pattern(i, 5);
+        }
+    }
+    if let Some(i) = (0..A).find(|&i| after[i] != expected[i]) {
+        panic!("joined send, byte {i:#x}: got {:#x}, expected {:#x}", after[i], expected[i]);
+    }
+    equal(&got[2 * A + B..], 0, 9);
+    drop((ahead_a, ahead_b, behind_a, behind_b));
+    host.card_done(plan);
+
+    // The same again without joining: the separate call gives the same bytes.
+    a.write(0, 300_000, 7);
+    let plan = host.card_before(&[], &Default::default(), false).unwrap();
+    assert!(plan.joined.is_none());
+    let check = enqueue_reader(host, &readback, 0, &a, 0, 300_000);
+    finish(host);
+    // SAFETY: the reader completed.
+    equal(unsafe { std::slice::from_raw_parts(data, 300_000) }, 0, 7);
+    drop(check);
+    host.card_done(plan);
+    assert_eq!(host.log_messages(), None);
+}
+
+/// [`to_common`] gives one barrier per buffer and refuses a buffer left in
+/// two states; [`send::end_state`] is what `Own::record` leaves.
+#[test]
+fn join_barriers_one_per_buffer_and_refuse_two_states() {
+    let (p, q) = (1usize as *mut std::ffi::c_void, 2usize as *mut std::ffi::c_void);
+    let dest = Some(D3D12_RESOURCE_STATE_COPY_DEST);
+    let read = Some(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    assert_eq!(to_common(&[(p, dest), (q, None), (p, dest)]), Some(vec![(0, D3D12_RESOURCE_STATE_COPY_DEST)]));
+    assert_eq!(
+        to_common(&[(p, read), (q, Some(D3D12_RESOURCE_STATE_COMMON))]),
+        Some(vec![(0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)])
+    );
+    assert_eq!(to_common(&[(p, dest), (p, read)]), None);
+    assert_eq!(to_common(&[]), Some(vec![]));
+    // `Own::record`'s end states.
+    assert_eq!(send::end_state(false, false, true), None);
+    assert_eq!(send::end_state(true, false, false), dest);
+    assert_eq!(send::end_state(true, true, false), Some(D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+    assert_eq!(send::end_state(false, true, true), read);
+    assert_eq!(send::end_state(true, false, true), read);
+}
