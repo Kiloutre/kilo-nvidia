@@ -307,17 +307,77 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     }
 }
 
+/// `VICTORY_PRESSURE_RULE=fork` (read at launch; unset or anything else:
+/// [`next_pressure`], the current rule). The current rule enters at 3 GiB
+/// of free physical memory and clears only at 5 GiB: on the dev box it
+/// latched in 29 of 30 runs at about 1.1 GiB free with 24 GB left to
+/// commit, and never cleared. Windows keeps free memory low and the rest
+/// on standby, so free physical memory alone says little.
+fn fork_rule() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PRESSURE_RULE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("fork")))
+}
+
+/// Why [`next_pressure_fork`] is pressured (`None`: it is not).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ForkCause {
+    /// Little left to commit: at most 4 GiB (clears at 6 GiB).
+    Commit,
+    /// Almost no free physical memory: at most 256 MiB (clears at 512 MiB).
+    Physical,
+    /// At most 3 GiB free together with at most 8 GiB left to commit (clears
+    /// once 4 GiB are free or 10 GiB are left to commit).
+    Both,
+}
+
+/// The fork's rule (`VICTORY_PRESSURE_RULE=fork`), ported from the old
+/// repo's 2e2c6835 and bd91cb70 (its 16 GB-and-up tier; the fork's
+/// low-RAM tier is not ported). Each test has its own hysteresis.
+fn next_pressure_fork(was: bool, physical: u64, commit: u64) -> Option<ForkCause> {
+    let commit_tight = if was { commit < 6 * GIB } else { commit <= 4 * GIB };
+    let physical_extreme = if was { physical < 512 * MIB } else { physical <= 256 * MIB };
+    let both = if was { physical < 4 * GIB && commit < 10 * GIB } else { physical <= 3 * GIB && commit <= 8 * GIB };
+    if commit_tight {
+        Some(ForkCause::Commit)
+    } else if physical_extreme {
+        Some(ForkCause::Physical)
+    } else if both {
+        Some(ForkCause::Both)
+    } else {
+        None
+    }
+}
+
+/// When pressure was entered ([`crate::host::coarse_ms`]), for the log
+/// line that says it cleared.
+static PRESSURED_AT_MS: AtomicU64 = AtomicU64::new(0);
+
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, available_commit(&status));
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     let was = pressured();
-    let pressure = next_pressure(was, physical, commit);
+    let fork = fork_rule();
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(
+            rule = if fork { "fork" } else { "current" },
+            physical_free_mib = physical >> 20,
+            available_commit_mib = commit >> 20,
+            "host memory pressure rule (VICTORY_PRESSURE_RULE=fork: enter at <=256 MiB free, or <=3 GiB free with <=8 GiB to commit, or <=4 GiB to commit; current: enter at <=3 GiB free or <=4 GiB to commit, clear at >=5 GiB free and >=6 GiB to commit)"
+        );
+    });
+    let cause = if fork { next_pressure_fork(was, physical, commit) } else { None };
+    let pressure = if fork { cause.is_some() } else { next_pressure(was, physical, commit) };
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
+        let now_ms = crate::host::coarse_ms();
         if pressure {
+            PRESSURED_AT_MS.store(now_ms, Ordering::Relaxed);
             tracing::warn!(
+                rule = if fork { "fork" } else { "current" },
+                cause = ?cause,
                 pid = std::process::id(),
                 frame = crate::frame::current(),
                 physical_free_mib = physical >> 20,
@@ -329,7 +389,14 @@ pub(crate) fn refresh() {
                 "host memory pressure: limiting texture prefetch and idle upload storage"
             );
         } else {
-            tracing::info!(physical_free_mib = physical >> 20, available_commit_mib = commit >> 20, "host memory pressure cleared");
+            tracing::info!(
+                rule = if fork { "fork" } else { "current" },
+                frame = crate::frame::current(),
+                latched_ms = now_ms.saturating_sub(PRESSURED_AT_MS.load(Ordering::Relaxed)),
+                physical_free_mib = physical >> 20,
+                available_commit_mib = commit >> 20,
+                "host memory pressure cleared"
+            );
         }
     }
 }
@@ -880,6 +947,31 @@ mod tests {
         assert!(next_pressure(true, 6 * GIB, 5 * GIB));
         assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
         assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
+    }
+
+    #[test]
+    fn fork_rule_enters_only_when_short_and_clears() {
+        // The dev box's latched sample: 1,136 MiB free, 23.9 GB to commit.
+        assert!(next_pressure(false, 1136 * MIB, 23_900 * MIB));
+        assert!(next_pressure(true, 1136 * MIB, 23_900 * MIB));
+        assert_eq!(next_pressure_fork(false, 1136 * MIB, 23_900 * MIB), None);
+        assert_eq!(next_pressure_fork(false, 635 * MIB, 17_779 * MIB), None);
+        assert_eq!(next_pressure_fork(false, 3 * GIB, 16 * GIB), None);
+        // Tight commit, whatever is free; clears at 6 GiB.
+        assert_eq!(next_pressure_fork(false, 12 * GIB, 4 * GIB), Some(ForkCause::Commit));
+        assert_eq!(next_pressure_fork(true, 12 * GIB, 5 * GIB), Some(ForkCause::Commit));
+        assert_eq!(next_pressure_fork(true, 12 * GIB, 6 * GIB), None);
+        // Almost nothing free; clears at 512 MiB.
+        assert_eq!(next_pressure_fork(false, 256 * MIB, 16 * GIB), Some(ForkCause::Physical));
+        assert_eq!(next_pressure_fork(false, 257 * MIB, 16 * GIB), None);
+        assert_eq!(next_pressure_fork(true, 384 * MIB, 16 * GIB), Some(ForkCause::Physical));
+        assert_eq!(next_pressure_fork(true, 512 * MIB, 16 * GIB), None);
+        // 3 GiB free with 8 GiB to commit; clears when either recovers.
+        assert_eq!(next_pressure_fork(false, 3 * GIB, 8 * GIB), Some(ForkCause::Both));
+        assert_eq!(next_pressure_fork(false, 3 * GIB, 8 * GIB + 1), None);
+        assert_eq!(next_pressure_fork(true, 3500 * MIB, 9 * GIB), Some(ForkCause::Both));
+        assert_eq!(next_pressure_fork(true, 4 * GIB, 9 * GIB), None);
+        assert_eq!(next_pressure_fork(true, 3500 * MIB, 10 * GIB), None);
     }
 
     #[test]
