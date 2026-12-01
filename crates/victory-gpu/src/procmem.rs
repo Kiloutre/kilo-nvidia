@@ -57,6 +57,23 @@ pub fn section_made(bytes: u64) {
     SECTIONS[1].fetch_add(bytes, Relaxed);
 }
 
+/// Of the host copies of title memory (`title` bytes, [`crate::shadow::live_copies`]), the bytes
+/// in the process's private commit. The counter is of title bytes covered, not of where the
+/// copies' storage is ([`crate::shadow::copy_places`]):
+/// - a CPU mirror in a temporary file view (`mirror_file`) is mapped file pages, not commit, and
+///   a two-sided copy whose card side is in the card's own memory holds nothing else of the PC's;
+/// - a copy with one side holds its bytes once, in system memory (commit);
+/// - a second side in system memory (`second`: `VICTORY_CARD_ALL`'s refused copies,
+///   `VICTORY_WINDOWS_OWN`'s windows) and a ray-tracing arena's side spilled to system memory
+///   (`spilled`) hold them once more, beside the copy's CPU side.
+///
+/// Mirrors' 64 KiB rounding against the copies' exact lengths can leave the first term short by
+/// the rounding; card memory the CPU maps (windows and buffers in BAR memory) counts as commit
+/// here though it is the card's (none on a host without it).
+pub(crate) fn copies_in_commit(title: u64, mirror_file: u64, second: u64, spilled: u64) -> u64 {
+    title.saturating_sub(mirror_file) + second + spilled
+}
+
 /// What a committed region of the address space is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -224,6 +241,8 @@ fn log() {
     let (free, _) = system_memory();
     let [shaders, shader_bytes, translated, translated_bytes, library, saved, trimmed] = crate::pipeline::kept();
     let copies = crate::shadow::live_copies();
+    let [mirror_file, mirror_private, system_sides, second_sides, spilled] = crate::shadow::copy_places();
+    let copies_commit = copies_in_commit(copies[1], mirror_file, second_sides, spilled);
     let staging = crate::texture::live_staging_bytes();
     let [lists_held, lists_held_bytes] = [crate::host::ALIVE[6].load(Relaxed), crate::host::ALIVE[7].load(Relaxed)];
     let heap = [HEAP_BLOCKS[0].load(Relaxed), HEAP_BLOCKS[1].load(Relaxed)];
@@ -232,7 +251,9 @@ fn log() {
     let mapped_other = census.mapped[1].saturating_sub(library);
     // Ours, in the process's own commit. The texture staging and the upload
     // buffers are the card driver's (system memory it shares with the card).
-    let ours = shader_bytes + translated_bytes + copies[1] + heap[1];
+    // The copies' CPU mirrors in temporary files are mapped, not commit
+    // (counted in "mapped" above): only the copies' private bytes are ours here.
+    let ours = shader_bytes + translated_bytes + copies_commit + heap[1];
     let found = census.private[0] + census.mapped[0] + ours;
     let seen = census.private[0] + census.private[1] + census.mapped[0] + mapped_other;
     let heaps = if std::env::var_os("VICTORY_PROCESS_HEAPS").is_some_and(|v| v != "0") {
@@ -257,8 +278,10 @@ fn log() {
          ({} ms): at console addresses (the title's own) {} MB private and {} MB mapped ({} sections made, {} MB \
          reserved), at host addresses {} MB private (the layer's heap, stacks, the driver) and {} MB mapped (without the \
          pipeline library's file, {} MB), images {} MB; the PC has {} MB free | held by us, in the process: shader \
-         containers {} ({} MB), translated shaders {} ({} MB host code), host copies of title memory {} ({} MB), XMem \
-         heap blocks {} ({} MB); the pipeline library file {} MB, last save {} MB, {} MB let go from memory | in the \
+         containers {} ({} MB), translated shaders {} ({} MB host code), host copies of title memory {} ({} MB) [their storage \
+         in the PC's memory: {} MB private commit, {} MB CPU mirrors in temporary files; of the commit {} MB private \
+         mirrors, {} MB sides the card reads in system memory, of them {} MB second sides beside a mirror, {} MB \
+         ray-tracing sides spilled], XMem heap blocks {} ({} MB); the pipeline library file {} MB, last save {} MB, {} MB let go from memory | in the \
          PC's memory shared with the card: staging of textures {} MB, upload buffers held by lists {} ({} MB) | named \
          {} MB, unnamed {} MB of the private bytes; largest at host addresses: {}{heaps}",
         mb(private),
@@ -281,6 +304,12 @@ fn log() {
         mb(translated_bytes),
         copies[0],
         mb(copies[1]),
+        mb(copies_commit),
+        mb(mirror_file),
+        mb(mirror_private),
+        mb(system_sides),
+        mb(second_sides),
+        mb(spilled),
         heap[0],
         mb(heap[1]),
         mb(library),
@@ -332,6 +361,22 @@ mod tests {
         assert_eq!(sizes[0], 29);
         let inside = tally([region(0x10, 1 << 30, Kind::Private)], |_| true);
         assert!(inside.biggest.is_empty(), "the title's own are not asked about");
+    }
+
+    #[test]
+    fn copies_in_commit_leave_out_file_mirrors_and_count_second_sides() {
+        const MB: u64 = 1 << 20;
+        // Census run 2026-12-01 (PID 28880), medians: 5599 MB of title bytes, 3719 MB of them
+        // two-sided with a mirror in a temporary file; ~1530 MB second sides in system memory.
+        assert_eq!(copies_in_commit(5599 * MB, 3719 * MB, 1530 * MB, 0), (1880 + 1530) * MB);
+        // Every copy two-sided, card sides on the card, mirrors in files: nothing in commit.
+        assert_eq!(copies_in_commit(100 * MB, 100 * MB, 0, 0), 0);
+        // One side each: all of it.
+        assert_eq!(copies_in_commit(100 * MB, 0, 0, 0), 100 * MB);
+        // A mirror in a file, its card side in system memory: once, the second side.
+        assert_eq!(copies_in_commit(10 * MB, 10 * MB, 10 * MB, 0), 10 * MB);
+        // Mirror rounding (64 KiB) past the exact title lengths does not wrap.
+        assert_eq!(copies_in_commit(1000, 65536, 0, 4096), 4096);
     }
 
     #[test]

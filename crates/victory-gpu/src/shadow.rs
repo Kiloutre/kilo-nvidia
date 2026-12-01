@@ -207,6 +207,12 @@ pub(crate) fn mirror_lazy() -> bool {
 
 pub(crate) static PRIVATE_CPU_BYTES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static FILE_CPU_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Bytes of copies with two sides whose GPU-visible side is system memory all
+/// the same (`VICTORY_CARD_ALL`'s second sides of refused copies, and
+/// `VICTORY_WINDOWS_OWN`'s of windows): both sides are the PC's memory, so
+/// such a copy holds its bytes twice in host RAM. Counted while the copy lives
+/// (for the always-on `process memory:` line, [`copy_places`]).
+pub(crate) static SYSTEM_SECOND_SIDE_BYTES: AtomicU64 = AtomicU64::new(0);
 static CPU_MIRROR_FILES: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
 pub(crate) fn cpu_mirror_files(folder: std::path::PathBuf) -> std::io::Result<()> {
@@ -6033,6 +6039,9 @@ impl Drop for Shadow {
         }
         crate::residency::fallback_freed(self.fallback.0, self.fallback.1);
         sys_side(self.window, self.card.is_some(), self.fallback.0, self.fallback.1, false);
+        if self.card.is_some() && self.fallback.0 > 0 {
+            SYSTEM_SECOND_SIDE_BYTES.fetch_sub(self.fallback.0, Ordering::Relaxed);
+        }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
         if self.kept.get_mut().unwrap_or_else(|e| e.into_inner()).1 {
@@ -6526,6 +6535,23 @@ pub(crate) fn let_go_idle() {
 /// the always-on process memory: line, crate::procmem).
 pub(crate) fn live_copies() -> [u64; 2] {
     [LIVE[0].load(Ordering::Relaxed), LIVE[1].load(Ordering::Relaxed)]
+}
+
+/// Where the host copies' bytes are, for the always-on `process memory:` line
+/// (`crate::procmem`): CPU mirrors in temporary file views (mapped, not private
+/// commit), CPU mirrors in pageable private memory, GPU-visible sides in system
+/// memory (the placement ledger: single-sided copies and second sides alike),
+/// of those the second sides of copies that also have a CPU mirror
+/// ([`SYSTEM_SECOND_SIDE_BYTES`]), and the ray-tracing arenas' sides spilled to
+/// system memory. Bytes.
+pub(crate) fn copy_places() -> [u64; 5] {
+    [
+        FILE_CPU_BYTES.load(Ordering::Relaxed),
+        PRIVATE_CPU_BYTES.load(Ordering::Relaxed),
+        crate::residency::fallback_live_bytes(),
+        SYSTEM_SECOND_SIDE_BYTES.load(Ordering::Relaxed),
+        ARENA_SPILLED_BYTES.load(Ordering::Relaxed),
+    ]
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
@@ -10177,6 +10203,9 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
             shadow.fallback = (size, admission.err().unwrap_or(crate::residency::Fallback::AllocationFailed));
             crate::residency::fallback_add(shadow.fallback.0, shadow.fallback.1);
             sys_side(false, shadow.card.is_some(), shadow.fallback.0, shadow.fallback.1, true);
+            if shadow.card.is_some() {
+                SYSTEM_SECOND_SIDE_BYTES.fetch_add(shadow.fallback.0, Ordering::Relaxed);
+            }
         } else if shadow.card.is_some() {
             // Let go in `Drop for Shadow` under the same test.
             CARD_VRAM_BYTES.fetch_add(size, Ordering::Relaxed);
@@ -10753,6 +10782,9 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
         shadow.fallback = (len, admission.err().unwrap_or(crate::residency::Fallback::AllocationFailed));
         crate::residency::fallback_add(shadow.fallback.0, shadow.fallback.1);
         sys_side(true, shadow.card.is_some(), shadow.fallback.0, shadow.fallback.1, true);
+        if shadow.card.is_some() {
+            SYSTEM_SECOND_SIDE_BYTES.fetch_add(shadow.fallback.0, Ordering::Relaxed);
+        }
     }
     let shadow = Arc::new(shadow);
     if shadow.card.is_some() {
