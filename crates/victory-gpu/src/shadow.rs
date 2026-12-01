@@ -126,6 +126,11 @@ pub(crate) struct Shadow {
     /// With [`cards`], for a big title buffer: `buffer` is in the card's
     /// own memory, and this is the rest of the copy.
     card: Option<Card>,
+    /// With [`skip_zero`], of a title buffer's copy with two sides: a bit for
+    /// each 4 KiB of the copy (by offset: the CPU side's pages) whose bytes
+    /// both sides still hold as they were made, zeros. Cleared for good when
+    /// the CPU side's bytes there are written or sent ([`Shadow::unzero`]).
+    zero_known: Option<Box<[AtomicU64]>>,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
     /// Of a copy with two sides: only the dwords the title changed go up,
@@ -1411,6 +1416,213 @@ fn refused_one_side() -> bool {
 /// compare counts in 32 bits).
 fn second_side_in_system_memory(on_card: bool, card_all: bool, one_side: bool, size: u64) -> bool {
     !on_card && card_all && !one_side && size < 1 << 30
+}
+
+/// Whether a refresh of a title buffer's copy with two sides leaves title zeros unwritten where
+/// both sides still hold the zeros they were made with (`VICTORY_COPY_SKIP_ZERO=1`; off by
+/// default; read when a copy is made, and by the refreshes of the copies made with it).
+///
+/// The page census of 2026-12-01 found 1,618 of the CPU mirrors' 2,786 resident MiB all zero.
+/// A mirror page is in memory only once something touched it, and [`Shadow::copy`] and
+/// [`Shadow::take`] write every byte of a range never taken, zeros too, then send it all to the
+/// card: a page of title zeros (a buffer the title has not filled, or only the card writes)
+/// costs a page of the PC's memory and its bytes on the bus, for zeros both sides already hold.
+/// With this switch such 4 KiB are left as they are, and not sent: the result is the same bytes
+/// on both sides. Known only while nothing wrote the CPU side there ([`Shadow::zero_known`]),
+/// while no unordered access view or root UAV was ever made on the copy ([`Shadow::uav_made`]:
+/// shaders write through those, declared or not), and while no write was declared for it nor
+/// stores in it undeclared ([`Shadow::zero_skip_now`]): then the card's side may hold other
+/// bytes than the CPU's. So it serves copies shaders only read (vertices, indices, constants,
+/// shader resources); GPU-output buffers are left out.
+///
+/// What it costs: the title's bytes of a 4 KiB still known zero are read twice when they are
+/// not zeros (once to look, once to copy), and again each time the copy takes zeros there.
+fn skip_zero() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::live_once!("VICTORY_COPY_SKIP_ZERO", ON, |live| {
+        crate::live::var_os(&live, "VICTORY_COPY_SKIP_ZERO").is_some_and(|v| v == "1")
+    })
+}
+
+/// With [`skip_zero`]: bytes of title zeros refreshes left unwritten (a 4 KiB counts again at each
+/// refresh that leaves it), and bytes of the live copies' 4 KiB blocks still known zero.
+static ZERO_SKIP: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`ZERO_SKIP`] for the `process memory:` line, with [`skip_zero`] only.
+pub(crate) fn zero_skip_stats() -> Option<[u64; 2]> {
+    skip_zero().then(|| [ZERO_SKIP[0].load(Ordering::Relaxed), ZERO_SKIP[1].load(Ordering::Relaxed)])
+}
+
+/// A bit set for each 4 KiB block of `len` bytes (the last may be short).
+fn zero_bits(len: usize) -> Box<[AtomicU64]> {
+    let blocks = len.div_ceil(KERNEL_PAGE);
+    (0..blocks.div_ceil(64))
+        .map(|i| {
+            let left = blocks - i * 64;
+            AtomicU64::new(if left >= 64 { u64::MAX } else { (1u64 << left) - 1 })
+        })
+        .collect()
+}
+
+/// Bytes of the blocks whose bits are set, a block counted as 4 KiB.
+fn zero_bit_bytes(bits: &[AtomicU64]) -> u64 {
+    bits.iter().map(|w| u64::from(w.load(Ordering::Relaxed).count_ones())).sum::<u64>() * KERNEL_PAGE as u64
+}
+
+/// Whether block `block`'s bit is set.
+fn zero_bit(bits: &[AtomicU64], block: usize) -> bool {
+    bits.get(block / 64).is_some_and(|w| w.load(Ordering::Acquire) >> (block % 64) & 1 != 0)
+}
+
+/// Clears the bits of blocks `[first, end)`; how many of them were set.
+fn clear_zero_bits(bits: &[AtomicU64], first: usize, end: usize) -> u64 {
+    let mut cleared = 0u64;
+    let mut block = first;
+    while block < end {
+        let word = block / 64;
+        let Some(w) = bits.get(word) else {
+            break;
+        };
+        let lo = block % 64;
+        let hi = (end - word * 64).min(64);
+        let mask = if hi - lo == 64 { u64::MAX } else { ((1u64 << (hi - lo)) - 1) << lo };
+        cleared += u64::from((w.fetch_and(!mask, Ordering::AcqRel) & mask).count_ones());
+        block = word * 64 + hi;
+    }
+    cleared
+}
+
+/// Of offsets `[from, to)` of a copy, cut at 4 KiB blocks: the runs to write, joined where they
+/// meet, and the bytes left as they are: the parts of blocks `kept_zero` says both sides hold as
+/// zeros and whose title bytes `title_zero` (offsets) finds all zero.
+fn zero_skip_runs(
+    from: usize,
+    to: usize,
+    kept_zero: impl Fn(usize) -> bool,
+    mut title_zero: impl FnMut(usize, usize) -> bool,
+) -> (Vec<(usize, usize)>, usize) {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut left = 0;
+    let mut at = from;
+    while at < to {
+        let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
+        if kept_zero(at / KERNEL_PAGE) && title_zero(at, next) {
+            left += next - at;
+        } else {
+            match runs.last_mut() {
+                Some(last) if last.1 == at => last.1 = next,
+                _ => runs.push((at, next)),
+            }
+        }
+        at = next;
+    }
+    (runs, left)
+}
+
+/// Whether every byte is zero.
+fn all_zero(bytes: &[u8]) -> bool {
+    let mut words = bytes.chunks_exact(8);
+    words.by_ref().all(|w| w.iter().fold(0u8, |a, &b| a | b) == 0) && words.remainder().iter().all(|&b| b == 0)
+}
+
+#[cfg(test)]
+mod skip_zero_tests {
+    use super::{KERNEL_PAGE, all_zero, clear_zero_bits, zero_bit, zero_bit_bytes, zero_bits, zero_skip_runs};
+
+    const K: usize = KERNEL_PAGE;
+
+    #[test]
+    fn bits_start_set_for_each_block_and_clear_once() {
+        for len in [1, K - 1, K, K + 1, 63 * K, 64 * K, 64 * K + 1, 200 * K + 17] {
+            let bits = zero_bits(len);
+            let blocks = len.div_ceil(K);
+            assert_eq!(zero_bit_bytes(&bits), (blocks * K) as u64, "{len}");
+            assert!((0..blocks).all(|b| zero_bit(&bits, b)), "{len}");
+            assert!(!zero_bit(&bits, blocks), "{len}: a bit past the end");
+            assert!(!zero_bit(&bits, blocks + 64 * 4), "{len}: a word past the end");
+        }
+        let bits = zero_bits(200 * K);
+        // Across words: blocks 60..130.
+        assert_eq!(clear_zero_bits(&bits, 60, 130), 70);
+        assert_eq!(clear_zero_bits(&bits, 60, 130), 0, "cleared once");
+        assert_eq!(clear_zero_bits(&bits, 59, 61), 1);
+        assert!(zero_bit(&bits, 58) && !zero_bit(&bits, 59) && !zero_bit(&bits, 129) && zero_bit(&bits, 130));
+        // A whole word, and past the end (ignored).
+        assert_eq!(clear_zero_bits(&bits, 128, 192), 62);
+        assert_eq!(clear_zero_bits(&bits, 190, 1000), 8, "190 and 191 were cleared; none past 200 was set");
+        assert_eq!(zero_bit_bytes(&bits), ((200 - 70 - 1 - 62 - 8) * K) as u64);
+        assert_eq!(clear_zero_bits(&bits, 5, 5), 0, "an empty range");
+    }
+
+    #[test]
+    fn runs_leave_only_title_zeros_in_blocks_known_zero() {
+        // Blocks 0..8; title zero in blocks 1, 2, 5 and 6; known zero: all but 2.
+        let zero_title = |x: usize, y: usize| {
+            assert_eq!(x / K, (y - 1) / K, "asked within one block");
+            matches!(x / K, 1 | 2 | 5 | 6)
+        };
+        let known = |b: usize| b != 2;
+        let (runs, left) = zero_skip_runs(0, 8 * K, known, zero_title);
+        assert_eq!(runs, vec![(0, K), (2 * K, 5 * K), (7 * K, 8 * K)]);
+        assert_eq!(left, 3 * K);
+        // Ends inside blocks: the parts are cut there and asked as parts.
+        let (runs, left) = zero_skip_runs(K + 100, 6 * K + 5, known, zero_title);
+        assert_eq!(runs, vec![(2 * K, 5 * K)]);
+        assert_eq!(left, (K - 100) + K + 5);
+        // Nothing known zero: one run, as without the switch.
+        let (runs, left) = zero_skip_runs(10, 8 * K - 3, |_| false, |_, _| panic!("not asked"));
+        assert_eq!((runs, left), (vec![(10, 8 * K - 3)], 0));
+        // An empty range.
+        assert_eq!(zero_skip_runs(K, K, known, zero_title), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn written_and_left_bytes_rebuild_the_title_on_both_sides() {
+        // Model: title bytes, a CPU side and a card side that began as zeros; known-zero bits
+        // cleared by every write (as `unzero`). After any sequence of refreshes with skipping,
+        // each side equals the title over the refreshed ranges.
+        let len = 23 * K + 300;
+        let mut title = vec![0u8; len];
+        let (mut cpu, mut card) = (vec![0u8; len], vec![0u8; len]);
+        let bits = zero_bits(len);
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..400 {
+            // The title writes some bytes (or zeros them).
+            let at = next() as usize % len;
+            let n = (next() as usize % (3 * K)).min(len - at);
+            let v = if round % 3 == 0 { 0 } else { (next() % 255 + 1) as u8 };
+            title[at..at + n].fill(v);
+            // A refresh of some range.
+            let from = next() as usize % len;
+            let to = (from + next() as usize % (6 * K)).min(len);
+            let (runs, _) = zero_skip_runs(from, to, |b| zero_bit(&bits, b), |x, y| all_zero(&title[x..y]));
+            for (x, y) in runs {
+                cpu[x..y].copy_from_slice(&title[x..y]);
+                card[x..y].copy_from_slice(&cpu[x..y]);
+                clear_zero_bits(&bits, x / K, y.div_ceil(K));
+            }
+            assert_eq!(cpu[from..to], title[from..to], "round {round}");
+            assert_eq!(card, cpu, "round {round}");
+        }
+    }
+
+    #[test]
+    fn zeros_are_found_whatever_the_length() {
+        for len in 0..40 {
+            assert!(all_zero(&vec![0u8; len]));
+            for i in 0..len {
+                let mut v = vec![0u8; len];
+                v[i] = 1;
+                assert!(!all_zero(&v), "{len} {i}");
+            }
+        }
+    }
 }
 
 fn card_copy_size_allowed(size: u64, least: u64) -> bool {
@@ -6109,6 +6321,9 @@ impl Drop for Shadow {
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
+        if let Some(bits) = &self.zero_known {
+            ZERO_SKIP[1].fetch_sub(zero_bit_bytes(bits), Ordering::Relaxed);
+        }
         if self.kept.get_mut().unwrap_or_else(|e| e.into_inner()).1 {
             KEPT_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
@@ -6977,6 +7192,7 @@ impl Shadow {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             },
             card: None,
+            zero_known: None,
             window: false,
             changes_only: Default::default(),
             wc: AtomicU8::new(0),
@@ -7634,6 +7850,7 @@ impl Shadow {
     /// The copy's bytes at offsets `[from, to)` change: a kept snapshot is
     /// not current there any more.
     fn changed(&self, from: usize, to: usize) {
+        self.unzero(from, to);
         if !keeps() || from >= to {
             return;
         }
@@ -8629,6 +8846,10 @@ impl Shadow {
             return self.copy(from, to);
         };
         let whole = !known && card.before.get().is_none();
+        // With `skip_zero`: a page never taken is written and sent but for the title's zeros
+        // where both sides still hold zeros.
+        let known_zero = if whole { self.zero_skip_now() } else { None };
+        let mut left_zero = 0usize;
         let start = self.start as usize;
         let upcheck = crate::host::upcheck::on();
         let (mut send_total, mut send_unchanged, mut send_bytes, mut send_runs) = (0u64, 0u64, 0u64, 0u64);
@@ -8647,7 +8868,18 @@ impl Shadow {
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data().add(at - start), n) };
                 let was = upcheck.then(|| held.to_vec());
-                if whole {
+                if let Some(bits) = known_zero {
+                    let base = at - start;
+                    let (runs, left) =
+                        zero_skip_runs(base, base + n, |block| zero_bit(bits, block), |x, y| all_zero(&title[x - base..y - base]));
+                    left_zero += left;
+                    for (x, y) in runs {
+                        held[x - base..y - base].copy_from_slice(&title[x - base..y - base]);
+                        send_bytes += (y - x) as u64;
+                        send_runs += 1;
+                        all_runs.push((x, y));
+                    }
+                } else if whole {
                     held.copy_from_slice(title);
                     send_bytes += n as u64;
                     send_runs += 1;
@@ -8671,12 +8903,15 @@ impl Shadow {
                 at += n;
             }
         });
-        if whole {
+        if whole && known_zero.is_none() {
             self.changed(from - start, to - start);
             self.card_changed(from - start, to - start);
         } else if !all_runs.is_empty() {
             self.changed_runs(all_runs.iter().copied());
             self.card_changed_runs(all_runs.into_iter());
+        }
+        if left_zero != 0 {
+            ZERO_SKIP[0].fetch_add(left_zero as u64, Ordering::Relaxed);
         }
         if send_total != 0 {
             SEND[0].fetch_add(send_total, Ordering::Relaxed);
@@ -8693,6 +8928,70 @@ impl Shadow {
         to - from
     }
 
+    /// With [`skip_zero`]: the bits of the 4 KiB blocks both sides still hold as zeros, while a
+    /// refresh may leave title zeros unwritten there. Not once shaders were declared to write the
+    /// copy, nor while they store in it undeclared ([`Shadow::keep_stores`]): the card's side may
+    /// then hold other bytes than the CPU's. Not with the upload checker (it looks at every byte).
+    fn zero_skip_now(&self) -> Option<&[AtomicU64]> {
+        let bits = self.zero_known.as_deref()?;
+        (self.card.is_some() && !self.written() && !self.stores_kept() && !crate::host::upcheck::on()).then_some(bits)
+    }
+
+    /// The CPU side's bytes at offsets `[from, to)` are written or go to the card's side: their
+    /// 4 KiB blocks are no longer known zeros ([`Shadow::zero_known`]).
+    fn unzero(&self, from: usize, to: usize) {
+        if let Some(bits) = &self.zero_known
+            && from < to
+        {
+            let cleared = clear_zero_bits(bits, from / KERNEL_PAGE, to.div_ceil(KERNEL_PAGE));
+            if cleared != 0 {
+                ZERO_SKIP[1].fetch_sub(cleared * KERNEL_PAGE as u64, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// An unordered access view or root UAV is made on this copy's GPU-visible side: shaders may
+    /// write it from now on, declared or not (views picked from the heap by index, stores the
+    /// pipeline classed as none, unsized root views, quarantined builders): none of its 4 KiB is
+    /// known zero on the card's side any more, for good ([`skip_zero`]). Called before any
+    /// submission that can use the view is prepared.
+    pub(crate) fn uav_made(&self) {
+        if self.zero_known.is_some() {
+            self.unzero(0, self.len as usize);
+        }
+    }
+
+    /// [`Shadow::copy`] of offsets `[a, b)` with [`skip_zero`]: the title's zeros in blocks
+    /// `bits` says both sides hold as zeros are left as they are and not sent; the rest is
+    /// copied and sent as by [`Shadow::copy`].
+    fn copy_skipping_zero(&self, bits: &[AtomicU64], a: usize, b: usize) -> usize {
+        thread_local! {
+            /// Up to 4 KiB of title memory, as read to look at it.
+            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let start = self.start as usize;
+        let (runs, left) = TITLE.with_borrow_mut(|title| {
+            title.resize(KERNEL_PAGE, 0);
+            zero_skip_runs(a, b, |block| zero_bit(bits, block), |x, y| {
+                let title = &mut title[..y - x];
+                // (Pages that are not there read as zeros.)
+                crate::host::copy_mapped(title.as_mut_ptr(), (start + x) as *const u8, y - x, false);
+                all_zero(title)
+            })
+        });
+        for &(x, y) in &runs {
+            // SAFETY: inside the mapping (offsets within the buffer).
+            crate::host::copy_mapped(unsafe { self.data.add(x) }, (start + x) as *const u8, y - x, false);
+        }
+        if left != 0 {
+            ZERO_SKIP[0].fetch_add(left as u64, Ordering::Relaxed);
+        }
+        // After the bytes are in: a snapshot taken meanwhile is not current.
+        self.changed_runs(runs.iter().copied());
+        self.card_changed_runs(runs.into_iter());
+        b - a
+    }
+
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -8706,6 +9005,11 @@ impl Shadow {
                 self.card_changed(from - start, to - start);
             }
             return to.saturating_sub(from);
+        }
+        if from < to
+            && let Some(bits) = self.zero_skip_now()
+        {
+            return self.copy_skipping_zero(bits, from - start, to - start);
         }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { data.add(from - start) };
@@ -8761,7 +9065,15 @@ impl Shadow {
         let Some(card) = &self.card else {
             return;
         };
-        let mut runs = runs.filter(|r| r.0 < r.1).peekable();
+        let zero_known = self.zero_known.is_some();
+        let mut runs = runs
+            .filter(|r| r.0 < r.1)
+            .inspect(|&(from, to)| {
+                if zero_known {
+                    self.unzero(from, to);
+                }
+            })
+            .peekable();
         if runs.peek().is_none() {
             return;
         }
@@ -9096,6 +9408,7 @@ impl Shadow {
         let Some(first) = first_difference(gpu, old) else {
             return 0;
         };
+        self.unzero(at, at + gpu.len());
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::BackDiffer, 1);
         let last = last_difference(gpu, old).unwrap_or(first);
@@ -9169,6 +9482,7 @@ impl Shadow {
         let Some(first) = first_difference(gpu, held) else {
             return 0;
         };
+        self.unzero(at, at + gpu.len());
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::BackDiffer, 1);
         let last = last_difference(gpu, held).unwrap_or(first);
@@ -10264,6 +10578,15 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
         let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
         shadow.card = card;
         follows(&shadow, moved);
+        // Both sides were just made, as zeros (a committed buffer, a pool's piece zeroed before
+        // it is handed out, a fresh temporary file or private pages).
+        // (Not with `VICTORY_MIRROR_LAZY`: a copy with no mirror is sent from title memory, so
+        // its card side does not stay as made.)
+        if shadow.card.is_some() && !shadow.mirrorless() && skip_zero() {
+            let bits = zero_bits(len as usize);
+            ZERO_SKIP[1].fetch_add(zero_bit_bytes(&bits), Ordering::Relaxed);
+            shadow.zero_known = Some(bits);
+        }
         if crate::residency::class_of(&shadow.buffer) != crate::residency::HeapClass::DeviceLocal {
             shadow.fallback = (size, admission.err().unwrap_or(crate::residency::Fallback::AllocationFailed));
             crate::residency::fallback_add(shadow.fallback.0, shadow.fallback.1);

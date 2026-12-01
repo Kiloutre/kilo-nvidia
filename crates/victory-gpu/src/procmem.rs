@@ -267,6 +267,15 @@ fn log() {
     } else {
         String::new()
     };
+    // With `VICTORY_COPY_SKIP_ZERO`: what it left unwritten, and what is still as made.
+    let zero_skip = crate::shadow::zero_skip_stats().map_or_else(String::new, |[left, known]| {
+        format!(
+            "; with VICTORY_COPY_SKIP_ZERO: {} MB of title zeros left unwritten in copies so far (counted at each refresh), \
+             {} MB of the live two-sided copies' 4 KiB blocks still as made (zeros, never written)",
+            mb(left),
+            mb(known)
+        )
+    });
     let biggest: Vec<String> = census
         .biggest
         .iter()
@@ -283,7 +292,7 @@ fn log() {
          mirrors, {} MB sides the card reads in system memory, of them {} MB second sides beside a mirror, {} MB \
          ray-tracing sides spilled], XMem heap blocks {} ({} MB); the pipeline library file {} MB, last save {} MB, {} MB let go from memory | in the \
          PC's memory shared with the card: staging of textures {} MB, upload buffers held by lists {} ({} MB) | named \
-         {} MB, unnamed {} MB of the private bytes; largest at host addresses: {}{heaps}",
+         {} MB, unnamed {} MB of the private bytes; largest at host addresses: {}{heaps}{zero_skip}",
         mb(private),
         mb(working),
         mb(seen),

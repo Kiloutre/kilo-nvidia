@@ -1393,6 +1393,8 @@ pub(crate) fn ready(
     };
     for (n, shadow) in m.copies.iter().enumerate().skip(made as usize) {
         let (_, len) = shadow.span();
+        // Shaders store in it by address (`VICTORY_COPY_SKIP_ZERO`).
+        shadow.uav_made();
         heap.raw_uav_at(base + 1 + n as u32, &shadow.buffer, 0, len);
     }
     m.heaps.insert(key, (base, m.copies.len() as u32));

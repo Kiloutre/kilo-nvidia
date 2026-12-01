@@ -3273,6 +3273,9 @@ impl State {
                 once!("a root UAV of a buffer whose host copy shaders cannot write");
                 return None;
             }
+            // Shaders may write this copy through it, past any declared length too
+            // (`VICTORY_COPY_SKIP_ZERO`).
+            s.uav_made();
             Some(s)
         };
         let pipeline = self.pipeline;

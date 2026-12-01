@@ -6920,6 +6920,8 @@ fn buffer_uav(
         once!("unordered access to a buffer whose host copy shaders cannot write");
         return None;
     }
+    // Shaders may write this copy through the view, declared or not (`VICTORY_COPY_SKIP_ZERO`).
+    shadow.uav_made();
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { &mut desc.Anonymous.Buffer };
     let element = if buffer.StructureByteStride > 0 {

@@ -1567,6 +1567,7 @@ fn say_separation_switches() {
         "VICTORY_CARD_BUFFERS_MIN_KB",
         "VICTORY_CARD_ALL",
         "VICTORY_CARD_ALL_REFUSED_ONE_SIDE",
+        "VICTORY_COPY_SKIP_ZERO",
         "VICTORY_CARD_WINDOWS_MB",
         "VICTORY_WINDOWS_OWN",
         "VICTORY_WINDOWS_BAR_MB",
