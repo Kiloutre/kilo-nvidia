@@ -851,7 +851,8 @@ fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
         if read.0.len() < size {
             let was = read.0.capacity();
             // Exactly the room asked: amortized growth could double it past the keep.
-            read.0.reserve_exact(size - read.0.len());
+            let more = size - read.0.len();
+            read.0.reserve_exact(more);
             read.0.resize(size, 0);
             READ_HELD.fetch_add((read.0.capacity() - was) as u64, std::sync::atomic::Ordering::Relaxed);
         }
