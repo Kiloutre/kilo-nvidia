@@ -1353,7 +1353,7 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<ID3D12Resource> {
     let there = card_room_for(size);
-    if there.is_some() || !card_all() || size >= 1 << 30 {
+    if !second_side_in_system_memory(there.is_some(), card_all(), refused_one_side(), size) {
         return there;
     }
     // Two sides all the same, the card's in the PC's memory.
@@ -1378,6 +1378,39 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
 fn card_all() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     crate::live_once!("VICTORY_CARD_ALL", ON, |live| crate::live::var_os(&live, "VICTORY_CARD_ALL").is_some_and(|v| v == "1"))
+}
+
+/// Whether a refused title buffer copy keeps one side in system memory, as without
+/// `VICTORY_CARD_ALL`, instead of a CPU mirror plus a second system-memory side
+/// (`VICTORY_CARD_ALL_REFUSED_ONE_SIDE=1`; off by default; read when a copy is made).
+///
+/// Of the "host copies of title memory" (5.6 GB in the census run of 2026-12-01),
+/// about 1.5 GB are inferred to be copies `card_for` refused a device-local side under
+/// `VICTORY_CARD_ALL`: card-side bytes were about 2,190 MB in runs without the switch and
+/// 3,719 MB with it, above `card_limits`' cap (the log does not split them). Each such copy holds its bytes twice in the PC's memory: its CPU
+/// mirror, and the second side that the card reads over the bus. With this switch a refused
+/// copy is made as it is without `VICTORY_CARD_ALL`: one write-back system-memory buffer,
+/// no mirror and no send. Copies that get a device-local side (however small: `card_all`
+/// still sets the least size to 0) are unchanged and keep their two sides.
+///
+/// What it gives up for those copies: the isolation the second side gives submissions in
+/// the air ([`card_all`]: our refreshes write the buffer they read), and the compare on the
+/// card. Their shader writes are found with snapshots on the CPU again ([`Shadow::gpu_writes`],
+/// pooled up to [`give_back`]'s 512 MiB). Private commit is unchanged (the one side replaces
+/// the second side); the mirrors' file pages go.
+fn refused_one_side() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::live_once!("VICTORY_CARD_ALL_REFUSED_ONE_SIDE", ON, |live| {
+        crate::live::var_os(&live, "VICTORY_CARD_ALL_REFUSED_ONE_SIDE").is_some_and(|v| v == "1")
+    })
+}
+
+/// [`card_for`]'s choice once the card's own memory was asked (`on_card`: it gave a side):
+/// whether the copy gets `VICTORY_CARD_ALL`'s second side in system memory. Not when the card
+/// gave one, not without `card_all`, not with [`refused_one_side`], not at 1 GiB or more (the
+/// compare counts in 32 bits).
+fn second_side_in_system_memory(on_card: bool, card_all: bool, one_side: bool, size: u64) -> bool {
+    !on_card && card_all && !one_side && size < 1 << 30
 }
 
 fn card_copy_size_allowed(size: u64, least: u64) -> bool {
@@ -1787,6 +1820,38 @@ fn window_mapped_default(shared_small: bool, small_ram: bool, big_card: bool) ->
         4096
     } else {
         0
+    }
+}
+
+#[cfg(test)]
+mod refused_one_side_tests {
+    use super::second_side_in_system_memory;
+
+    #[test]
+    fn a_refused_copy_gets_a_second_side_only_with_card_all_and_without_the_switch() {
+        const MIB: u64 = 1 << 20;
+        // As before the switch (`one_side` false): exactly the old rule.
+        for size in [64 << 10, 4 * MIB, 512 * MIB, (1 << 30) - 1, 1 << 30, 2 << 30] {
+            for on_card in [false, true] {
+                for card_all in [false, true] {
+                    // The old early return of `card_for`: the side asked of the card, if any.
+                    let returned_there = on_card || !card_all || size >= 1 << 30;
+                    assert_eq!(
+                        second_side_in_system_memory(on_card, card_all, false, size),
+                        !returned_there,
+                        "{size} {on_card} {card_all}"
+                    );
+                }
+            }
+        }
+        // A refused copy under VICTORY_CARD_ALL: a second side without the switch, one side with it.
+        assert!(second_side_in_system_memory(false, true, false, 4 * MIB));
+        assert!(!second_side_in_system_memory(false, true, true, 4 * MIB));
+        // The switch never takes a device-local side away, and does nothing without CARD_ALL.
+        assert!(!second_side_in_system_memory(true, true, true, 4 * MIB));
+        assert!(!second_side_in_system_memory(false, false, true, 4 * MIB));
+        // 1 GiB and more never had a second side.
+        assert!(!second_side_in_system_memory(false, true, false, 1 << 30));
     }
 }
 

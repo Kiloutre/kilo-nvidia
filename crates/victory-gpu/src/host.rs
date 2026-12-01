@@ -1566,6 +1566,7 @@ fn say_separation_switches() {
     const NAMED: &[&str] = &[
         "VICTORY_CARD_BUFFERS_MIN_KB",
         "VICTORY_CARD_ALL",
+        "VICTORY_CARD_ALL_REFUSED_ONE_SIDE",
         "VICTORY_CARD_WINDOWS_MB",
         "VICTORY_WINDOWS_OWN",
         "VICTORY_WINDOWS_BAR_MB",
@@ -1606,7 +1607,11 @@ fn say_separation_switches() {
             crate::inplace::level()
         );
     }
-    if one("VICTORY_CARD_ALL") {
+    if one("VICTORY_CARD_ALL") && one("VICTORY_CARD_ALL_REFUSED_ONE_SIDE") {
+        tracing::warn!(
+            "memory separation: VICTORY_CARD_ALL with VICTORY_CARD_ALL_REFUSED_ONE_SIDE: copies refused a device-local side keep one system-memory side (no CPU mirror, no second side), as without VICTORY_CARD_ALL"
+        );
+    } else if one("VICTORY_CARD_ALL") {
         tracing::warn!(
             "memory separation: VICTORY_CARD_ALL gives refused copies a second system-memory side, counted with the card copies; it does not make them device-local"
         );
