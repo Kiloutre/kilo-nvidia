@@ -73,14 +73,14 @@ fn a_load_sized_send_never_holds_more_than_its_slots() {
 fn ineligible_copies_stay_out_and_small_sends_stay_ordinary() {
     let big = vec![(0usize, 100 * MIB)];
     let other = vec![(0usize, 50 * MIB)];
-    let ranges: Vec<&[(usize, usize)]> = vec![&big, &other, &big];
+    let ranges: Vec<&[(usize, usize)]> = vec![big.as_slice(), other.as_slice(), big.as_slice()];
     // 100 + 100 MiB eligible: past 128 MiB, the middle copy left out.
     let layout = plan(&[true, false, true], &ranges, MIN_BYTES, SLOT_BYTES).unwrap();
     assert_eq!(layout.streamed, vec![true, false, true]);
     assert_eq!(layout.bytes, 200 * MIB as u64);
     assert!(flattened(&layout).iter().all(|&(c, _, _)| c != 1));
     // 100 MiB eligible is under the threshold: the ordinary path.
-    assert!(plan(&[true, true, false], &[&big, &[][..], &big], MIN_BYTES, SLOT_BYTES).is_none());
+    assert!(plan(&[true, true, false], &[big.as_slice(), &[][..], big.as_slice()], MIN_BYTES, SLOT_BYTES).is_none());
     assert!(plan(&[], &[], MIN_BYTES, SLOT_BYTES).is_none());
 }
 
@@ -148,7 +148,7 @@ fn bounded_send_lands_the_bytes_taken_with_slots_only() {
         fn drop(&mut self) {
             crate::shadow::unregister(self.start, self.start as u64);
             // SAFETY: the test's own allocation, no list uses it any more.
-            unsafe { VirtualFree(self.start as *mut _, 0, MEM_RELEASE) };
+            let _ = unsafe { VirtualFree(self.start as *mut _, 0, MEM_RELEASE) };
         }
     }
     fn pattern(at: usize, version: u8) -> u8 {
