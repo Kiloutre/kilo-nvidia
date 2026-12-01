@@ -516,4 +516,107 @@ mod tests {
         eprintln!("zero copy left out {} of {} pages; in memory now: {} pages", skipped / PAGE, LEN / PAGE, count(data));
         assert_eq!(held(data, LEN), zeros);
     }
+
+    /// What the PC's memory pays for write-back system-memory buffers as the
+    /// driver makes them, measured outside the working set too: the system's
+    /// available physical memory (`GlobalMemoryStatusEx`), the process's
+    /// working set and private commit, and `QueryWorkingSetEx` over the
+    /// buffers, before and after making 32 buffers of 16 MiB
+    /// (`Host::shared_buffer_own`, the census's 1-16 MB private blocks) and
+    /// 4 heaps of 64 MiB like the buffer pool's shared blocks (the 16-256 MB
+    /// class), then after writing one byte in every 16th page. If "available"
+    /// drops by about the bytes made while nothing was written, the driver
+    /// pays for every page at creation and leaving zero pages unwritten saves
+    /// nothing for these owners. Prints; asserts nothing about the driver.
+    #[test]
+    #[ignore = "needs a D3D12 device; prints the physical cost of fresh write-back buffers"]
+    fn d3d12_write_back_buffers_physical_cost() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        const LEN: usize = 16 << 20;
+        const BUFFERS: usize = 32;
+        const HEAP: u64 = 64 << 20;
+        const HEAPS: usize = 4;
+        let Some(host) = crate::host::host() else {
+            eprintln!("no D3D12 device");
+            return;
+        };
+        let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
+        let state = || {
+            // SAFETY: plain queries into zeroed structures of the right size.
+            let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+            m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+            unsafe { GlobalMemoryStatusEx(&mut m) };
+            let mut c: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+            c.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+            unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+            (m.ullAvailPhys, c.WorkingSetSize as u64, c.PagefileUsage as u64)
+        };
+        let say = |what: &str, was: (u64, u64, u64), now: (u64, u64, u64), resident: usize| {
+            eprintln!(
+                "{what}: available physical {:+.0} MiB, working set {:+.0} MiB, private commit {:+.0} MiB; pages in the working set (QueryWorkingSetEx over them): {} ({:.0} MiB)",
+                mib(now.0) - mib(was.0),
+                mib(now.1) - mib(was.1),
+                mib(now.2) - mib(was.2),
+                resident,
+                mib((resident * PAGE) as u64)
+            );
+        };
+        let start = state();
+        let buffers: Vec<_> = (0..BUFFERS).map(|_| host.shared_buffer_own(LEN as u64).expect("a write-back buffer")).collect();
+        let resident = |bs: &[(ID3D12Resource, *mut u8)]| bs.iter().map(|(_, d)| in_memory(*d, LEN).iter().filter(|t| **t).count()).sum::<usize>();
+        let made = state();
+        say(&format!("{BUFFERS} write-back buffers of 16 MiB made ({} MiB)", BUFFERS * 16), start, made, resident(&buffers));
+        // Heaps like the pool's shared blocks, each with one placed buffer mapped.
+        let properties = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        };
+        let mut heaps = Vec::new();
+        for _ in 0..HEAPS {
+            let desc = D3D12_HEAP_DESC { SizeInBytes: HEAP, Properties: properties, Alignment: 0, Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS };
+            let mut heap: Option<ID3D12Heap> = None;
+            // SAFETY: plain creation.
+            unsafe { host.device.CreateHeap(&desc, &mut heap) }.expect("a heap");
+            let heap = heap.expect("a heap");
+            let rdesc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: HEAP,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let mut buffer: Option<ID3D12Resource> = None;
+            let mut data = std::ptr::null_mut();
+            // SAFETY: plain placement and mapping of a CPU-visible buffer.
+            unsafe {
+                host.device.CreatePlacedResource(&heap, 0, &rdesc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer).expect("a placed buffer");
+                buffer.as_ref().expect("a placed buffer").Map(0, None, Some(&mut data)).expect("mapped");
+            }
+            heaps.push((heap, buffer.expect("a placed buffer"), data.cast::<u8>()));
+        }
+        let heaps_made = state();
+        let heap_resident: usize = heaps.iter().map(|(_, _, d)| in_memory(*d, HEAP as usize).iter().filter(|t| **t).count()).sum();
+        say(&format!("{HEAPS} write-back heaps of 64 MiB made ({} MiB)", HEAPS as u64 * 64), made, heaps_made, heap_resident);
+        for (_, d) in &buffers {
+            for p in (0..LEN / PAGE).step_by(16) {
+                // SAFETY: inside the mapping.
+                unsafe { d.add(p * PAGE).write(1) };
+            }
+        }
+        let written = state();
+        say("one byte written in every 16th page of the 16 MiB buffers", heaps_made, written, resident(&buffers));
+        drop(heaps);
+        drop(buffers);
+        let gone = state();
+        say("all let go", written, gone, 0);
+    }
 }
