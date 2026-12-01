@@ -2514,6 +2514,7 @@ pub(crate) mod tests {
             let view = mem::MapViewOfFile3(section, process, hole.cast(), 0, 8 * K, mem::MEM_REPLACE_PLACEHOLDER, mem::PAGE_READWRITE, std::ptr::null_mut(), 0);
             assert!(!view.Value.is_null(), "{}", std::io::Error::last_os_error());
             assert!(!mem::VirtualAlloc(view.Value, 8 * K, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null());
+            title_memory_section(section as usize, 8 * K as u64, true);
             title_memory_view(view.Value as usize, 8 * K, section as usize, 0);
             let base = view.Value as u64;
             let before = region_locked_bytes();
@@ -2538,6 +2539,7 @@ pub(crate) mod tests {
             assert_eq!(region_locked_bytes(), before);
             assert_ne!(mem::UnmapViewOfFile2(process, view, mem::MEM_PRESERVE_PLACEHOLDER), 0);
             crate::inplace::views_gone(hole as usize, 8 * K);
+            title_memory_section_gone(section as usize);
             mem::VirtualFree(hole.cast(), 0, mem::MEM_RELEASE);
             windows_sys::Win32::Foundation::CloseHandle(section);
         }
