@@ -1,0 +1,489 @@
+//! Card copies of title buffers admitted by the card's room instead of by a fixed cap
+//! (`VICTORY_CARD_BUFFERS_ADAPTIVE=1`; off by default). Only decisions live here, with no
+//! D3D12 and no globals, so that they can be tested anywhere: `crate::shadow` feeds them the
+//! card's numbers and does what they say.
+//!
+//! Without the switch a title buffer's copy gets a side in the card's memory while the copies
+//! there hold under `VICTORY_CARD_BUFFERS_MB` (2,048 MiB on a 16 GB card) and the card is under
+//! 97 % of its budget. That cap also counts the system-memory second sides `VICTORY_CARD_ALL`
+//! gives the copies it turned down, and a copy turned down is never asked again. In the gameplay
+//! of the owner's 2026-12-01 05:28 run, 441 copies (2,686 MB) had their GPU-visible side in the
+//! PC's memory, and so did their file mirrors. Meanwhile the card used 11.4 GB of a 13.5 GB budget.
+//!
+//! With the switch:
+//! - [`admit`]: a copy goes to the card while the card's use with it stays under [`line`]. That
+//!   is the texture queue's own line (`resource::room_line`), less the room kept for render
+//!   targets (`resource::targets_room_kept`) and a margin. The fixed cap becomes a ceiling,
+//!   [`most`], that counts only device-local copies.
+//! - [`Gauge`]: under VRAM pressure (near or over the budget, the budget cut, or textures that
+//!   slot eviction let go coming back at once) admissions stop for a while ([`Pressure::Hold`]).
+//!   Under sustained pressure the coldest card copies may go back to the PC ([`Pressure::Shed`]).
+//! - [`pick`]: copies that were turned down, and that nothing holds now, are let go a few at a
+//!   time while the card has room for them. The next ask makes them again, through [`admit`].
+#![cfg_attr(not(windows), allow(dead_code))]
+
+/// One MiB.
+pub(crate) const MIB: u64 = 1 << 20;
+
+/// What the switch and its helpers say, read once at launch ([`settings_from`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Settings {
+    /// Left free under the texture queue's line, beyond the room kept for targets
+    /// (`VICTORY_CARD_BUFFERS_ADAPTIVE_MARGIN_MB`, 256 by default).
+    pub margin: u64,
+    /// The most bytes of device-local card copies (`VICTORY_CARD_BUFFERS_ADAPTIVE_MOST_MB`; unset:
+    /// half the budget, see [`most`]).
+    pub most: Option<u64>,
+    /// How near the budget the card's use may be before admissions stop
+    /// (`VICTORY_CARD_BUFFERS_ADAPTIVE_HOLD_MB`, 256 by default).
+    pub hold_margin: u64,
+    /// How long admissions stay stopped after the last sign of pressure, in milliseconds
+    /// (`VICTORY_CARD_BUFFERS_ADAPTIVE_HOLD_MS`, 10,000 by default).
+    pub hold_ms: u64,
+    /// Whether admissions also stop while slot eviction is letting textures go, not only when
+    /// they come back at once (`VICTORY_CARD_BUFFERS_ADAPTIVE_YIELD=1`; off: textures that are
+    /// idle give way to buffer copies).
+    pub yield_to_eviction: bool,
+    /// How many textures back within slot eviction's "too soon" time in one look count as
+    /// thrash (`VICTORY_CARD_BUFFERS_ADAPTIVE_THRASH`, 8 by default).
+    pub thrash: u64,
+    /// The most bytes of turned-down copies let go per pass to be asked again
+    /// (`VICTORY_CARD_BUFFERS_ADAPTIVE_RETRY_MB`, 256 by default; 0: never asked again).
+    pub retry_bytes: u64,
+    /// How long a turned-down copy must not have been asked for before it is let go to be asked
+    /// again, in milliseconds (`VICTORY_CARD_BUFFERS_ADAPTIVE_RETRY_IDLE_MS`, 2,000 by default).
+    pub retry_idle_ms: u64,
+    /// The most bytes of card copies let go per pass under [`Pressure::Shed`], to be made again in
+    /// the PC's memory (`VICTORY_CARD_BUFFERS_ADAPTIVE_DEMOTE_MB`; 0, the default: none).
+    pub demote_bytes: u64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            margin: 256 * MIB,
+            most: None,
+            hold_margin: 256 * MIB,
+            hold_ms: 10_000,
+            yield_to_eviction: false,
+            thrash: 8,
+            retry_bytes: 256 * MIB,
+            retry_idle_ms: 2_000,
+            demote_bytes: 0,
+        }
+    }
+}
+
+/// The settings when `VICTORY_CARD_BUFFERS_ADAPTIVE=1`, from `get` (an environment lookup);
+/// `None` with the switch off or unset.
+pub(crate) fn settings_from(get: impl Fn(&str) -> Option<String>) -> Option<Settings> {
+    if get("VICTORY_CARD_BUFFERS_ADAPTIVE").is_none_or(|v| v.trim() != "1") {
+        return None;
+    }
+    let num = |name: &str| get(name).and_then(|v| v.trim().parse::<u64>().ok());
+    let d = Settings::default();
+    Some(Settings {
+        margin: num("VICTORY_CARD_BUFFERS_ADAPTIVE_MARGIN_MB").map_or(d.margin, |mb| mb.min(8192) * MIB),
+        most: num("VICTORY_CARD_BUFFERS_ADAPTIVE_MOST_MB").map(|mb| mb.saturating_mul(MIB)),
+        hold_margin: num("VICTORY_CARD_BUFFERS_ADAPTIVE_HOLD_MB").map_or(d.hold_margin, |mb| mb.min(4096) * MIB),
+        hold_ms: num("VICTORY_CARD_BUFFERS_ADAPTIVE_HOLD_MS").map_or(d.hold_ms, |ms| ms.min(600_000)),
+        yield_to_eviction: get("VICTORY_CARD_BUFFERS_ADAPTIVE_YIELD").is_some_and(|v| v.trim() == "1"),
+        thrash: num("VICTORY_CARD_BUFFERS_ADAPTIVE_THRASH").map_or(d.thrash, |n| n.max(1)),
+        retry_bytes: num("VICTORY_CARD_BUFFERS_ADAPTIVE_RETRY_MB").map_or(d.retry_bytes, |mb| mb.min(4096) * MIB),
+        retry_idle_ms: num("VICTORY_CARD_BUFFERS_ADAPTIVE_RETRY_IDLE_MS").map_or(d.retry_idle_ms, |ms| ms.min(600_000)),
+        demote_bytes: num("VICTORY_CARD_BUFFERS_ADAPTIVE_DEMOTE_MB").map_or(d.demote_bytes, |mb| mb.min(4096) * MIB),
+    })
+}
+
+/// The card's numbers an admission is weighed against, all in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Card {
+    /// The budget the system gives the process (DXGI local `Budget`).
+    pub budget: u64,
+    /// The card's memory in use by the process (DXGI local `CurrentUsage`).
+    pub used: u64,
+    /// The texture queue's line for this budget (`resource::room_line`).
+    pub room_line: u64,
+    /// What the texture queue keeps for render targets not made yet (`resource::targets_room_kept`).
+    pub targets_kept: u64,
+    /// Device-local card copies of title buffers alive now (not `CARD_ALL`'s system sides).
+    pub copies: u64,
+}
+
+/// The card's use, with a new copy, may come up to this ([`admit`]).
+pub(crate) fn line(s: &Settings, c: &Card) -> u64 {
+    c.room_line.saturating_sub(c.targets_kept).saturating_sub(s.margin)
+}
+
+/// The most bytes of device-local card copies: the setting, or half the budget.
+pub(crate) fn most(s: &Settings, budget: u64) -> u64 {
+    s.most.unwrap_or(budget / 2)
+}
+
+/// What [`admit`] says of a copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    /// To the card.
+    Admit,
+    /// The card's use with it would pass [`line`].
+    Budget,
+    /// The device-local copies with it would pass [`most`].
+    Cap,
+    /// The card is under pressure ([`Gauge`]): nothing is admitted for now.
+    Pressure,
+}
+
+/// Whether a copy of `size` bytes goes to the card. Without the card's numbers (`None`, e.g.
+/// no adapter), only the ceiling of the setting applies, or 512 MiB without one.
+pub(crate) fn admit(s: &Settings, card: Option<&Card>, pressure: Pressure, size: u64) -> Verdict {
+    if pressure != Pressure::Calm {
+        return Verdict::Pressure;
+    }
+    let Some(c) = card else {
+        return Verdict::Cap;
+    };
+    if c.copies.saturating_add(size) > most(s, c.budget) {
+        return Verdict::Cap;
+    }
+    if c.used.saturating_add(size) > line(s, c) {
+        return Verdict::Budget;
+    }
+    Verdict::Admit
+}
+
+/// The room left for copies under [`line`] and [`most`] now, in bytes (0 under pressure): what
+/// turned-down copies may be let go for in one pass ([`pick`]).
+pub(crate) fn room(s: &Settings, c: &Card, pressure: Pressure) -> u64 {
+    if pressure != Pressure::Calm {
+        return 0;
+    }
+    line(s, c).saturating_sub(c.used).min(most(s, c.budget).saturating_sub(c.copies))
+}
+
+/// How the card stands, as [`Gauge`] judges it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum Pressure {
+    /// Copies may be admitted.
+    #[default]
+    Calm,
+    /// None are admitted for now.
+    Hold,
+    /// None are admitted, and with `demote_bytes` the coldest card copies go back to the PC.
+    Shed,
+}
+
+impl Pressure {
+    pub(crate) fn as_u8(self) -> u8 {
+        match self {
+            Pressure::Calm => 0,
+            Pressure::Hold => 1,
+            Pressure::Shed => 2,
+        }
+    }
+
+    pub(crate) fn from_u8(n: u8) -> Self {
+        match n {
+            1 => Pressure::Hold,
+            2 => Pressure::Shed,
+            _ => Pressure::Calm,
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Pressure::Calm => "calm",
+            Pressure::Hold => "hold",
+            Pressure::Shed => "shed",
+        }
+    }
+}
+
+/// What one look at the card sees ([`Gauge::look`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Signals {
+    /// DXGI local budget and use, bytes.
+    pub budget: u64,
+    pub used: u64,
+    /// Whether slot eviction is letting textures go (`resource::SLOT_STATE[0]`).
+    pub evicting: bool,
+    /// Textures slot eviction let go that were made again within its "too soon" time, since the
+    /// start (`resource::SLOT_EVICT[4]`): a count that only grows.
+    pub back_too_soon: u64,
+}
+
+/// Pressure judged from one look to the next, with a hold that lasts `hold_ms` after the last
+/// sign of it, so admissions do not flap at a line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Gauge {
+    /// The budget at the last look (0: no look yet).
+    last_budget: u64,
+    /// `back_too_soon` at the last look.
+    last_back: u64,
+    /// Until when admissions stay stopped, in the caller's milliseconds.
+    hold_until: u64,
+    /// Looks in a row that saw shedding pressure.
+    shed_looks: u32,
+    /// What the last look said.
+    pub now: Pressure,
+}
+
+/// Looks in a row of shedding pressure before [`Pressure::Shed`].
+const SHED_LOOKS: u32 = 2;
+
+impl Gauge {
+    /// Takes a look at `sig` at `now_ms` and says how the card stands.
+    ///
+    /// - Shed: the card's use is over the budget, or textures came back too soon (at least
+    ///   `thrash` of them since the last look) while eviction is on, for [`SHED_LOOKS`] looks in a
+    ///   row.
+    /// - Hold: the use is within `hold_margin` of the budget; the budget fell by 256 MiB or more
+    ///   since the last look; any texture came back too soon; or, with `yield_to_eviction`, slot
+    ///   eviction is on. Admissions then stay stopped `hold_ms` after the last such look.
+    /// - Calm otherwise.
+    pub(crate) fn look(&mut self, s: &Settings, sig: &Signals, now_ms: u64) -> Pressure {
+        let back = sig.back_too_soon.saturating_sub(self.last_back);
+        // The first look has no "before": what came back before it is not counted as new.
+        let back = if self.last_budget == 0 { 0 } else { back };
+        self.last_back = sig.back_too_soon;
+        let cut = self.last_budget != 0 && sig.budget.saturating_add(256 * MIB) <= self.last_budget;
+        self.last_budget = sig.budget;
+        let over = sig.used > sig.budget;
+        let thrash = sig.evicting && back >= s.thrash;
+        if over || thrash {
+            self.shed_looks = self.shed_looks.saturating_add(1);
+        } else {
+            self.shed_looks = 0;
+        }
+        let near = sig.used.saturating_add(s.hold_margin) >= sig.budget;
+        let held = near || cut || back > 0 || over || thrash || (s.yield_to_eviction && sig.evicting);
+        if held {
+            self.hold_until = now_ms.saturating_add(s.hold_ms);
+        }
+        self.now = if self.shed_looks >= SHED_LOOKS {
+            Pressure::Shed
+        } else if held || now_ms < self.hold_until {
+            Pressure::Hold
+        } else {
+            Pressure::Calm
+        };
+        self.now
+    }
+}
+
+/// A copy [`pick`] may let go: its key, bytes, and how long since it was last asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Candidate<K> {
+    pub key: K,
+    pub bytes: u64,
+    pub idle_ms: u64,
+}
+
+/// Of `candidates` (copies nothing holds now), the keys to let go: those idle `idle_ms` or longer,
+/// the longest idle first, while their bytes stay within `room` (each must fit: one that does not
+/// is passed over for smaller ones behind it). For turned-down copies `room` is [`room`] capped by
+/// `retry_bytes`; for demotion it is `demote_bytes`.
+pub(crate) fn pick<K: Copy>(mut candidates: Vec<Candidate<K>>, idle_ms: u64, room: u64) -> Vec<K> {
+    candidates.retain(|c| c.idle_ms >= idle_ms && c.bytes > 0);
+    candidates.sort_by(|a, b| b.idle_ms.cmp(&a.idle_ms).then(b.bytes.cmp(&a.bytes)));
+    let mut left = room;
+    let mut out = Vec::new();
+    for c in candidates {
+        if c.bytes <= left {
+            left -= c.bytes;
+            out.push(c.key);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GB: u64 = 1 << 30;
+
+    fn env(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        move |name: &str| -> Option<String> { pairs.iter().find(|pair| pair.0 == name).map(|pair| pair.1.to_owned()) }
+    }
+
+    /// The owner's gameplay on the RTX 5070 Ti: budget 13,552 MB, 11,434 MB in use; the texture
+    /// queue's line is the budget less 768 MiB; the targets' room is given up once they settle.
+    fn gameplay() -> Card {
+        let budget = 13_552 * MIB;
+        Card { budget, used: 11_434 * MIB, room_line: budget - 768 * MIB, targets_kept: 0, copies: 1_035 * MIB }
+    }
+
+    #[test]
+    fn off_unless_asked_for() {
+        assert_eq!(settings_from(env(&[])), None);
+        assert_eq!(settings_from(env(&[("VICTORY_CARD_BUFFERS_ADAPTIVE", "0")])), None);
+        assert_eq!(settings_from(env(&[("VICTORY_CARD_BUFFERS_ADAPTIVE", "1")])), Some(Settings::default()));
+        assert_eq!(settings_from(env(&[("VICTORY_CARD_BUFFERS_ADAPTIVE", " 1 ")])), Some(Settings::default()));
+    }
+
+    #[test]
+    fn helpers_are_read_and_bounded() {
+        let s = settings_from(env(&[
+            ("VICTORY_CARD_BUFFERS_ADAPTIVE", "1"),
+            ("VICTORY_CARD_BUFFERS_ADAPTIVE_MARGIN_MB", "512"),
+            ("VICTORY_CARD_BUFFERS_ADAPTIVE_MOST_MB", "4096"),
+            ("VICTORY_CARD_BUFFERS_ADAPTIVE_HOLD_MB", "99999"),
+            ("VICTORY_CARD_BUFFERS_ADAPTIVE_THRASH", "0"),
+            ("VICTORY_CARD_BUFFERS_ADAPTIVE_YIELD", "1"),
+            ("VICTORY_CARD_BUFFERS_ADAPTIVE_RETRY_MB", "0"),
+            ("VICTORY_CARD_BUFFERS_ADAPTIVE_DEMOTE_MB", "128"),
+            ("VICTORY_CARD_BUFFERS_ADAPTIVE_RETRY_IDLE_MS", "junk"),
+        ]))
+        .unwrap();
+        assert_eq!(s.margin, 512 * MIB);
+        assert_eq!(s.most, Some(4096 * MIB));
+        assert_eq!(s.hold_margin, 4096 * MIB);
+        assert_eq!(s.thrash, 1);
+        assert!(s.yield_to_eviction);
+        assert_eq!(s.retry_bytes, 0);
+        assert_eq!(s.demote_bytes, 128 * MIB);
+        assert_eq!(s.retry_idle_ms, Settings::default().retry_idle_ms);
+    }
+
+    #[test]
+    fn the_line_is_the_texture_line_less_targets_and_margin() {
+        let s = Settings::default();
+        let c = gameplay();
+        assert_eq!(line(&s, &c), (13_552 - 768 - 256) * MIB);
+        let loading = Card { targets_kept: 3 * GB, ..c };
+        assert_eq!(line(&s, &loading), (13_552 - 768 - 256 - 3072) * MIB);
+        // Never below zero.
+        let tiny = Card { room_line: 100 * MIB, ..c };
+        assert_eq!(line(&s, &tiny), 0);
+    }
+
+    #[test]
+    fn gameplay_has_room_the_fixed_cap_did_not_give() {
+        let s = Settings::default();
+        let c = gameplay();
+        // 13,552 - 768 - 256 - 11,434 = 1,094 MB of room now.
+        assert_eq!(room(&s, &c, Pressure::Calm), 1_094 * MIB);
+        assert_eq!(admit(&s, Some(&c), Pressure::Calm, 64 * MIB), Verdict::Admit);
+        assert_eq!(admit(&s, Some(&c), Pressure::Calm, 1_094 * MIB), Verdict::Admit);
+        assert_eq!(admit(&s, Some(&c), Pressure::Calm, 1_095 * MIB), Verdict::Budget);
+    }
+
+    #[test]
+    fn pressure_admits_nothing() {
+        let s = Settings::default();
+        let c = gameplay();
+        assert_eq!(admit(&s, Some(&c), Pressure::Hold, MIB), Verdict::Pressure);
+        assert_eq!(admit(&s, Some(&c), Pressure::Shed, MIB), Verdict::Pressure);
+        assert_eq!(room(&s, &c, Pressure::Hold), 0);
+    }
+
+    #[test]
+    fn the_ceiling_counts_device_local_copies_only() {
+        let s = Settings::default();
+        // Half of 13,552 MB is 6,776 MB.
+        let full = Card { copies: 6_776 * MIB - MIB, used: 0, ..gameplay() };
+        assert_eq!(admit(&s, Some(&full), Pressure::Calm, MIB), Verdict::Admit);
+        assert_eq!(admit(&s, Some(&full), Pressure::Calm, 2 * MIB), Verdict::Cap);
+        let set = Settings { most: Some(2048 * MIB), ..s };
+        let c = Card { copies: 2000 * MIB, ..gameplay() };
+        assert_eq!(admit(&set, Some(&c), Pressure::Calm, 48 * MIB), Verdict::Admit);
+        assert_eq!(admit(&set, Some(&c), Pressure::Calm, 49 * MIB), Verdict::Cap);
+        assert_eq!(room(&set, &c, Pressure::Calm), 48 * MIB);
+    }
+
+    #[test]
+    fn without_the_cards_numbers_nothing_is_admitted() {
+        assert_eq!(admit(&Settings::default(), None, Pressure::Calm, MIB), Verdict::Cap);
+    }
+
+    #[test]
+    fn world_load_keeps_the_targets_room() {
+        // At the burst the queue keeps 3 GiB for targets: a copy that fits only in that room waits.
+        let s = Settings::default();
+        let c = Card { used: 9_000 * MIB, targets_kept: 3 * GB, ..gameplay() };
+        // line = 13,552 - 768 - 3,072 - 256 = 9,456 MB.
+        assert_eq!(admit(&s, Some(&c), Pressure::Calm, 456 * MIB), Verdict::Admit);
+        assert_eq!(admit(&s, Some(&c), Pressure::Calm, 457 * MIB), Verdict::Budget);
+    }
+
+    fn sig(budget_mb: u64, used_mb: u64, evicting: bool, back: u64) -> Signals {
+        Signals { budget: budget_mb * MIB, used: used_mb * MIB, evicting, back_too_soon: back }
+    }
+
+    #[test]
+    fn calm_until_near_the_budget() {
+        let s = Settings::default();
+        let mut g = Gauge::default();
+        assert_eq!(g.look(&s, &sig(13_552, 11_434, false, 0), 0), Pressure::Calm);
+        // Eviction alone holds nothing by default: idle textures give way.
+        assert_eq!(g.look(&s, &sig(13_552, 11_900, true, 0), 1_000), Pressure::Calm);
+        // Within 256 MiB of the budget: hold, and for 10 s after.
+        assert_eq!(g.look(&s, &sig(13_552, 13_300, false, 0), 2_000), Pressure::Hold);
+        assert_eq!(g.look(&s, &sig(13_552, 12_000, false, 0), 5_000), Pressure::Hold);
+        assert_eq!(g.look(&s, &sig(13_552, 12_000, false, 0), 11_999), Pressure::Hold);
+        assert_eq!(g.look(&s, &sig(13_552, 12_000, false, 0), 12_000), Pressure::Calm);
+    }
+
+    #[test]
+    fn yielding_to_eviction_holds_while_it_runs() {
+        let s = Settings { yield_to_eviction: true, ..Settings::default() };
+        let mut g = Gauge::default();
+        assert_eq!(g.look(&s, &sig(13_552, 11_900, true, 0), 0), Pressure::Hold);
+    }
+
+    #[test]
+    fn a_budget_cut_holds() {
+        let s = Settings::default();
+        let mut g = Gauge::default();
+        assert_eq!(g.look(&s, &sig(15_229, 3_000, false, 0), 0), Pressure::Calm);
+        // The world's first frame: the system cut the budget from 15,229 to 13,389 MB.
+        assert_eq!(g.look(&s, &sig(13_389, 10_429, false, 0), 1_000), Pressure::Hold);
+        assert_eq!(g.look(&s, &sig(13_389, 10_429, false, 0), 11_000), Pressure::Calm);
+        // A smaller wobble is not a cut.
+        assert_eq!(g.look(&s, &sig(13_200, 10_429, false, 0), 12_000), Pressure::Calm);
+    }
+
+    #[test]
+    fn textures_back_too_soon_hold_then_shed() {
+        let s = Settings::default();
+        let mut g = Gauge::default();
+        // Counts from before the first look are not new.
+        assert_eq!(g.look(&s, &sig(13_552, 11_000, true, 500), 0), Pressure::Calm);
+        // One back too soon: hold.
+        assert_eq!(g.look(&s, &sig(13_552, 11_000, true, 501), 1_000), Pressure::Hold);
+        // Eight or more a look while evicting, twice in a row: shed.
+        assert_eq!(g.look(&s, &sig(13_552, 11_000, true, 509), 2_000), Pressure::Hold);
+        assert_eq!(g.look(&s, &sig(13_552, 11_000, true, 517), 3_000), Pressure::Shed);
+        // A quiet look ends the shedding; the hold lasts its time.
+        assert_eq!(g.look(&s, &sig(13_552, 11_000, true, 517), 4_000), Pressure::Hold);
+        assert_eq!(g.look(&s, &sig(13_552, 11_000, false, 517), 13_000), Pressure::Calm);
+    }
+
+    #[test]
+    fn over_the_budget_sheds() {
+        let s = Settings::default();
+        let mut g = Gauge::default();
+        assert_eq!(g.look(&s, &sig(13_552, 13_600, false, 0), 0), Pressure::Hold);
+        assert_eq!(g.look(&s, &sig(13_552, 13_600, false, 0), 1_000), Pressure::Shed);
+    }
+
+    #[test]
+    fn pressure_survives_its_byte() {
+        for p in [Pressure::Calm, Pressure::Hold, Pressure::Shed] {
+            assert_eq!(Pressure::from_u8(p.as_u8()), p);
+        }
+        assert_eq!(Pressure::from_u8(9), Pressure::Calm);
+    }
+
+    #[test]
+    fn pick_takes_the_longest_idle_that_fit() {
+        let c = |key, mb, idle_ms| Candidate { key, bytes: mb * MIB, idle_ms };
+        let cands = vec![c(1, 100, 5_000), c(2, 300, 60_000), c(3, 50, 1_000), c(4, 200, 9_000), c(5, 0, 99_000)];
+        // 3 is not idle long enough; 5 has no bytes.
+        assert_eq!(pick(cands.clone(), 2_000, 1 << 40), vec![2, 4, 1]);
+        // 2 (300) fits, 4 (200) does not fit the 100 left, 1 (100) does.
+        assert_eq!(pick(cands.clone(), 2_000, 400 * MIB), vec![2, 1]);
+        assert!(pick(cands.clone(), 2_000, 0).is_empty());
+        assert!(pick(Vec::<Candidate<u8>>::new(), 0, 1 << 40).is_empty());
+    }
+}

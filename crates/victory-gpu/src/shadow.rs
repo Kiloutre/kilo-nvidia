@@ -525,6 +525,65 @@ fn card_limits() -> (u64, u64) {
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Of [`CARD_BYTES`]' first number, the title buffers' copies whose card side is in the card's
+/// own memory: not the system-memory second sides [`card_all`] gives the copies it turned down,
+/// which [`CARD_BYTES`] counts too (so that with `VICTORY_CARD_ALL=1` the fixed cap fills with
+/// copies that are not on the card). Counted when the copy is made ([`lookup_buffer`]) and let
+/// go (`Drop for Shadow`); weighed by [`adaptive`]'s ceiling.
+static CARD_VRAM_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Card copies admitted by the card's room instead of the fixed cap
+/// (`VICTORY_CARD_BUFFERS_ADAPTIVE=1`; off by default, read at launch): [`crate::cardadmit`].
+fn adaptive() -> Option<&'static crate::cardadmit::Settings> {
+    static SETTINGS: std::sync::OnceLock<Option<crate::cardadmit::Settings>> = std::sync::OnceLock::new();
+    SETTINGS
+        .get_or_init(|| {
+            let settings = crate::cardadmit::settings_from(|name| std::env::var(name).ok());
+            if let Some(s) = &settings {
+                tracing::info!(
+                    margin_mb = s.margin >> 20,
+                    most_mb = s.most.map(|b| b >> 20),
+                    hold_mb = s.hold_margin >> 20,
+                    hold_ms = s.hold_ms,
+                    yield_to_eviction = s.yield_to_eviction,
+                    thrash = s.thrash,
+                    retry_mb = s.retry_bytes >> 20,
+                    retry_idle_ms = s.retry_idle_ms,
+                    demote_mb = s.demote_bytes >> 20,
+                    "card copies admitted by the card's room (VICTORY_CARD_BUFFERS_ADAPTIVE=1) instead of the fixed cap"
+                );
+            }
+            settings
+        })
+        .as_ref()
+}
+
+/// How the card stands for [`adaptive`] admissions ([`crate::cardadmit::Pressure`] as a byte),
+/// set by [`card_reask`]'s look once a second.
+static ADAPTIVE_PRESSURE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The card's numbers [`crate::cardadmit::admit`] weighs a copy against: `None` without them.
+fn adaptive_card(memory: Option<[u64; 4]>) -> Option<crate::cardadmit::Card> {
+    let [budget, used, ..] = memory?;
+    Some(crate::cardadmit::Card {
+        budget,
+        used,
+        room_line: crate::resource::room_line(budget),
+        targets_kept: crate::resource::targets_room_kept(memory),
+        copies: CARD_VRAM_BYTES.load(Ordering::Relaxed),
+    })
+}
+
+/// [`crate::cardadmit::admit`] for a copy of `size` bytes, with the card's numbers now.
+fn adaptive_verdict(settings: &crate::cardadmit::Settings, memory: Option<[u64; 4]>, size: u64) -> crate::cardadmit::Verdict {
+    let pressure = crate::cardadmit::Pressure::from_u8(ADAPTIVE_PRESSURE.load(Ordering::Relaxed));
+    crate::cardadmit::admit(settings, adaptive_card(memory).as_ref(), pressure, size)
+}
+
+/// Since the start, copies [`adaptive`] turned down: for want of room under its line, at its
+/// ceiling, and under pressure; counts then bytes.
+static ADAPTIVE_REFUSED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
 /// Whether the texture queue leaves room on the card for the card copies
 /// of title buffers that are not made yet
 /// (`VICTORY_CARD_ROOM_FOR_BUFFERS=1`; off by default).
@@ -706,6 +765,14 @@ fn card_admission(size: u64) -> Result<(), crate::residency::Fallback> {
     if !host.card_ready() {
         return Err(Fallback::HostUnavailable);
     }
+    if let Some(settings) = adaptive() {
+        use crate::cardadmit::Verdict;
+        return match adaptive_verdict(settings, host.video_memory(), size) {
+            Verdict::Admit => Ok(()),
+            Verdict::Budget | Verdict::Pressure => Err(Fallback::Budget),
+            Verdict::Cap => Err(Fallback::Cap),
+        };
+    }
     let hundredths = if card_room_kept_on() { 97 } else { 80 };
     if let Some([budget, used, ..]) = host.video_memory()
         && used + size > budget / 100 * hundredths
@@ -732,6 +799,51 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     crate::ahead::want_card();
+    // With `VICTORY_CARD_BUFFERS_ADAPTIVE=1`: the card's room decides, not the fixed cap
+    // (`crate::cardadmit`). The copies' bytes are still counted in `CARD_BYTES` for the lines
+    // that report them, with no cap there.
+    if let Some(settings) = adaptive() {
+        use crate::cardadmit::Verdict;
+        let memory = host.video_memory();
+        let verdict = adaptive_verdict(settings, memory, size);
+        if verdict != Verdict::Admit {
+            let i = match verdict {
+                Verdict::Budget => 0,
+                Verdict::Cap => 1,
+                _ => 2,
+            };
+            let n = ADAPTIVE_REFUSED[i].fetch_add(1, Ordering::Relaxed) + 1;
+            ADAPTIVE_REFUSED[3 + i].fetch_add(size, Ordering::Relaxed);
+            // Turned down, its room is not kept for it any more (as below).
+            CARD_REFUSED[0].fetch_add(1, Ordering::Relaxed);
+            CARD_REFUSED[1].fetch_add(size, Ordering::Relaxed);
+            if n <= 32 || n.is_multiple_of(64) {
+                let card = adaptive_card(memory);
+                tracing::info!(
+                    "no card copy for a title buffer of {} KiB ({:?}, VICTORY_CARD_BUFFERS_ADAPTIVE): the card has {} MB in use of a budget of {} MB, \
+                     copies are made up to {} MB; device-local copies hold {} MB of at most {} MB; pressure {}; {} turned down so far for this reason, frame {}",
+                    size >> 10,
+                    verdict,
+                    card.map_or(0, |c| c.used >> 20),
+                    card.map_or(0, |c| c.budget >> 20),
+                    card.map_or(0, |c| crate::cardadmit::line(settings, &c) >> 20),
+                    CARD_VRAM_BYTES.load(Ordering::Relaxed) >> 20,
+                    card.map_or(0, |c| crate::cardadmit::most(settings, c.budget) >> 20),
+                    crate::cardadmit::Pressure::from_u8(ADAPTIVE_PRESSURE.load(Ordering::Relaxed)).name(),
+                    n,
+                    crate::frame::current()
+                );
+            }
+            return None;
+        }
+        CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
+        let ahead = if size == crate::ahead::SIZE { crate::ahead::card() } else { None };
+        let buffer = ahead.or_else(|| host.uav_buffer(size));
+        if buffer.is_none() {
+            CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        }
+        return buffer;
+    }
     // Only while the card has room: with this copy on it, a fifth of the
     // budget the system gives us must still be free. Copies are made when
     // the world loads, before the textures fill the card; the texture
@@ -5257,6 +5369,12 @@ impl Drop for Shadow {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
+                if !window && self.fallback.0 == 0 {
+                    // A title buffer's copy whose card side is device-local (`lookup_buffer`).
+                    // (Saturating: the tests' copies are made without counting.)
+                    let size = card.size;
+                    let _ = CARD_VRAM_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(size)));
+                }
             }
             if card.before.get_mut().is_some() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
@@ -9329,6 +9447,9 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
         if crate::residency::class_of(&shadow.buffer) != crate::residency::HeapClass::DeviceLocal {
             shadow.fallback = (size, admission.err().unwrap_or(crate::residency::Fallback::AllocationFailed));
             crate::residency::fallback_add(shadow.fallback.0, shadow.fallback.1);
+        } else if shadow.card.is_some() {
+            // Let go in `Drop for Shadow` under the same test.
+            CARD_VRAM_BYTES.fetch_add(size, Ordering::Relaxed);
         }
         let shadow = Arc::new(shadow);
         if shadow.card.is_some() {

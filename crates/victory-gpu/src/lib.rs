@@ -41,6 +41,7 @@ mod ambient;
 mod mirror;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
+mod cardadmit;
 #[cfg(windows)]
 mod cardmeter;
 #[cfg(windows)]
