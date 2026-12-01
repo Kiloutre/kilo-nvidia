@@ -6,7 +6,7 @@
 //! callbacks, then a DLL's `DllMain`.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -258,6 +258,8 @@ unsafe extern "system" fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void)
     if EXITING.load(Ordering::SeqCst) {
         return; // our exit watchdog, or threads ending with the process
     }
+    // Timed from here, the image list's lock included (stall study).
+    let _timed = Timed::begin(reason);
     // A snapshot: title code may map and attach another DLL from here.
     let notify: Vec<_> = images()
         .iter()
@@ -284,6 +286,108 @@ unsafe extern "system" fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void)
     }
     if let Some(saved) = saved {
         saved.restore();
+    }
+}
+
+/// Thread notices timed for the stall sampler (stall study, 2026-12-01).
+/// Every thread's start and end runs the title images' `DLL_THREAD_ATTACH`/
+/// `DLL_THREAD_DETACH` here, under the loader lock, so one slow notice holds
+/// up every other thread that starts, ends or loads a DLL. The two 7 s parks
+/// of the stalls report began 60–80 ms after the procmem walk ended, about
+/// when its thread ends. Lock free and allocation free: the slots are read by
+/// the sampler while the process may be parked.
+const NOTICE_SLOTS: usize = 16;
+/// Notices in progress: `thread id << 8 | reason` (0: free) and the start, in
+/// ms since the Unix epoch.
+static IN_NOTICE: [[AtomicU64; 2]; NOTICE_SLOTS] = [const { [AtomicU64::new(0), AtomicU64::new(0)] }; NOTICE_SLOTS];
+/// All notices timed, those over `SLOW_NOTICE_MS`, the longest (ms) and the
+/// longest's `thread id << 8 | reason` and end (ms since the epoch).
+static NOTICE_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+const SLOW_NOTICE_MS: u64 = 50;
+
+fn epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// One notice being timed; its slot is let go and its length counted on drop.
+struct Timed {
+    slot: Option<usize>,
+    key: u64,
+    began: u64,
+}
+
+impl Timed {
+    fn begin(reason: u32) -> Timed {
+        // SAFETY: no arguments.
+        let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        let key = (u64::from(id) << 8) | u64::from(reason);
+        let began = epoch_ms();
+        let slot = IN_NOTICE.iter().position(|s| {
+            s[0].compare_exchange(0, key, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+        });
+        if let Some(i) = slot {
+            IN_NOTICE[i][1].store(began, Ordering::Release);
+        }
+        Timed { slot, key, began }
+    }
+}
+
+impl Drop for Timed {
+    fn drop(&mut self) {
+        let ended = epoch_ms();
+        let ms = ended.saturating_sub(self.began);
+        if let Some(i) = self.slot {
+            IN_NOTICE[i][1].store(0, Ordering::Release);
+            IN_NOTICE[i][0].store(0, Ordering::Release);
+        }
+        NOTICE_STATS[0].fetch_add(1, Ordering::Relaxed);
+        if ms > SLOW_NOTICE_MS {
+            NOTICE_STATS[1].fetch_add(1, Ordering::Relaxed);
+        }
+        if NOTICE_STATS[2].fetch_max(ms, Ordering::Relaxed) < ms {
+            NOTICE_STATS[3].store(self.key, Ordering::Relaxed);
+            NOTICE_STATS[4].store(ended, Ordering::Relaxed);
+        }
+    }
+}
+
+/// What the title's thread notices have cost so far, and which are running.
+pub(crate) struct Notices {
+    pub(crate) count: u64,
+    pub(crate) slow: u64,
+    pub(crate) longest_ms: u64,
+    /// The longest's thread, whether it was an end (detach), and its end
+    /// (ms since the epoch).
+    pub(crate) longest: (u32, bool, u64),
+    /// In progress now: thread, an end (detach), started (ms since the epoch).
+    pub(crate) now: Vec<(u32, bool, u64)>,
+}
+
+pub(crate) const SLOW_NOTICE: u64 = SLOW_NOTICE_MS;
+
+/// Read by the stall sampler (it allocates: never called from a notice).
+pub(crate) fn notices() -> Notices {
+    let split = |key: u64| ((key >> 8) as u32, (key & 0xff) as u32 == DLL_THREAD_DETACH);
+    let now = IN_NOTICE
+        .iter()
+        .filter_map(|s| {
+            let key = s[0].load(Ordering::Acquire);
+            let began = s[1].load(Ordering::Acquire);
+            (key != 0 && began != 0).then(|| {
+                let (id, end) = split(key);
+                (id, end, began)
+            })
+        })
+        .collect();
+    let (id, end) = split(NOTICE_STATS[3].load(Ordering::Relaxed));
+    Notices {
+        count: NOTICE_STATS[0].load(Ordering::Relaxed),
+        slow: NOTICE_STATS[1].load(Ordering::Relaxed),
+        longest_ms: NOTICE_STATS[2].load(Ordering::Relaxed),
+        longest: (id, end, NOTICE_STATS[4].load(Ordering::Relaxed)),
+        now,
     }
 }
 
@@ -449,5 +553,22 @@ mod tests {
             out.status.success() && text.contains("ENDED KEPT"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn thread_notices_are_timed_and_listed_while_they_run() {
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        // SAFETY: no arguments.
+        let id = unsafe { GetCurrentThreadId() };
+        let before = super::notices().count;
+        let timed = super::Timed::begin(super::DLL_THREAD_DETACH);
+        std::thread::sleep(Duration::from_millis(60));
+        let running = super::notices();
+        assert!(running.now.iter().any(|&(t, end, began)| t == id && end && began > 0), "{:?}", running.now);
+        drop(timed);
+        let after = super::notices();
+        assert!(after.count > before);
+        assert!(!after.now.iter().any(|&(t, _, _)| t == id), "the slot is let go");
+        assert!(after.slow >= 1 && after.longest_ms >= 60, "{} {}", after.slow, after.longest_ms);
     }
 }

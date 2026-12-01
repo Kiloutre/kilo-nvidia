@@ -265,6 +265,9 @@ impl Watch {
         // States first: nothing suspended, nothing waited for.
         let hard = self.take_states();
         let before = Counters { hard, ..counters() };
+        // Title thread notices running now (lock-free slots, read before any
+        // thread is stopped).
+        let notices = crate::threads::notices();
         // What the helpers still out brought since the last pass.
         self.takers.drain(Duration::ZERO);
         let mut ids = other_threads();
@@ -299,7 +302,11 @@ impl Watch {
             unsafe { CloseHandle(thread) };
         }
         let late = std::mem::take(&mut self.takers.late);
-        let text = self.describe(stall, &seen, wall, walked, before, after, &late);
+        let mut text = self.describe(stall, &seen, wall, walked, before, after, &late);
+        // After the "process:" line (the header and it are the first two lines).
+        // (`describe` starts with an empty line.)
+        let at = text.match_indices('\n').nth(2).map_or(text.len(), |(i, _)| i + 1);
+        text.insert_str(at, &notices_text(&notices, wall));
         let _ = self.file.write_all(text.as_bytes());
         let _ = self.file.flush();
         stall.next = Instant::now() + self.settings.every;
@@ -452,6 +459,8 @@ impl Watch {
             stall.samples
         );
         self.write_late(&mut stall, &late, &mut out);
+        let notices = crate::threads::notices();
+        out.push_str(&notices_text(&notices, SystemTime::now()));
         if self.symbols && !stall.addresses.is_empty() {
             let began = Instant::now();
             match names() {
@@ -475,6 +484,8 @@ impl Watch {
             since = %utc(stall.since_wall),
             still_ms = still.as_millis() as u64,
             samples = stall.samples,
+            longest_thread_notice_ms = notices.longest_ms,
+            thread_notices_over_50ms = notices.slow,
             "stall sampler: no frame was presented for this long; every thread's stack is in the stalls file"
         );
     }
@@ -859,6 +870,48 @@ fn counters() -> Counters {
     }
 }
 
+/// One line on the title's thread notices (`DLL_THREAD_ATTACH`/`DETACH`,
+/// run under the loader lock at every thread's start and end): so far, the
+/// longest, and those running at `now`.
+fn notices_text(n: &crate::threads::Notices, now: SystemTime) -> String {
+    let at = |ms: u64| UNIX_EPOCH + Duration::from_millis(ms);
+    let what = |end: bool| if end { "end" } else { "start" };
+    let longest = if n.count == 0 {
+        String::new()
+    } else {
+        format!(
+            ", longest {} ms (thread {}'s {}, done at {})",
+            n.longest_ms,
+            n.longest.0,
+            what(n.longest.1),
+            utc(at(n.longest.2))
+        )
+    };
+    let running = if n.now.is_empty() {
+        "none".to_owned()
+    } else {
+        n.now
+            .iter()
+            .map(|&(id, end, began)| {
+                format!(
+                    "thread {id}'s {} for {} ms (since {})",
+                    what(end),
+                    now.duration_since(at(began)).map_or(0, |d| d.as_millis()),
+                    utc(at(began))
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!(
+        "title thread notices (a thread's start or end, under the loader lock): {} so far, {} over {} ms{longest}; \
+         running now: {running}\n",
+        n.count,
+        n.slow,
+        crate::threads::SLOW_NOTICE,
+    )
+}
+
 /// `hh:mm:ss.mmm` of a time, UTC (the play log's clock).
 fn utc(at: SystemTime) -> String {
     let ms = at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
@@ -1138,6 +1191,8 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("=== stall 1 sample 1:"), "{text}");
         assert!(text.contains("=== stall 1 sample 2:"), "{text}");
+        assert!(text.contains("title thread notices (a thread's start or end, under the loader lock):"), "{text}");
+        assert!(text.lines().nth(3).is_some_and(|l| l.starts_with("title thread notices")), "after the process line: {text}");
         assert!(text.contains("\"parked-for-the-test\""), "{text}");
         assert!(text.contains("the same stack as the last sample"), "{text}");
         assert!(text.contains("\"parked-for-the-test\" start") && text.contains("Waiting ("), "states are written: {text}");
