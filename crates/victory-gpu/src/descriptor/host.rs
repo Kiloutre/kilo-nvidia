@@ -16,6 +16,25 @@ use super::slots::DynamicSlots;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
+/// A resource's interface pointer, as [`HostHeap::kept_raw`] holds it.
+fn raw_of(resource: &ID3D12Resource) -> usize {
+    windows::core::Interface::as_raw(resource) as usize
+}
+
+/// Whether a slot that holds the resource it is given already is seen to
+/// without its lock ([`HostHeap::keeps`]; `VICTORY_KEPT_SEEN=1`, off by
+/// default; live).
+///
+/// Port of DoubleGhosty/cool_fox@4bf0ab9: every draw's table slot made from
+/// a view the list made before ([`HostHeap::keep_ref`]) took the slot's lock
+/// and found it held the resource already: two atomic writes to lines the
+/// title's recording threads share (`keep` of a clone: four), reported there
+/// as 0.2 of a core of theirs while driving through the city.
+fn kept_seen() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::live_once!("VICTORY_KEPT_SEEN", ON, |live| crate::live::var_os(&live, "VICTORY_KEPT_SEEN").is_some_and(|v| v == "1"))
+}
+
 /// The stride words occupy the start of the upload buffer. The aligned tail
 /// is bound as its own root SRV when a shader reads guest view addresses.
 pub(crate) const VIEW_ADDRESSES_OFFSET: u64 = victory_shader::emit::SLOT_STRIDES_COUNT as u64 * 4;
@@ -215,6 +234,9 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    /// What each slot of `kept` holds (its interface pointer; 0: nothing),
+    /// written under the slot's lock and read without it ([`kept_seen`]).
+    kept_raw: Box<[std::sync::atomic::AtomicUsize]>,
     /// Two-level 64-bit bitmap allocator for dynamic slots (taken by lists
     /// not yet reset), with its next-fit cursor and `too_long` watermark.
     next: Mutex<DynamicSlots>,
@@ -3444,6 +3466,7 @@ impl HostHeap {
             away: Mutex::default(),
             gone_slots: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            kept_raw: (0..count + extra).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
             next: Mutex::new(DynamicSlots::new(extra)),
             free: std::sync::atomic::AtomicU32::new(extra),
             strides,
@@ -4122,7 +4145,7 @@ impl HostHeap {
             return false;
         }
         let _made = self.made.lock(index);
-        self.made.get(index) == Some(key) && self.kept_in(index).is_some()
+        self.made.get(index) == Some(key) && if kept_seen() { !self.keeps(index, None) } else { self.kept_in(index).is_some() }
     }
 
     /// Levels on demand (`crate::tiles`): makes again the host slots of the
@@ -5380,7 +5403,11 @@ impl HostHeap {
         for slot in at..at.saturating_add(n).min(self.dynamic) {
             if slots.is_taken(slot) == Some(true)
                 && let Some(kept) = self.kept.get((self.count + slot) as usize)
-                && let Some(resource) = kept.lock().unwrap_or_else(|e| e.into_inner()).take()
+                && let Some(resource) = {
+                    let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
+                    self.kept_raw[(self.count + slot) as usize].store(0, std::sync::atomic::Ordering::Relaxed);
+                    kept.take()
+                }
             {
                 retired.push(resource);
             }
@@ -5552,16 +5579,19 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        if kept_seen() && self.keeps(index, resource.as_ref()) {
+            return;
+        }
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
         let old = {
-            use windows::core::Interface;
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
             // The same again: nothing to retire.
-            if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
+            if slot.as_ref().map(raw_of) == resource.as_ref().map(raw_of) {
                 return;
             }
+            self.kept_raw[index as usize].store(resource.as_ref().map_or(0, raw_of), std::sync::atomic::Ordering::Relaxed);
             std::mem::replace(&mut *slot, resource)
         };
         // A running submission may still read the old resource through
@@ -5574,16 +5604,19 @@ impl HostHeap {
     /// As [`HostHeap::keep`], borrowing `resource` so a slot that already
     /// holds the same COM object returns without cloning (`AddRef`/`Release`).
     fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
+        if kept_seen() && self.keeps(index, resource) {
+            return;
+        }
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
         let old = {
-            use windows::core::Interface;
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
             // The same again: nothing to clone or retire.
-            if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
+            if slot.as_ref().map(raw_of) == resource.map(raw_of) {
                 return;
             }
+            self.kept_raw[index as usize].store(resource.map_or(0, raw_of), std::sync::atomic::Ordering::Relaxed);
             std::mem::replace(&mut *slot, resource.cloned())
         };
         // A running submission may still read the old resource through
@@ -5591,6 +5624,16 @@ impl HostHeap {
         if let Some(old) = old {
             crate::host::retire_resource(old);
         }
+    }
+
+    /// Whether slot `index` holds `resource` already (or is no slot), seen
+    /// without its lock ([`HostHeap::kept_raw`]). A held resource stays
+    /// alive while the slot holds it, so its pointer is no other's while
+    /// seen; a writer racing this one is ordered after it, as by the lock.
+    fn keeps(&self, index: u32, resource: Option<&ID3D12Resource>) -> bool {
+        self.kept_raw
+            .get(index as usize)
+            .is_none_or(|seen| seen.load(std::sync::atomic::Ordering::Relaxed) == resource.map_or(0, raw_of))
     }
 
     /// What slot `index` views.
