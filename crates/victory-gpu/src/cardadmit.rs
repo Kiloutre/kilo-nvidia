@@ -14,7 +14,9 @@
 //! - [`admit`]: a copy goes to the card while the card's use with it stays under [`line`]. That
 //!   is the texture queue's own line (`resource::room_line`), less the room kept for render
 //!   targets (`resource::targets_room_kept`) and a margin. The fixed cap becomes a ceiling,
-//!   [`most`], that counts only device-local copies.
+//!   [`most`], that counts only device-local copies. What today's rule admits is still admitted
+//!   (the floor: 97 % of the budget and the fixed cap, counted on device-local copies only), so
+//!   the world-load burst, which today's rule lets into the room kept for targets, gets no less.
 //! - [`Gauge`]: under VRAM pressure (near or over the budget, or textures that slot eviction let
 //!   go coming back at once) admissions stop for a while ([`Pressure::Hold`]). A budget the
 //!   system cuts lowers [`line`] at once, as each admission reads the budget anew.
@@ -57,6 +59,9 @@ pub(crate) struct Settings {
     /// The most bytes of card copies let go per pass under [`Pressure::Shed`], to be made again in
     /// the PC's memory (`VICTORY_CARD_BUFFERS_ADAPTIVE_DEMOTE_MB`; 0, the default: none).
     pub demote_bytes: u64,
+    /// Whether what today's rule admits is admitted too ([`Card::floor_line`], [`Card::floor_most`];
+    /// `VICTORY_CARD_BUFFERS_ADAPTIVE_FLOOR=0`: the line alone).
+    pub floor: bool,
 }
 
 impl Default for Settings {
@@ -71,6 +76,7 @@ impl Default for Settings {
             retry_bytes: 256 * MIB,
             retry_idle_ms: 2_000,
             demote_bytes: 0,
+            floor: true,
         }
     }
 }
@@ -93,6 +99,7 @@ pub(crate) fn settings_from(get: impl Fn(&str) -> Option<String>) -> Option<Sett
         retry_bytes: num("VICTORY_CARD_BUFFERS_ADAPTIVE_RETRY_MB").map_or(d.retry_bytes, |mb| mb.min(4096) * MIB),
         retry_idle_ms: num("VICTORY_CARD_BUFFERS_ADAPTIVE_RETRY_IDLE_MS").map_or(d.retry_idle_ms, |ms| ms.min(600_000)),
         demote_bytes: num("VICTORY_CARD_BUFFERS_ADAPTIVE_DEMOTE_MB").map_or(d.demote_bytes, |mb| mb.min(4096) * MIB),
+        floor: get("VICTORY_CARD_BUFFERS_ADAPTIVE_FLOOR").is_none_or(|v| v.trim() != "0"),
     })
 }
 
@@ -109,6 +116,12 @@ pub(crate) struct Card {
     pub targets_kept: u64,
     /// Device-local card copies of title buffers alive now (not `CARD_ALL`'s system sides).
     pub copies: u64,
+    /// Today's rule, the floor ([`Settings::floor`]): the card's use with a copy may come up to
+    /// this (97 % of the budget, or 80 % with `VICTORY_CARD_ROOM_FOR_BUFFERS=0`)...
+    pub floor_line: u64,
+    /// ...while the device-local copies with it stay within this (`VICTORY_CARD_BUFFERS_MB`'s
+    /// cap, 2,048 MiB on a 16 GB card).
+    pub floor_most: u64,
 }
 
 /// The card's use, with a new copy, may come up to this ([`admit`]).
@@ -134,8 +147,9 @@ pub(crate) enum Verdict {
     Pressure,
 }
 
-/// Whether a copy of `size` bytes goes to the card. Without the card's numbers (`None`, e.g.
-/// no adapter), only the ceiling of the setting applies, or 512 MiB without one.
+/// Whether a copy of `size` bytes goes to the card: what the floor admits ([`floor_admits`]),
+/// and what fits under [`line`] and [`most`]. Nothing under pressure, nor without the card's
+/// numbers (`None`, e.g. no adapter).
 pub(crate) fn admit(s: &Settings, card: Option<&Card>, pressure: Pressure, size: u64) -> Verdict {
     if pressure != Pressure::Calm {
         return Verdict::Pressure;
@@ -143,6 +157,9 @@ pub(crate) fn admit(s: &Settings, card: Option<&Card>, pressure: Pressure, size:
     let Some(c) = card else {
         return Verdict::Cap;
     };
+    if floor_admits(s, c, size) {
+        return Verdict::Admit;
+    }
     if c.copies.saturating_add(size) > most(s, c.budget) {
         return Verdict::Cap;
     }
@@ -152,13 +169,22 @@ pub(crate) fn admit(s: &Settings, card: Option<&Card>, pressure: Pressure, size:
     Verdict::Admit
 }
 
-/// The room left for copies under [`line`] and [`most`] now, in bytes (0 under pressure): what
-/// turned-down copies may be let go for in one pass ([`pick`]).
+/// Whether today's rule admits a copy of `size` bytes ([`Settings::floor`]), its cap counted on
+/// device-local copies alone.
+pub(crate) fn floor_admits(s: &Settings, c: &Card, size: u64) -> bool {
+    s.floor && c.used.saturating_add(size) <= c.floor_line && c.copies.saturating_add(size) <= c.floor_most
+}
+
+/// The room left for copies now, in bytes (0 under pressure): under [`line`] and [`most`], or
+/// under the floor's line and cap if that is more. What turned-down copies may be let go for in
+/// one pass ([`pick`]).
 pub(crate) fn room(s: &Settings, c: &Card, pressure: Pressure) -> u64 {
     if pressure != Pressure::Calm {
         return 0;
     }
-    line(s, c).saturating_sub(c.used).min(most(s, c.budget).saturating_sub(c.copies))
+    let adaptive = line(s, c).saturating_sub(c.used).min(most(s, c.budget).saturating_sub(c.copies));
+    let floor = if s.floor { c.floor_line.saturating_sub(c.used).min(c.floor_most.saturating_sub(c.copies)) } else { 0 };
+    adaptive.max(floor)
 }
 
 /// How the card stands, as [`Gauge`] judges it.
@@ -311,7 +337,20 @@ mod tests {
     /// queue's line is the budget less 768 MiB; the targets' room is given up once they settle.
     fn gameplay() -> Card {
         let budget = 13_552 * MIB;
-        Card { budget, used: 11_434 * MIB, room_line: budget - 768 * MIB, targets_kept: 0, copies: 1_035 * MIB }
+        Card {
+            budget,
+            used: 11_434 * MIB,
+            room_line: budget - 768 * MIB,
+            targets_kept: 0,
+            copies: 1_035 * MIB,
+            floor_line: budget / 100 * 97,
+            floor_most: 2048 * MIB,
+        }
+    }
+
+    /// The line alone, without today's rule as a floor.
+    fn no_floor() -> Settings {
+        Settings { floor: false, ..Settings::default() }
     }
 
     #[test]
@@ -320,6 +359,8 @@ mod tests {
         assert_eq!(settings_from(env(&[("VICTORY_CARD_BUFFERS_ADAPTIVE", "0")])), None);
         assert_eq!(settings_from(env(&[("VICTORY_CARD_BUFFERS_ADAPTIVE", "1")])), Some(Settings::default()));
         assert_eq!(settings_from(env(&[("VICTORY_CARD_BUFFERS_ADAPTIVE", " 1 ")])), Some(Settings::default()));
+        let floorless = settings_from(env(&[("VICTORY_CARD_BUFFERS_ADAPTIVE", "1"), ("VICTORY_CARD_BUFFERS_ADAPTIVE_FLOOR", "0")]));
+        assert_eq!(floorless, Some(no_floor()));
     }
 
     #[test]
@@ -348,7 +389,7 @@ mod tests {
 
     #[test]
     fn the_line_is_the_texture_line_less_targets_and_margin() {
-        let s = Settings::default();
+        let s = no_floor();
         let c = gameplay();
         assert_eq!(line(&s, &c), (13_552 - 768 - 256) * MIB);
         let loading = Card { targets_kept: 3 * GB, ..c };
@@ -360,18 +401,43 @@ mod tests {
 
     #[test]
     fn gameplay_has_room_the_fixed_cap_did_not_give() {
-        let s = Settings::default();
+        let s = no_floor();
         let c = gameplay();
         // 13,552 - 768 - 256 - 11,434 = 1,094 MB of room now.
         assert_eq!(room(&s, &c, Pressure::Calm), 1_094 * MIB);
         assert_eq!(admit(&s, Some(&c), Pressure::Calm, 64 * MIB), Verdict::Admit);
         assert_eq!(admit(&s, Some(&c), Pressure::Calm, 1_094 * MIB), Verdict::Admit);
         assert_eq!(admit(&s, Some(&c), Pressure::Calm, 1_095 * MIB), Verdict::Budget);
+        // The floor: 97 % of 13,552 MB (13,142.x MB) less the use is more room, but its cap,
+        // 2,048 MB less the 1,035 MB of device-local copies, is 1,013 MB: the line's 1,094 stays.
+        let f = Settings::default();
+        assert_eq!(room(&f, &c, Pressure::Calm), 1_094 * MIB);
+        // With fewer copies on the card the floor gives more, up to its 97 % line.
+        let few = Card { copies: 0, ..c };
+        assert_eq!(room(&f, &few, Pressure::Calm), (few.floor_line - few.used).min(2048 * MIB));
+        assert_eq!(admit(&f, Some(&few), Pressure::Calm, 1_500 * MIB), Verdict::Admit);
+        assert_eq!(admit(&s, Some(&few), Pressure::Calm, 1_500 * MIB), Verdict::Budget);
+    }
+
+    #[test]
+    fn the_floor_admits_what_todays_rule_does_and_counts_card_copies_only() {
+        let s = Settings::default();
+        // Today: the cap counted CARD_ALL's system sides too (3,721 MB "in the card's memory"),
+        // so it was full with 1,035 MB on the card. Here only device-local copies count.
+        let c = gameplay();
+        assert!(floor_admits(&s, &c, 1_013 * MIB));
+        assert!(!floor_admits(&s, &c, 1_014 * MIB));
+        assert!(!floor_admits(&no_floor(), &c, MIB));
+        // Not past 97 % of the budget: 13,552 MiB / 100 * 97 is 13,145.4 MiB.
+        let high = Card { used: 13_100 * MIB, copies: 0, ..c };
+        assert!(floor_admits(&s, &high, 45 * MIB));
+        assert!(!floor_admits(&s, &high, 46 * MIB));
     }
 
     #[test]
     fn pressure_admits_nothing() {
         let s = Settings::default();
+        // (The floor too.)
         let c = gameplay();
         assert_eq!(admit(&s, Some(&c), Pressure::Hold, MIB), Verdict::Pressure);
         assert_eq!(admit(&s, Some(&c), Pressure::Shed, MIB), Verdict::Pressure);
@@ -380,7 +446,7 @@ mod tests {
 
     #[test]
     fn the_ceiling_counts_device_local_copies_only() {
-        let s = Settings::default();
+        let s = no_floor();
         // Half of 13,552 MB is 6,776 MB.
         let full = Card { copies: 6_776 * MIB - MIB, used: 0, ..gameplay() };
         assert_eq!(admit(&s, Some(&full), Pressure::Calm, MIB), Verdict::Admit);
@@ -398,13 +464,28 @@ mod tests {
     }
 
     #[test]
-    fn world_load_keeps_the_targets_room() {
-        // At the burst the queue keeps 3 GiB for targets: a copy that fits only in that room waits.
-        let s = Settings::default();
+    fn world_load_keeps_the_targets_room_beyond_the_floor() {
+        // At the burst the queue keeps 3 GiB for targets: past the floor, a copy that fits only in
+        // that room waits.
+        let s = no_floor();
         let c = Card { used: 9_000 * MIB, targets_kept: 3 * GB, ..gameplay() };
         // line = 13,552 - 768 - 3,072 - 256 = 9,456 MB.
         assert_eq!(admit(&s, Some(&c), Pressure::Calm, 456 * MIB), Verdict::Admit);
         assert_eq!(admit(&s, Some(&c), Pressure::Calm, 457 * MIB), Verdict::Budget);
+        // The owner's warm run at the burst: 10,429 MB in use of 13,389. The line alone admits
+        // nothing; the floor admits what today's rule does, up to its cap.
+        let burst = Card {
+            budget: 13_389 * MIB,
+            used: 10_429 * MIB,
+            room_line: (13_389 - 768) * MIB,
+            targets_kept: 3 * GB,
+            copies: 0,
+            floor_line: 13_389 * MIB / 100 * 97,
+            floor_most: 2048 * MIB,
+        };
+        assert_eq!(admit(&s, Some(&burst), Pressure::Calm, 4 * MIB), Verdict::Budget);
+        assert_eq!(admit(&Settings::default(), Some(&burst), Pressure::Calm, 4 * MIB), Verdict::Admit);
+        assert_eq!(room(&Settings::default(), &burst, Pressure::Calm), 2048 * MIB);
     }
 
     fn sig(budget_mb: u64, used_mb: u64, evicting: bool, back: u64) -> Signals {
@@ -440,7 +521,15 @@ mod tests {
         // The world's first frame: the system cut the budget from 15,229 to 13,389 MB, while
         // the copies are made. Admissions go on, under the lower line.
         assert_eq!(g.look(&s, &sig(13_389, 10_429, false, 0), 1_000), Pressure::Calm);
-        let before = Card { budget: 15_229 * MIB, used: 10_429 * MIB, room_line: (15_229 - 768) * MIB, targets_kept: 0, copies: 0 };
+        let before = Card {
+            budget: 15_229 * MIB,
+            used: 10_429 * MIB,
+            room_line: (15_229 - 768) * MIB,
+            targets_kept: 0,
+            copies: 0,
+            floor_line: 0,
+            floor_most: 0,
+        };
         let after = Card { budget: 13_389 * MIB, room_line: (13_389 - 768) * MIB, ..before };
         assert_eq!(line(&s, &before) - line(&s, &after), (15_229 - 13_389) * MIB);
         // A cut that leaves the use near the budget holds by that.

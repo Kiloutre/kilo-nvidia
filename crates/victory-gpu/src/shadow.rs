@@ -550,6 +550,7 @@ fn adaptive() -> Option<&'static crate::cardadmit::Settings> {
                     retry_mb = s.retry_bytes >> 20,
                     retry_idle_ms = s.retry_idle_ms,
                     demote_mb = s.demote_bytes >> 20,
+                    floor = s.floor,
                     "card copies admitted by the card's room (VICTORY_CARD_BUFFERS_ADAPTIVE=1) instead of the fixed cap"
                 );
             }
@@ -571,6 +572,9 @@ fn adaptive_card(memory: Option<[u64; 4]>) -> Option<crate::cardadmit::Card> {
         room_line: crate::resource::room_line(budget),
         targets_kept: crate::resource::targets_room_kept(memory),
         copies: CARD_VRAM_BYTES.load(Ordering::Relaxed),
+        // Today's rule (`card_room_for` below the switch), its cap on device-local copies alone.
+        floor_line: budget / 100 * if card_room_kept_on() { 97 } else { 80 },
+        floor_most: card_limits().1,
     })
 }
 
