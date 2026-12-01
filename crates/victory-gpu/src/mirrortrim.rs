@@ -16,7 +16,10 @@
 //! touched to find out). Above the budget it takes the coldest chunks out of
 //! the working set until the mirrors are under it again: those not found
 //! back in the working set since they were last taken out, longest first.
-//! A file's chunk is written to the file first (`FlushViewOfFile`, unless
+//! At most `VICTORY_MIRROR_TRIM_STEP_MB` (256 by default) is taken out a
+//! scan, so the first scans, which find gigabytes over the budget, spread
+//! the writes over many seconds instead of one burst beside the title's own
+//! streaming. A file's chunk is written to the file first (`FlushViewOfFile`, unless
 //! `VICTORY_MIRROR_TRIM_FLUSH=0`), so its pages leave as clean pages, which
 //! count as free memory at once (the standby list), not as modified pages
 //! waiting for the writer. Then `VirtualUnlock` on the unlocked range, the
@@ -52,6 +55,7 @@ pub(crate) fn budget() -> Option<u64> {
         tracing::info!(
             budget_mb = mb,
             period_ms = period_ms(),
+            step_mb = step() >> 20,
             flush = flush(),
             "CPU mirrors of two-sided copies: pages kept in the working set bounded (VICTORY_MIRROR_RESIDENT_MB)"
         );
@@ -64,6 +68,13 @@ fn period_ms() -> u64 {
     *MS.get_or_init(|| {
         std::env::var("VICTORY_MIRROR_TRIM_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(2000).max(250)
     })
+}
+
+fn step() -> u64 {
+    static MB: OnceLock<u64> = OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("VICTORY_MIRROR_TRIM_STEP_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&mb| mb > 0).unwrap_or(256)
+    }) << 20
 }
 
 fn flush() -> bool {
@@ -146,9 +157,9 @@ impl Registry {
 
     /// One look through the mirrors: measure, then take the coldest chunks
     /// out until those measured in the working set are within `budget`
-    /// bytes. Returns the bytes found in the working set and the bytes
-    /// taken out.
-    pub(crate) fn scan(&self, budget: u64, flush: bool) -> (u64, u64) {
+    /// bytes, or `step` bytes or more were taken out. Returns the bytes found
+    /// in the working set and the bytes taken out.
+    pub(crate) fn scan(&self, budget: u64, step: u64, flush: bool) -> (u64, u64) {
         let started = std::time::Instant::now();
         let scan = self.scan.fetch_add(1, Ordering::Relaxed) + 1;
         let regions: Vec<Arc<Region>> = {
@@ -190,7 +201,7 @@ impl Registry {
             found.sort_by(|a, b| a.3.cmp(&b.3).then(b.2.cmp(&a.2)));
             let mut left = resident;
             for &(r, i, bytes, _) in &found {
-                if left <= budget {
+                if left <= budget || trimmed >= step {
                     break;
                 }
                 let region = &regions[r];
@@ -242,12 +253,12 @@ fn start(budget: u64) {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
         let period = std::time::Duration::from_millis(period_ms());
-        let flush = flush();
+        let (step, flush) = (step(), flush());
         let spawned = std::thread::Builder::new().name("victory-mirror-trim".into()).spawn(move || {
             let mut last_said = 0u64;
             loop {
                 std::thread::sleep(period);
-                let (resident, trimmed) = GLOBAL.scan(budget, flush);
+                let (resident, trimmed) = GLOBAL.scan(budget, step, flush);
                 let scans = STATS[SCANS].load(Ordering::Relaxed);
                 // Said when it took something out, and every 30th scan.
                 if trimmed > 0 || scans >= last_said + 30 {
@@ -363,9 +374,14 @@ mod tests {
         let before: u64 = per_chunk(at, LEN).iter().sum();
         assert!(before >= (LEN as u64) * 9 / 10, "the filled mirror is in the working set ({before} bytes)");
 
+        // At most a step a scan: one chunk here.
+        let (_, trimmed) = registry.scan(0, CHUNK as u64, true);
+        assert_eq!(trimmed, CHUNK as u64, "one step");
+        check(data, 0..LEN, 0x5a);
+
         // A budget of two chunks: measured after the scan, within it.
         let budget = 2 * CHUNK as u64;
-        let (resident, trimmed) = registry.scan(budget, true);
+        let (resident, trimmed) = registry.scan(budget, u64::MAX, true);
         assert!(resident >= before * 9 / 10);
         assert!(trimmed >= resident - budget);
         let after: u64 = per_chunk(at, LEN).iter().sum();
@@ -375,20 +391,20 @@ mod tests {
         // Everything out; every chunk but 3 and 11 read, and seen back by a
         // scan; then 3 and 11 written. The next scan finds those two back
         // last, so with room for two chunks they are the ones kept.
-        registry.scan(0, true);
+        registry.scan(0, u64::MAX, true);
         assert_eq!(per_chunk(at, LEN).iter().sum::<u64>(), 0, "budget 0 leaves nothing in");
         let chunks = LEN.div_ceil(CHUNK);
         let span = |c: usize| c * CHUNK..((c + 1) * CHUNK).min(LEN);
         for c in (0..chunks).filter(|c| ![3, 11].contains(c)) {
             check(data, span(c), 0x5a);
         }
-        let (resident, trimmed) = registry.scan(u64::MAX, true);
+        let (resident, trimmed) = registry.scan(u64::MAX, u64::MAX, true);
         assert_eq!(trimmed, 0);
         assert_eq!(resident, (LEN - 2 * CHUNK) as u64, "the chunks read came back, the others did not");
         for c in [3usize, 11] {
             fill(data, span(c), 0x5a);
         }
-        registry.scan(2 * CHUNK as u64, true);
+        registry.scan(2 * CHUNK as u64, u64::MAX, true);
         let kept = per_chunk(at, LEN);
         assert_eq!(kept[3], CHUNK as u64, "the chunk found back last is kept: {kept:?}");
         assert_eq!(kept[11], CHUNK as u64, "the chunk found back last is kept: {kept:?}");
@@ -396,14 +412,14 @@ mod tests {
         check(data, 0..LEN, 0x5a);
 
         // New bytes written after a trim are the ones read after the next.
-        registry.scan(0, true);
+        registry.scan(0, u64::MAX, true);
         fill(data, 0..LEN, 0xc3);
-        registry.scan(0, false);
+        registry.scan(0, u64::MAX, false);
         check(data, 0..LEN, 0xc3);
 
         // Retired before the memory goes: a scan no longer touches it.
         drop(registration);
-        assert_eq!(registry.scan(0, true), (0, 0));
+        assert_eq!(registry.scan(0, u64::MAX, true), (0, 0));
         if let Some(storage) = storage {
             drop(storage);
             assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0);
@@ -436,7 +452,7 @@ mod tests {
             let (registry, stop) = (registry.clone(), stop.clone());
             std::thread::spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
-                    registry.scan(0, true);
+                    registry.scan(0, u64::MAX, true);
                 }
             })
         };
