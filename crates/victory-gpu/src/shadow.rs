@@ -192,7 +192,7 @@ enum CardCpu {
 /// mirrors were made late, with their bytes.
 pub(crate) static LAZY_CPU: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// `VICTORY_MIRROR_LAZY=1` (read once, at launch; off unless set): a copy in the card's memory
+/// `VICTORY_MIRROR_LAZY` (read once, at launch; on unless `=0`, default since 2026-12-01): a copy in the card's memory
 /// gets no CPU mirror until shaders may write it. Only with mirrors of our own memory
 /// ([`CardCpu::private_enabled`], which also means the submissions' own snapshots,
 /// `crate::host::send::own`) and not with `VICTORY_SEND_CHANGED`, whose refresh compares title
@@ -212,7 +212,7 @@ pub(crate) static LAZY_CPU: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 pub(crate) fn mirror_lazy() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_MIRROR_LAZY").is_some_and(|v| v == "1")
+        std::env::var_os("VICTORY_MIRROR_LAZY").is_none_or(|v| v != "0")
             && CardCpu::private_enabled()
             && !send_changed()
     })
