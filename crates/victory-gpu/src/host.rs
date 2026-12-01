@@ -14366,8 +14366,20 @@ impl Batch {
     /// Before the steps of `runs` ([`ahead_of_writes`]); copies and fills
     /// that `taken` names are not done on the CPU.
     fn refresh_ahead(&mut self, runs: &[&HostList], taken: impl Fn(&HostList, usize) -> bool) {
+        // The list of touches used again by the next submission
+        // (`VICTORY_TOUCHES_REUSE=1`, off by default; live). Port of
+        // DoubleGhosty/cool_fox@b2c0275: some 20,000 steps, a megabyte, which
+        // the system gives and takes back each time otherwise, every growth
+        // and release a call that waits for the process's address-space lock
+        // (the title's page mapping waits for it too).
+        thread_local! {
+            static KEPT_TOUCHES: std::cell::Cell<Vec<Touch>> = const { std::cell::Cell::new(Vec::new()) };
+        }
+        static REUSE: OnceLock<bool> = OnceLock::new();
+        let reuse = crate::live_once!("VICTORY_TOUCHES_REUSE", REUSE, |live| crate::live::var_os(&live, "VICTORY_TOUCHES_REUSE").is_some_and(|v| v == "1"));
         let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
-        let mut touches = Vec::new();
+        let mut touches = if reuse { KEPT_TOUCHES.take() } else { Vec::new() };
+        touches.clear();
         'steps: for list in runs {
             for (i, step) in list.deferred().copies.iter().enumerate() {
                 touches.push(match step {
@@ -14383,10 +14395,13 @@ impl Batch {
                 });
             }
         }
-        let mut due: Vec<_> = written_spans(touches.into_iter())
+        let mut due: Vec<_> = written_spans(touches.drain(..))
             .into_iter()
             .filter_map(|(key, from, to)| Some((copies.get(&key)?.clone(), from, to)))
             .collect();
+        if reuse {
+            KEPT_TOUCHES.set(touches);
+        }
         for (shadow, from, to) in &due {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
