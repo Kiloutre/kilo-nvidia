@@ -140,6 +140,8 @@ struct Seen {
     took: Duration,
     frames: Vec<u64>,
     priority: (i32, i32),
+    /// Why there is no stack, when there is none.
+    missing: Option<String>,
 }
 
 /// The stall being sampled.
@@ -184,6 +186,10 @@ struct Watch {
     /// This sample's thread names and start addresses (looked up at each
     /// sample: ids are reused, and `procmem` makes a thread every 5 s).
     known: HashMap<u32, (String, String)>,
+    /// The helpers that take the stacks.
+    takers: Takers,
+    /// How long one thread's stack is waited for.
+    wait: Duration,
 }
 
 impl Watch {
@@ -197,6 +203,8 @@ impl Watch {
             snapshot: vec![0; 1 << 18],
             states: HashMap::new(),
             known: HashMap::new(),
+            takers: Takers::start(Duration::ZERO),
+            wait: WAIT_PER_THREAD,
         }
     }
 
@@ -250,23 +258,30 @@ impl Watch {
         // States first: nothing suspended, nothing waited for.
         let hard = self.take_states();
         let before = Counters { hard, ..counters() };
-        let ids = other_threads();
+        // What the helpers still out brought since the last pass.
+        self.takers.drain(Duration::ZERO);
+        let mut ids = other_threads();
+        ids.retain(|id| !is_helper(*id));
+        ids.sort_by_key(|id| order_of(self.states.get(id)));
         let mut seen = Vec::with_capacity(ids.len());
         let mut handles = Vec::with_capacity(ids.len());
-        // The stacks first, all of them; names (which the system allocates)
-        // and modules after.
+        // The stacks first, all of them, each by a helper and waited for
+        // `self.wait` at most; names (which the system allocates) and modules
+        // after.
         for &id in &ids {
-            // SAFETY: opens a thread of our own process.
-            let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, id) };
+            // SAFETY: opens a thread of our own process (to read, never to stop).
+            let thread = unsafe { OpenThread(THREAD_QUERY_INFORMATION, 0, id) };
             if thread.is_null() {
                 continue;
             }
             let cpu = thread_cpu(thread);
-            let at = Instant::now();
-            let (frames, (priority, base, _)) = frames_of(thread);
-            let took = at.elapsed();
             handles.push((id, thread));
-            seen.push(Seen { id, cpu, took, frames, priority: (priority, base) });
+            seen.push(match self.takers.take(stall.number, stall.samples, id, self.wait) {
+                Got::Stack { frames, priority, took } => Seen { id, cpu, took, frames, priority, missing: None },
+                Got::Missing(why) => {
+                    Seen { id, cpu, took: Duration::ZERO, frames: Vec::new(), priority: (0, 0), missing: Some(why) }
+                }
+            });
         }
         let after = Counters { hard, ..counters() };
         let walked = began.elapsed();
@@ -276,7 +291,8 @@ impl Watch {
             // SAFETY: opened above.
             unsafe { CloseHandle(thread) };
         }
-        let text = self.describe(stall, &seen, wall, walked, before, after);
+        let late = std::mem::take(&mut self.takers.late);
+        let text = self.describe(stall, &seen, wall, walked, before, after, &late);
         let _ = self.file.write_all(text.as_bytes());
         let _ = self.file.flush();
         stall.next = Instant::now() + self.settings.every;
@@ -291,6 +307,7 @@ impl Watch {
         walked: Duration,
         before: Counters,
         after: Counters,
+        late: &[Taken],
     ) -> String {
         use std::fmt::Write as _;
         let still = wall.duration_since(stall.since_wall).unwrap_or_default();
@@ -354,19 +371,58 @@ impl Watch {
                 continue;
             }
             if s.frames.is_empty() {
-                let _ = writeln!(out, "  (no stack: the thread could not be suspended or read)");
+                match &s.missing {
+                    Some(why) => {
+                        let _ = writeln!(out, "  (no stack: {why})");
+                    }
+                    None => {
+                        let _ = writeln!(out, "  (no stack: the thread could not be suspended or read)");
+                    }
+                }
             }
             for (i, &pc) in s.frames.iter().enumerate() {
                 stall.addresses.insert(pc);
                 let _ = writeln!(out, "  #{i:<2} {:#x} {}", pc, locate(pc as usize));
             }
         }
+        self.write_late(stall, late, &mut out);
         out
     }
 
+    /// The stacks that came after their pass went on (threads that could
+    /// not be stopped in time: they were stopped as soon as they could be,
+    /// so the stack is where the thread was when it left the kernel).
+    fn write_late(&self, stall: &mut Stall, late: &[Taken], out: &mut String) {
+        use std::fmt::Write as _;
+        for t in late {
+            let name = self.known.get(&t.id).map_or("", |(n, _)| n.as_str());
+            let _ = writeln!(
+                out,
+                "late stack of thread {} \"{name}\", asked at stall {} sample {}: taken {} ms after it was asked; priority {} (base {})",
+                t.id,
+                t.stall,
+                t.sample,
+                t.took.as_millis(),
+                t.priority.0,
+                t.priority.1
+            );
+            if t.frames.is_empty() {
+                let _ = writeln!(out, "  (no stack: the thread could not be suspended or read, or it ended)");
+            }
+            for (i, &pc) in t.frames.iter().enumerate() {
+                stall.addresses.insert(pc);
+                let _ = writeln!(out, "  #{i:<2} {:#x} {}", pc, locate(pc as usize));
+            }
+        }
+    }
+
     /// The frames moved again: how long they stood, and the names.
-    fn ended(&mut self, stall: Stall, frames: u64) {
+    fn ended(&mut self, mut stall: Stall, frames: u64) {
         let still = stall.since.elapsed();
+        // The threads that could not be stopped can be now: their stacks
+        // come back (a second at most).
+        self.takers.drain(Duration::from_secs(1));
+        let late = std::mem::take(&mut self.takers.late);
         let mut out = format!(
             "\n=== stall {} ended: {} (UTC), frames presented again after {} ms ({} -> {}), {} samples\n",
             stall.number,
@@ -376,6 +432,7 @@ impl Watch {
             frames,
             stall.samples
         );
+        self.write_late(&mut stall, &late, &mut out);
         if self.symbols && !stall.addresses.is_empty() {
             let began = Instant::now();
             match names() {
@@ -401,6 +458,216 @@ impl Watch {
             samples = stall.samples,
             "stall sampler: no frame was presented for this long; every thread's stack is in the stalls file"
         );
+    }
+}
+
+/// How long one thread's stack is waited for before the pass goes on to the
+/// next thread (its stack is then written when it comes).
+const WAIT_PER_THREAD: Duration = Duration::from_millis(100);
+
+/// Helper threads that take the stacks, made when the sampler starts:
+/// making a thread during a stall maps its stack, which may wait for the
+/// very lock that is held. One that waits for a thread that cannot be
+/// stopped stays with it; the others go on.
+const HELPERS: usize = 8;
+
+/// A stack asked of a helper.
+struct Job {
+    stall: u32,
+    sample: u32,
+    id: u32,
+    asked: Instant,
+}
+
+/// A stack a helper took.
+struct Taken {
+    helper: usize,
+    stall: u32,
+    sample: u32,
+    id: u32,
+    frames: Vec<u64>,
+    priority: (i32, i32),
+    /// From the ask to the resume.
+    took: Duration,
+}
+
+/// The helpers, and what each still works on.
+struct Takers {
+    jobs: Vec<std::sync::mpsc::Sender<Job>>,
+    done: std::sync::mpsc::Receiver<Taken>,
+    /// Per helper: the thread it still waits for, and since when.
+    busy: Vec<Option<(u32, u32, u32, Instant)>>,
+    /// The helpers' own thread ids (the sampler skips every helper's,
+    /// through `HELPER_IDS`; these are this pool's, for its tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    ids: Vec<u32>,
+    /// Stacks that came after their pass went on.
+    late: Vec<Taken>,
+}
+
+/// What came of asking for one thread's stack.
+enum Got {
+    Stack { frames: Vec<u64>, priority: (i32, i32), took: Duration },
+    /// Not taken; why.
+    Missing(String),
+}
+
+impl Takers {
+    /// `delay`: each helper waits this long before it takes a stack (zero
+    /// but in tests).
+    fn start(delay: Duration) -> Takers {
+        let (done_tx, done) = std::sync::mpsc::channel();
+        let (id_tx, id_rx) = std::sync::mpsc::channel();
+        let mut jobs = Vec::new();
+        for helper in 0..HELPERS {
+            let (job_tx, job_rx) = std::sync::mpsc::channel::<Job>();
+            let done_tx = done_tx.clone();
+            let id_tx = id_tx.clone();
+            let started = std::thread::Builder::new()
+                .name(format!("victory-stall-take-{helper}"))
+                .spawn(move || take_on(helper, job_rx, done_tx, id_tx, delay));
+            if started.is_ok() {
+                jobs.push(job_tx);
+            }
+        }
+        drop(id_tx);
+        let ids = (0..jobs.len()).filter_map(|_| id_rx.recv_timeout(Duration::from_secs(2)).ok()).collect();
+        Takers {
+            busy: vec![None; jobs.len()],
+            jobs,
+            done,
+            ids,
+            late: Vec::new(),
+        }
+    }
+
+    /// Collects what the helpers that went on waiting brought since, waiting
+    /// at most `wait` for those still out.
+    fn drain(&mut self, wait: Duration) {
+        let until = Instant::now() + wait;
+        while self.busy.iter().any(Option::is_some) {
+            let left = until.saturating_duration_since(Instant::now());
+            match self.done.recv_timeout(left) {
+                Ok(taken) => {
+                    self.busy[taken.helper] = None;
+                    self.late.push(taken);
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// Thread `id`'s stack, waited for at most `wait`.
+    fn take(&mut self, stall: u32, sample: u32, id: u32, wait: Duration) -> Got {
+        if let Some((s, n, _, asked)) = self.busy.iter().flatten().find(|b| b.2 == id) {
+            return Got::Missing(format!(
+                "not asked again: a helper has waited {} ms for this thread's stack, asked at stall {s} sample {n}",
+                asked.elapsed().as_millis()
+            ));
+        }
+        let Some(helper) = self.busy.iter().position(Option::is_none) else {
+            return Got::Missing(format!(
+                "not taken: all {} helpers still wait for threads that could not be stopped",
+                self.busy.len()
+            ));
+        };
+        let asked = Instant::now();
+        if self.jobs[helper].send(Job { stall, sample, id, asked }).is_err() {
+            return Got::Missing("not taken: its helper is gone".to_owned());
+        }
+        self.busy[helper] = Some((stall, sample, id, asked));
+        let until = asked + wait;
+        loop {
+            match self.done.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Ok(taken) => {
+                    self.busy[taken.helper] = None;
+                    if (taken.stall, taken.sample, taken.id) == (stall, sample, id) {
+                        return Got::Stack { frames: taken.frames, priority: taken.priority, took: taken.took };
+                    }
+                    self.late.push(taken);
+                }
+                Err(_) => {
+                    return Got::Missing(format!(
+                        "not stopped within {} ms (most likely inside the kernel with its APCs off: it holds or \
+                         waits for a kernel lock, or faults); its stack is written when it comes",
+                        wait.as_millis()
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Every helper's thread id, of every sampler in the process: a helper is
+/// never sampled (two helpers that suspend each other would both stay
+/// suspended). Locked only before and after a pass, never during one.
+static HELPER_IDS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+fn is_helper(id: u32) -> bool {
+    HELPER_IDS.lock().map_or(false, |all| all.contains(&id))
+}
+
+/// A helper: takes the stacks it is asked for, one at a time, until the
+/// sampler is gone.
+fn take_on(
+    helper: usize,
+    jobs: std::sync::mpsc::Receiver<Job>,
+    done: std::sync::mpsc::Sender<Taken>,
+    id: std::sync::mpsc::Sender<u32>,
+    delay: Duration,
+) {
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    crate::stacks::touch_copy();
+    // SAFETY: plain query.
+    let me = unsafe { GetCurrentThreadId() };
+    if let Ok(mut all) = HELPER_IDS.lock() {
+        all.push(me);
+    }
+    let _ = id.send(me);
+    drop(id);
+    while let Ok(job) = jobs.recv() {
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+        // SAFETY: opens a thread of our own process.
+        let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, job.id) };
+        let (frames, priority) = if thread.is_null() {
+            (Vec::new(), (0, 0))
+        } else {
+            let (frames, (priority, base, _)) = frames_of(thread);
+            // SAFETY: opened above.
+            unsafe { CloseHandle(thread) };
+            (frames, (priority, base))
+        };
+        let taken = Taken {
+            helper,
+            stall: job.stall,
+            sample: job.sample,
+            id: job.id,
+            frames,
+            priority,
+            took: job.asked.elapsed(),
+        };
+        if done.send(taken).is_err() {
+            break;
+        }
+    }
+    // The sampler is gone (tests): the id may be reused by another thread.
+    if let Ok(mut all) = HELPER_IDS.lock() {
+        all.retain(|&id| id != me);
+    }
+}
+
+/// The order threads are asked for in a pass: those running or ready first
+/// (one of them may hold what the others wait for: its stack is asked first,
+/// and comes when it can be stopped), then those waiting in user mode or on
+/// objects, and last those waiting for a kernel lock or a page (they can seldom
+/// be stopped, and the pool of helpers is small).
+fn order_of(state: Option<&(u32, u32)>) -> u8 {
+    match state {
+        Some(&(1..=3 | 7, _)) => 0,
+        Some(&(5, 1 | 2 | 8 | 9 | 10 | 18 | 19 | 27 | 28 | 29 | 34 | 35 | 39)) => 2,
+        _ => 1,
     }
 }
 
@@ -710,10 +977,113 @@ mod tests {
         println!("parked thread: {}", parked_state.map_or_else(String::new, |(s, r)| state_text(s, r)));
     }
 
+    /// A stack that does not come in time is given up on, the pass goes on,
+    /// the thread is not asked for again while a helper still waits for it,
+    /// and the stack is collected when it comes.
+    #[test]
+    fn a_thread_not_stopped_in_time_is_passed_and_its_stack_comes_late() {
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        let (id_tx, id_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let parked = std::thread::spawn(move || {
+            // SAFETY: plain query.
+            id_tx.send(unsafe { GetCurrentThreadId() }).unwrap();
+            stop_rx.recv().ok();
+        });
+        let id = id_rx.recv().unwrap();
+        // Each helper takes 300 ms to bring a stack; the pass waits 50 ms.
+        let mut takers = Takers::start(Duration::from_millis(300));
+        assert_eq!(takers.ids.len(), HELPERS, "every helper started");
+        let at = Instant::now();
+        let Got::Missing(why) = takers.take(1, 1, id, Duration::from_millis(50)) else {
+            panic!("a stack 300 ms away came within 50 ms");
+        };
+        assert!(at.elapsed() < Duration::from_millis(250), "the pass went on after its wait");
+        assert!(why.starts_with("not stopped within 50 ms"), "{why}");
+        let Got::Missing(again) = takers.take(1, 2, id, Duration::from_millis(50)) else {
+            panic!("asked again while a helper waits for it");
+        };
+        assert!(again.starts_with("not asked again"), "{again}");
+        takers.drain(Duration::from_secs(2));
+        assert_eq!(takers.late.len(), 1);
+        let late = &takers.late[0];
+        assert_eq!((late.stall, late.sample, late.id), (1, 1, id));
+        assert!(late.took >= Duration::from_millis(300), "{:?}", late.took);
+        assert!(late.frames.len() >= 3, "the late stack was taken: {:?}", late.frames);
+        assert!(takers.busy.iter().all(Option::is_none), "every helper is free again");
+        // Free helpers take stacks in time again.
+        takers.late.clear();
+        let Got::Stack { frames, .. } = takers.take(1, 3, id, Duration::from_secs(2)) else {
+            panic!("a free helper did not bring the stack");
+        };
+        assert!(frames.len() >= 3);
+        stop_tx.send(()).unwrap();
+        parked.join().unwrap();
+    }
+
+    /// When every helper is out, the rest of the pass is listed as not taken,
+    /// at once, instead of waiting.
+    #[test]
+    fn with_every_helper_out_the_rest_are_listed_at_once() {
+        let mut takers = Takers::start(Duration::from_millis(500));
+        // Ids no thread has (thread ids are multiples of 4, and small).
+        let none = 0xFFFF_FF00u32;
+        for i in 0..HELPERS as u32 {
+            assert!(matches!(takers.take(1, 1, none + 4 * i, Duration::ZERO), Got::Missing(_)));
+        }
+        let at = Instant::now();
+        let Got::Missing(why) = takers.take(1, 1, none + 0xFC, Duration::from_secs(5)) else { panic!() };
+        assert!(at.elapsed() < Duration::from_millis(100));
+        assert!(why.contains("helpers still wait"), "{why}");
+        takers.drain(Duration::from_secs(3));
+        assert_eq!(takers.late.len(), HELPERS);
+    }
+
+    #[test]
+    fn running_threads_are_asked_first_and_lock_waiters_last() {
+        let running = order_of(Some(&(2, 0)));
+        let user_wait = order_of(Some(&(5, 37)));
+        let push_lock = order_of(Some(&(5, 28)));
+        assert!(running < user_wait && user_wait < push_lock);
+        assert_eq!(order_of(None), user_wait);
+    }
+
     #[test]
     fn times_are_utc_of_day() {
         let at = UNIX_EPOCH + Duration::from_millis(((6 * 3600 + 14 * 60 + 9) * 1000 + 883) as u64);
         assert_eq!(utc(at), "06:14:09.883");
+    }
+
+    static SLOW_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+    /// With helpers slower than the pass's wait, the sample lists the threads
+    /// as not stopped in time, and their stacks are written late, at the
+    /// next sample or at the stall's end.
+    #[test]
+    fn stacks_that_come_late_are_written_late() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("late.stalls.txt");
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(&path).unwrap();
+        let settings = Settings { after: Duration::from_millis(200), stalls: 1, samples: 2, every: Duration::from_millis(300) };
+        let progress: fn() -> u64 = || SLOW_FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        let mut watch = Watch::new(settings, file, false, progress);
+        watch.takers = Takers::start(Duration::from_millis(250));
+        watch.wait = Duration::from_millis(20);
+        let helpers = watch.takers.ids.clone();
+        std::thread::spawn(move || watch.run());
+        std::thread::sleep(Duration::from_millis(1200));
+        SLOW_FRAMES.store(2, std::sync::atomic::Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(1600));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("(no stack: not stopped within 20 ms"), "{text}");
+        assert!(text.contains("helpers still wait"), "{text}");
+        assert!(text.contains("late stack of thread"), "{text}");
+        assert!(text.contains("=== stall 1 ended:"), "{text}");
+        let ended = text.find("=== stall 1 ended:").unwrap();
+        for id in helpers {
+            assert!(!text[..ended].contains(&format!("thread {id} ")), "its own helpers are never sampled: {text}");
+        }
+        println!("{text}");
     }
 
     static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);

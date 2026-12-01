@@ -33,6 +33,19 @@ thread_local! {
     static COPY: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0; COPY_BYTES + COPY_SLACK]);
 }
 
+/// Makes this thread's copy buffer and writes to each of its pages, so a
+/// later walk does not fault them in (a fault waits for the working-set lock,
+/// which may be what is held when the walk is wanted).
+pub(crate) fn touch_copy() {
+    COPY.with(|copy| {
+        let mut copy = copy.borrow_mut();
+        for at in (0..copy.len()).step_by(4096) {
+            // SAFETY: an index inside the buffer; volatile so the write stays.
+            unsafe { std::ptr::write_volatile(copy.as_mut_ptr().add(at), 0) };
+        }
+    });
+}
+
 #[cfg(feature = "diagnostics")]
 /// Reads `VICTORY_STACKS` and, if set, starts a thread that prints every
 /// thread's stack at each listed time (seconds from now).
