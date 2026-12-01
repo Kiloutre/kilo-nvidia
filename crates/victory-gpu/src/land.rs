@@ -145,6 +145,16 @@ pub(crate) fn log(frames: f64) {
             u8::from(taken()),
         );
     }
+    let o: Vec<f64> = SPAN_OPENS.iter().map(|o| o.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    if o[0] > 0.0 {
+        tracing::info!(
+            "guard openings of direct landing pieces per frame: {:.0} asked, {:.0} of them joined with a neighbour's \
+             (VICTORY_LAND_SPANS={})",
+            o[0],
+            o[1],
+            u8::from(spans_on()),
+        );
+    }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if s[stat::PIECES] == 0.0 && s[stat::REST] == 0.0 {
         return;
@@ -623,6 +633,89 @@ pub(crate) unsafe fn piece(
     unsafe { piece_at(title, now, held, parts, take, notes, beside_on(), copy) }
 }
 
+/// Whether the direct pieces of one call (a copy's run of pieces,
+/// [`crate::shadow::Shadow::land_card`] and `land_back_many`) open their
+/// guards together, once per run of neighbouring 64 KiB blocks, rather than
+/// once a piece (`VICTORY_LAND_SPANS=1`, off by default; live).
+///
+/// Port of DoubleGhosty/cool_fox@ddedadd ("direct guard spans"). Each
+/// [`crate::watch::landing_open_guards`] of a range with a guarded block
+/// takes the guards' one lock (and makes the blocks writable under it),
+/// which the refreshes' askings wait for. With it, the pieces' differing
+/// pages are found first, the guards of all of them opened in as few
+/// calls as there are runs of neighbouring blocks (the same blocks as
+/// before: none between two that no piece writes), then the pieces merged.
+pub(crate) fn spans_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::live_once!("VICTORY_LAND_SPANS", ON, |live| crate::live::var_os(&live, "VICTORY_LAND_SPANS").is_some_and(|v| v == "1"))
+}
+
+/// Since the last frame-rate line: guard openings asked for by direct
+/// pieces, and those [`Spans`] saved by opening neighbours together.
+pub(crate) static SPAN_OPENS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// What [`scan`] found of a piece.
+enum Scanned {
+    /// No part: nothing to put.
+    Empty,
+    /// Put through a view of ours at `into`, the mapping held as it is.
+    Beside { into: usize, _reading: Option<crate::watch::Reading> },
+    /// Put through the title's own address: the pages that differ and the
+    /// span from the first to the last of them (title addresses).
+    Direct { differing: [bool; BLOCK / PAGE + 1], from: usize, to: usize },
+    /// Through the title's own address, and no page differs.
+    Same,
+}
+
+/// The first half of [`piece_at`]: where the piece goes, and (through the
+/// title's own address) which of its pages differ.
+///
+/// # Safety
+/// [`piece`]'s.
+unsafe fn scan(title: usize, now: *const u8, held: *mut u8, parts: &[(usize, usize)], beside: bool) -> Scanned {
+    let Some(end) = parts.last().map(|p| p.1) else {
+        return Scanned::Empty;
+    };
+    // From here until the piece is put the runtime changes no mapping: our
+    // view's address stays where the title sees `title`. Not waited for: if
+    // a change is under way, what the record of the views says now does
+    // ([`anytime`]), or the title's own address.
+    let reading = beside.then(crate::watch::title_memory_reading_now).flatten();
+    let beside = if reading.is_some() || beside && anytime() { crate::inplace::beside(title, end) } else { None };
+    count(stat::PIECES, 1);
+    count(if beside.is_some() { stat::BESIDE } else { stat::DIRECT }, 1);
+    if let Some(into) = beside {
+        return Scanned::Beside { into, _reading: reading };
+    }
+    // The pages that differ, before any is written: none, and the guard
+    // stays; else it is opened once for the piece.
+    drop(reading);
+    let mut differing = [false; BLOCK / PAGE + 1];
+    let base = title / PAGE;
+    for_pages(title, parts, |from, n| {
+        // SAFETY: the caller's.
+        if unsafe { crate::safecopy::differ(now.add(from), held.add(from), n) } {
+            differing[(title + from) / PAGE - base] = true;
+        }
+    });
+    let Some(first) = differing.iter().position(|&d| d) else {
+        for_pages(title, parts, |_, _| count(stat::PAGES, 1));
+        return Scanned::Same;
+    };
+    let last = differing.iter().rposition(|&d| d).unwrap_or(first);
+    let (from, to) = (((base + first) * PAGE).max(title), ((base + last + 1) * PAGE).min(title + end));
+    Scanned::Direct { differing, from, to }
+}
+
+/// Before a direct piece's pages are written: `[from, to)` noted as landed
+/// at the flush, and looked at by [`reads`].
+fn direct_noted(from: usize, to: usize, notes: &mut Notes) {
+    if reads::on() {
+        reads::again(from, to - from);
+    }
+    notes.direct.push((from, to - from));
+}
+
 /// [`piece`], and whether a view of ours is looked for.
 ///
 /// # Safety
@@ -638,44 +731,44 @@ unsafe fn piece_at(
     beside: bool,
     copy: *const crate::shadow::Shadow,
 ) -> u64 {
-    let Some(end) = parts.last().map(|p| p.1) else {
-        return 0;
-    };
-    // From here until the piece is put the runtime changes no mapping: our
-    // view's address stays where the title sees `title`. Not waited for: if
-    // a change is under way, what the record of the views says now does
-    // ([`anytime`]), or the title's own address.
-    let reading = beside.then(crate::watch::title_memory_reading_now).flatten();
-    let beside = if reading.is_some() || beside && anytime() { crate::inplace::beside(title, end) } else { None };
-    count(stat::PIECES, 1);
-    count(if beside.is_some() { stat::BESIDE } else { stat::DIRECT }, 1);
-    // The pages that differ, before any is written: none, and the guard
-    // stays; else it is opened once for the piece.
-    let mut differing = [true; BLOCK / PAGE + 1];
-    let base = title / PAGE;
-    if beside.is_none() {
-        drop(reading);
-        differing.fill(false);
-        for_pages(title, parts, |from, n| {
-            // SAFETY: the caller's.
-            if unsafe { crate::safecopy::differ(now.add(from), held.add(from), n) } {
-                differing[(title + from) / PAGE - base] = true;
-            }
-        });
-        let Some(first) = differing.iter().position(|&d| d) else {
-            for_pages(title, parts, |_, _| count(stat::PAGES, 1));
-            return 0;
-        };
-        let last = differing.iter().rposition(|&d| d).unwrap_or(first);
-        let (from, to) = (((base + first) * PAGE).max(title), ((base + last + 1) * PAGE).min(title + end));
-        let opening = std::time::Instant::now();
-        if reads::on() {
-            reads::again(from, to - from);
+    // SAFETY: the caller's.
+    match unsafe { scan(title, now, held, parts, beside) } {
+        Scanned::Empty | Scanned::Same => 0,
+        Scanned::Beside { into, _reading } => {
+            // SAFETY: the caller's; the mapping held by `_reading`.
+            unsafe { merge(title, now, held, parts, take, notes, Some(into), &[true; BLOCK / PAGE + 1], copy) }
         }
-        crate::watch::landing_open_guards(from, to - from);
-        notes.direct.push((from, to - from));
-        spent(stat::NOTES, opening);
+        Scanned::Direct { differing, from, to } => {
+            let opening = std::time::Instant::now();
+            SPAN_OPENS[0].fetch_add(1, Ordering::Relaxed);
+            direct_noted(from, to, notes);
+            crate::watch::landing_open_guards(from, to - from);
+            spent(stat::NOTES, opening);
+            // SAFETY: the caller's.
+            unsafe { merge(title, now, held, parts, take, notes, None, &differing, copy) }
+        }
     }
+}
+
+/// The second half of [`piece_at`]: the pages of `differing` merged, through
+/// `beside` (a view of ours, the mapping held) or the title's own address
+/// (its guards opened). Returns the bytes put.
+///
+/// # Safety
+/// [`piece`]'s.
+#[allow(clippy::too_many_arguments)]
+unsafe fn merge(
+    title: usize,
+    now: *const u8,
+    held: *mut u8,
+    parts: &[(usize, usize)],
+    take: bool,
+    notes: &mut Notes,
+    beside: Option<usize>,
+    differing: &[bool; BLOCK / PAGE + 1],
+    copy: *const crate::shadow::Shadow,
+) -> u64 {
+    let base = title / PAGE;
     let into = beside.unwrap_or(title);
     let since = crate::watch::changes();
     let (mut pages, mut new_pages, mut blocks, mut dwords, mut missing) = (0, 0u64, 0, 0, 0);
@@ -747,6 +840,164 @@ unsafe fn piece_at(
     crate::shadow::PUT[0].fetch_add(u64::from(dwords > 0), Ordering::Relaxed);
     crate::shadow::PUT[2].fetch_add(dwords * 4, Ordering::Relaxed);
     dwords * 4
+}
+
+/// A direct piece whose guards [`Spans::flush`] opens before it is merged.
+struct Waiting {
+    title: usize,
+    now: *const u8,
+    held: *mut u8,
+    /// Its parts, in [`Spans`]' list.
+    parts: std::ops::Range<usize>,
+    take: bool,
+    differing: [bool; BLOCK / PAGE + 1],
+    copy: *const crate::shadow::Shadow,
+    tag: usize,
+}
+
+/// The pieces of one call ([`spans_on`]): those through a view of ours are
+/// put at once, those through the title's own address wait until
+/// [`Spans::flush`] has opened the guards of all of them, a call per run of
+/// neighbouring 64 KiB blocks. Thread-local lists, kept for the next call.
+pub(crate) struct Spans {
+    parts: Vec<(usize, usize)>,
+    waiting: Vec<Waiting>,
+    /// Title addresses `[from, to)`, one per waiting piece.
+    opens: Vec<(usize, usize)>,
+}
+
+impl Spans {
+    /// Runs `f` with this thread's lists, empty, and empties them after;
+    /// `f` flushes what it pushed ([`Spans::flush`]). (Emptied before too:
+    /// a call that unwound left its pieces, whose pointers are gone.)
+    pub(crate) fn with<R>(f: impl FnOnce(&mut Spans) -> R) -> R {
+        thread_local! {
+            static SPANS: std::cell::RefCell<Spans> =
+                const { std::cell::RefCell::new(Spans { parts: Vec::new(), waiting: Vec::new(), opens: Vec::new() }) };
+        }
+        SPANS.with(|cell| {
+            // (A nested call, which none makes: lists of its own.)
+            let Ok(mut spans) = cell.try_borrow_mut() else {
+                return f(&mut Spans { parts: Vec::new(), waiting: Vec::new(), opens: Vec::new() });
+            };
+            spans.parts.clear();
+            spans.waiting.clear();
+            spans.opens.clear();
+            let out = f(&mut *spans);
+            debug_assert!(spans.waiting.is_empty(), "pieces left waiting: flush them");
+            spans.parts.clear();
+            spans.waiting.clear();
+            spans.opens.clear();
+            out
+        })
+    }
+
+    /// [`piece`], with `done(tag, bytes put)` called when it is put: now if
+    /// it is put through a view of ours or nothing of it differs, else at
+    /// [`Spans::flush`].
+    ///
+    /// # Safety
+    /// [`piece`]'s, and `now` and `held` stay so until the flush.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn push(
+        &mut self,
+        title: usize,
+        now: *const u8,
+        held: *mut u8,
+        parts: &[(usize, usize)],
+        take: bool,
+        notes: &mut Notes,
+        copy: *const crate::shadow::Shadow,
+        tag: usize,
+        done: &mut impl FnMut(usize, u64),
+    ) {
+        // SAFETY: the caller's.
+        unsafe { self.push_at(title, now, held, parts, take, notes, beside_on(), copy, tag, done) }
+    }
+
+    /// [`Spans::push`], and whether a view of ours is looked for.
+    ///
+    /// # Safety
+    /// [`Spans::push`]'s.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn push_at(
+        &mut self,
+        title: usize,
+        now: *const u8,
+        held: *mut u8,
+        parts: &[(usize, usize)],
+        take: bool,
+        notes: &mut Notes,
+        beside: bool,
+        copy: *const crate::shadow::Shadow,
+        tag: usize,
+        done: &mut impl FnMut(usize, u64),
+    ) {
+        // SAFETY: the caller's.
+        match unsafe { scan(title, now, held, parts, beside) } {
+            Scanned::Empty | Scanned::Same => done(tag, 0),
+            Scanned::Beside { into, _reading } => {
+                // SAFETY: the caller's; the mapping held by `_reading`. (No
+                // guard is opened under it: those wait for the flush.)
+                done(tag, unsafe { merge(title, now, held, parts, take, notes, Some(into), &[true; BLOCK / PAGE + 1], copy) });
+            }
+            Scanned::Direct { differing, from, to } => {
+                let start = self.parts.len();
+                self.parts.extend_from_slice(parts);
+                self.opens.push((from, to));
+                self.waiting.push(Waiting { title, now, held, parts: start..self.parts.len(), take, differing, copy, tag });
+            }
+        }
+    }
+
+    /// The waiting pieces' guards opened, a call per run of neighbouring
+    /// blocks, then the pieces merged in the order they came.
+    pub(crate) fn flush(&mut self, notes: &mut Notes, done: &mut impl FnMut(usize, u64)) {
+        if self.waiting.is_empty() {
+            return;
+        }
+        let opening = std::time::Instant::now();
+        for &(from, to) in &self.opens {
+            direct_noted(from, to, notes);
+        }
+        let asked = self.opens.len();
+        open_runs(&mut self.opens);
+        for &(from, to) in &self.opens {
+            crate::watch::landing_open_guards(from, to - from);
+        }
+        SPAN_OPENS[0].fetch_add(asked as u64, Ordering::Relaxed);
+        SPAN_OPENS[1].fetch_add((asked - self.opens.len()) as u64, Ordering::Relaxed);
+        spent(stat::NOTES, opening);
+        for w in self.waiting.drain(..) {
+            // SAFETY: the caller's (`push`); the guards opened above.
+            let put = unsafe { merge(w.title, w.now, w.held, &self.parts[w.parts], w.take, notes, None, &w.differing, w.copy) };
+            done(w.tag, put);
+        }
+        self.parts.clear();
+        self.opens.clear();
+    }
+}
+
+/// `spans` (title addresses `[from, to)`) as the ranges [`Spans::flush`]
+/// opens: sorted, and those whose 64 KiB blocks are the same or side by side
+/// joined, so the blocks opened are those the spans' own calls would open,
+/// no more. Empty spans are left out.
+pub(crate) fn open_runs(spans: &mut Vec<(usize, usize)>) {
+    spans.retain(|&(from, to)| from < to);
+    spans.sort_unstable();
+    let mut write = 0;
+    for read in 0..spans.len() {
+        let (from, to) = spans[read];
+        if read > 0 && from / BLOCK <= (spans[write].1 - 1) / BLOCK + 1 {
+            spans[write].1 = spans[write].1.max(to);
+        } else {
+            if read > 0 {
+                write += 1;
+            }
+            spans[write] = (from, to);
+        }
+    }
+    spans.truncate(if spans.is_empty() { 0 } else { write + 1 });
 }
 
 /// `parts` of a piece that begins at `title`, cut where 4 KiB pages of title

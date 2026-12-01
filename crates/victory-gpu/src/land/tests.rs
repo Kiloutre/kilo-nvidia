@@ -468,3 +468,112 @@ fn what_landing_costs() {
         busy.store(false, Ordering::Relaxed);
     });
 }
+
+/// `VICTORY_LAND_SPANS`' openings: spans in the same or neighbouring 64 KiB
+/// blocks joined, any block between two others left out.
+#[test]
+fn open_runs_join_neighbouring_blocks_only() {
+    let b = BLOCK;
+    let mut spans = vec![(5 * b + 10, 5 * b + 20), (b, b + 4096), (2 * b + 8192, 2 * b + 12288), (0, 0), (b + 100, b + 200), (8 * b, 8 * b + 1)];
+    open_runs(&mut spans);
+    assert_eq!(spans, vec![(b, 2 * b + 12288), (5 * b + 10, 5 * b + 20), (8 * b, 8 * b + 1)]);
+    // Ends of neighbours: one block ends where the next begins.
+    let mut ends = vec![(3 * b - 1, 3 * b), (3 * b, 3 * b + 1), (4 * b + 7, 5 * b)];
+    open_runs(&mut ends);
+    assert_eq!(ends, vec![(3 * b - 1, 5 * b)]);
+    // A block between two spans that no span touches stays guarded.
+    let mut apart = vec![(0, 10), (2 * b, 2 * b + 10)];
+    open_runs(&mut apart);
+    assert_eq!(apart, vec![(0, 10), (2 * b, 2 * b + 10)]);
+    let mut none: Vec<(usize, usize)> = vec![(4, 4)];
+    open_runs(&mut none);
+    assert!(none.is_empty());
+}
+
+/// Pieces landed together ([`Spans`]) put the same bytes into title memory
+/// and the copy as each alone ([`piece`]), whether through a view of ours or
+/// the title's own address, and tell every block they wrote.
+#[test]
+fn pieces_landed_together_land_what_each_lands_alone() {
+    assert!(crate::safecopy::on());
+    const BLOCKS: usize = 6;
+    const LEN: usize = BLOCKS * BLOCK;
+    let mut random = Random(77);
+    for beside in [false, true] {
+        let title = Title::new(LEN);
+        for round in 0..40usize {
+            let base: Vec<u8> = (0..LEN).map(|_| random.next() as u8).collect();
+            let (mut now, mut held) = (base.clone(), base.clone());
+            // Changes in some blocks only (one left alone between others).
+            for block in [0usize, 1, 3, 4] {
+                for _ in 0..1 + random.next() % 20 {
+                    let at = block * BLOCK + random.next() % BLOCK;
+                    let n = (random.next() % 900).min((block + 1) * BLOCK - at);
+                    for b in &mut now[at..at + n] {
+                        *b = random.next() as u8;
+                    }
+                }
+            }
+            let mut there = base.clone();
+            for _ in 0..random.next() % 80 {
+                there[random.next() % LEN] ^= 0x5a;
+            }
+            // Pieces: within a block each, some cut short, some parts left out.
+            let mut pieces: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
+            for block in 0..BLOCKS {
+                let lo = block * BLOCK + if round % 2 == 0 { 0 } else { random.next() % 64 };
+                let len = (block + 1) * BLOCK - lo - if round % 3 == 0 { random.next() % 64 } else { 0 };
+                let mut parts = vec![(0, len)];
+                if round % 4 == 1 {
+                    let a = random.next() % len;
+                    let b = (a + random.next() % 5000).min(len);
+                    parts = parts.into_iter().flat_map(|(x, y)| [(x, y.min(a)), (x.max(b), y)]).filter(|(x, y)| x < y).collect();
+                }
+                pieces.push((lo, parts));
+            }
+            // SAFETY: inside the view; the guard goes first.
+            unsafe {
+                crate::watch::writing(title.at, LEN);
+                std::ptr::copy_nonoverlapping(there.as_ptr(), title.at as *mut u8, LEN);
+            }
+            assert!(crate::watch::writes(title.at, title.at + LEN, true).is_some());
+            let asked = crate::watch::writes(title.at, title.at + LEN, true).expect("a view").0;
+            let mut notes = Notes::default();
+            let mut put = vec![u64::MAX; pieces.len()];
+            let mut done = |i: usize, bytes: u64| {
+                assert_eq!(put[i], u64::MAX, "once a piece");
+                put[i] = bytes;
+            };
+            Spans::with(|spans| {
+                for (i, (lo, parts)) in pieces.iter().enumerate() {
+                    // SAFETY: vectors of `LEN` bytes, which stay through the flush.
+                    unsafe {
+                        spans.push_at(title.at + lo, now.as_ptr().add(*lo), held.as_mut_ptr().add(*lo), parts, true, &mut notes, beside, std::ptr::null(), i, &mut done)
+                    };
+                }
+                spans.flush(&mut notes, &mut done);
+            });
+            notes.flush();
+            assert!(put.iter().all(|&p| p != u64::MAX), "round {round}: every piece done");
+            let (mut expect, mut expect_held) = (there.clone(), base.clone());
+            for (lo, parts) in &pieces {
+                for &(a, b) in parts {
+                    for i in lo + a..lo + b {
+                        if now[i] != base[i] {
+                            expect[i] = now[i];
+                            expect_held[i] = now[i];
+                        }
+                    }
+                }
+            }
+            assert!(held == expect_held, "beside={beside} round {round}: the copy");
+            assert!(title.bytes() == &expect[..], "beside={beside} round {round}: title memory");
+            let (_, written) = crate::watch::writes(title.at, title.at + LEN, true).expect("a view");
+            for (i, (lo, _)) in pieces.iter().enumerate() {
+                let block = (title.at + lo) / BLOCK;
+                let told = written.iter().any(|&(page, at)| page == block && at > asked);
+                assert!(told || put[i] == 0, "beside={beside} round {round}: piece {i} put {} bytes, not told", put[i]);
+            }
+        }
+    }
+}

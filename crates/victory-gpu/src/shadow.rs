@@ -10281,6 +10281,39 @@ impl Shadow {
         let skip = if skip.is_empty() { skip } else { joined(skip) };
         let mut parts: Vec<(usize, usize)> = Vec::new();
         let mut put = 0;
+        if crate::land::spans_on() {
+            // The direct pieces' guards opened together (`VICTORY_LAND_SPANS`).
+            let mut done = |i: usize, merged: u64| {
+                let (lo, hi, _) = pieces[i];
+                self.walls_merged(hi - lo, merged as usize);
+                if merged > 0 {
+                    self.check_gpu_ro_merge(self.start as usize + lo, hi - lo, "land_card");
+                    self.note_landing(lo, hi);
+                }
+                put += merged;
+            };
+            crate::land::Spans::with(|spans| {
+                for (i, &(lo, hi, now)) in pieces.iter().enumerate() {
+                    if lo >= hi || hi > self.len as usize {
+                        continue;
+                    }
+                    let slice: &[(usize, usize)] = if skip.is_empty() {
+                        &[(0, hi - lo)]
+                    } else {
+                        outside_sorted_into(lo, hi, &skip, &mut parts);
+                        &parts
+                    };
+                    self.fresh_touch(lo, hi);
+                    // SAFETY: as below; the bytes at `now` stay through the
+                    // flush (the caller's), and the lock is held through it.
+                    unsafe {
+                        spans.push(self.start as usize + lo, now as *const u8, self.data().add(lo), slice, true, notes, self, i, &mut done)
+                    };
+                }
+                spans.flush(notes, &mut done);
+            });
+            return put;
+        }
         for &(lo, hi, now) in pieces {
             if lo >= hi || hi > self.len as usize {
                 continue;
@@ -10306,6 +10339,46 @@ impl Shadow {
             }
             put += merged;
         }
+        put
+    }
+
+    /// [`Shadow::land_back`] of several pieces `(at, n)` of this copy, each
+    /// within one 64 KiB block of title memory, with the direct ones' guards
+    /// opened together ([`crate::land::spans_on`]): the lock and the
+    /// snapshot taken once for all of them. Returns the bytes put.
+    pub(crate) fn land_back_many(&self, pieces: &[(usize, usize)], notes: &mut crate::land::Notes) -> u64 {
+        let pieces_in = || pieces.iter().filter(|&&(at, n)| n > 0 && at + n <= self.len as usize);
+        let (from, to) = pieces_in().fold((usize::MAX, 0), |(a, b), &(at, n)| (a.min(at), b.max(at + n)));
+        if self.card.is_some() || from >= to {
+            return 0;
+        }
+        let waiting = std::time::Instant::now();
+        let _merging = self.merge_read_pages((self.start as usize + from) / PAGE, (self.start as usize + to).div_ceil(PAGE));
+        crate::land::spent(crate::land::stat::LOCK, waiting);
+        // As in `land_back`: the snapshot stays where it is until the range
+        // is done with (`copy_back_done`), which comes after this.
+        let Some(held) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(Vec::as_mut_ptr) else {
+            return 0;
+        };
+        let mut put = 0;
+        let mut done = |i: usize, merged: u64| {
+            if merged > 0 {
+                let (at, n) = pieces[i];
+                self.check_gpu_ro_merge(self.start as usize + at, n, "land_back");
+            }
+            put += merged;
+        };
+        crate::land::Spans::with(|spans| {
+            for (i, &(at, n)) in pieces.iter().enumerate() {
+                if n == 0 || at + n > self.len as usize {
+                    continue;
+                }
+                // SAFETY: as in `land_back`, for each piece; the lock is held
+                // and the snapshot stays through the flush.
+                unsafe { spans.push(self.start as usize + at, self.data().add(at), held.add(at), &[(0, n)], false, notes, self, i, &mut done) };
+            }
+            spans.flush(notes, &mut done);
+        });
         put
     }
 

@@ -7193,9 +7193,21 @@ impl RelayBack {
             land::each(jobs.len(), &|j| {
                 let working = std::time::Instant::now();
                 let mut notes = land::Notes::default();
-                for &p in &order[jobs[j].clone()] {
-                    let (i, at, n) = pieces[p];
-                    put[i].fetch_add(self.work[i].0.land_back(at, n, &mut notes), Ordering::Relaxed);
+                if land::spans_on() {
+                    // A copy's pieces side by side in the job at once: their
+                    // guards opened together (`VICTORY_LAND_SPANS`).
+                    let mut run: Vec<(usize, usize)> = Vec::new();
+                    for same in order[jobs[j].clone()].chunk_by(|&a, &b| pieces[a].0 == pieces[b].0) {
+                        let i = pieces[same[0]].0;
+                        run.clear();
+                        run.extend(same.iter().map(|&p| (pieces[p].1, pieces[p].2)));
+                        put[i].fetch_add(self.work[i].0.land_back_many(&run, &mut notes), Ordering::Relaxed);
+                    }
+                } else {
+                    for &p in &order[jobs[j].clone()] {
+                        let (i, at, n) = pieces[p];
+                        put[i].fetch_add(self.work[i].0.land_back(at, n, &mut notes), Ordering::Relaxed);
+                    }
                 }
                 *job_notes[j].lock().unwrap_or_else(|e| e.into_inner()) = notes;
                 land::spent(land::stat::BACK_ALL, working);
