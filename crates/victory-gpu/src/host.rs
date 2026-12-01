@@ -6543,7 +6543,7 @@ pub(crate) fn settle_now(why: usize) {
             let line = line();
             line.landed_items + line.taking + line.line.len() as u64
         };
-        relay_wait(why, |line| line.landed_items >= mark);
+        relay_wait(why, RelayClock::External, |line| line.landed_items >= mark);
         return;
     }
     let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
@@ -6601,7 +6601,7 @@ pub(crate) fn land_before_remap(address: u64, len: u64) {
         // Only until the flights that may write there have landed (the
         // thread that lands them works `written` out anew from those still
         // in the air).
-        relay_wait(WHY_SYNC, |line| !touches(&line.written, from, to));
+        relay_wait(WHY_SYNC, RelayClock::External, |line| !touches(&line.written, from, to));
     } else {
         settle_now(WHY_SYNC);
     }
@@ -6778,18 +6778,45 @@ fn late_threads() {
     });
 }
 
+/// Who calls [`relay_wait`]: only a caller that holds the submission lock
+/// may pause and restore that thread's work marker ([`working`]) and count
+/// its wait as the submitting thread standing ([`stood`]). A thread that
+/// holds none of our locks ([`settle_now`] unlocked, [`land_before_remap`])
+/// otherwise cleared the marker of whichever thread was submitting, then
+/// set it back after its own wait, and added its wait to the card clock and
+/// to texture-copy admission's input.
+#[derive(Clone, Copy)]
+enum RelayClock {
+    Submission,
+    External,
+}
+
+impl RelayClock {
+    fn suspend(self) -> Option<bool> {
+        matches!(self, Self::Submission).then(|| working(false))
+    }
+
+    fn resume(previous: Option<bool>, since: std::time::Instant) {
+        if let Some(was_working) = previous {
+            stood(since);
+            working(was_working);
+        }
+    }
+}
+
 /// With [`relay`]: waits until `done` says so of the line, looked at each
 /// time flights have landed. Counted as a settle for `why`, and its time
 /// as waiting for the card. The caller may hold the submission lock: the
-/// thread that lands flights never takes it.
-fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
+/// thread that lands flights never takes it. `clock` says whether it does
+/// ([`RelayClock`]).
+fn relay_wait(why: usize, clock: RelayClock, done: impl Fn(&Line) -> bool) {
     let mut line = line();
     if done(&line) {
         return;
     }
     LATE_STATS[1].fetch_add(1, Ordering::Relaxed);
     LATE_STATS[why].fetch_add(1, Ordering::Relaxed);
-    let was_working = working(false);
+    let was_working = clock.suspend();
     let waiting = std::time::Instant::now();
     let _waiting = crate::timeline::span(match why {
         WHY_SYNC => "waiting for landings: everything (a present, the sweep)",
@@ -6815,8 +6842,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
         line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
     }
     drop(line);
-    stood(waiting);
-    working(was_working);
+    RelayClock::resume(was_working, waiting);
     let us = waiting.elapsed().as_micros() as u64;
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
@@ -6831,6 +6857,63 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     blamed(why, us);
+}
+
+#[cfg(test)]
+mod relay_clock_tests {
+    use super::*;
+
+    /// A wait outside the submission lock leaves the work marker and the
+    /// card clock alone (no global state read or written).
+    #[test]
+    fn external_wait_neither_pauses_nor_restores() {
+        let previous = RelayClock::External.suspend();
+        assert_eq!(previous, None);
+        let since = std::time::Instant::now() - std::time::Duration::from_millis(5);
+        // Nothing to restore: must not call `stood` or `working`.
+        RelayClock::resume(previous, since);
+    }
+
+    #[test]
+    #[ignore = "uses the relay's global synchronization and clock in a fresh process"]
+    fn outside_wait_cannot_restore_submit_clock_and_nested_waits_can() {
+        assert!(!working(true));
+        line().settling = true;
+        let (entered, saw_enter) = std::sync::mpsc::sync_channel(1);
+        let outside = std::thread::spawn(move || {
+            relay_wait(WHY_SYNC, RelayClock::External, |line| {
+                if line.settling {
+                    let _ = entered.try_send(());
+                }
+                !line.settling
+            });
+        });
+        saw_enter.recv().unwrap();
+        // The waiter has released the line lock to sleep. The submitter can
+        // now finish, before the unrelated relay wait wakes.
+        let submitter_still_working = {
+            let mut state = line();
+            let was_working = working(false);
+            state.settling = false;
+            LINE_LANDED.notify_all();
+            was_working
+        };
+        outside.join().unwrap();
+        assert!(submitter_still_working);
+        assert!(!working(false), "outside wait restored another submitter's work marker");
+        assert_eq!(CARD_CLOCK_US[2].load(Ordering::Relaxed), 0);
+
+        let since = std::time::Instant::now();
+        assert!(!working(true));
+        let outer = RelayClock::Submission.suspend();
+        let inner = RelayClock::Submission.suspend();
+        assert_eq!(outer, Some(true));
+        assert_eq!(inner, Some(false));
+        RelayClock::resume(inner, since);
+        assert_eq!(WORKING[1].load(Ordering::Relaxed), 0);
+        RelayClock::resume(outer, since);
+        assert!(working(false), "outer owner did not recover its original state");
+    }
 }
 
 /// Fills of upload memory that wait only for flights, made beside the
@@ -9869,7 +9952,7 @@ impl Host {
             self.settle(&mut submitted, WHY_READ);
         } else if most && relay_exact() {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < late_most());
+            relay_wait(WHY_MOST, RelayClock::Submission, |line| line.lists < late_most());
         } else if most {
             self.settle(&mut submitted, WHY_MOST);
         } else {
@@ -10039,7 +10122,7 @@ impl Host {
             // nothing is being landed. Every point that settled before
             // comes here, so each still sees title memory, fences and
             // bottom-of-pipe values as after a settle.
-            relay_wait(why, |line| line.line.is_empty() && !line.settling);
+            relay_wait(why, RelayClock::Submission, |line| line.line.is_empty() && !line.settling);
             bury(FINISHED.load(Ordering::Acquire));
             return;
         }
@@ -10198,7 +10281,9 @@ impl Host {
             for _ in 0..3 {
                 #[cfg(feature = "diagnostics")]
                 blame_stale(&stale);
-                relay_wait(WHY_STALE, |_| stale.iter().all(|(shadow, from, to)| !shadow.writes_pending_in(*from, *to)));
+                relay_wait(WHY_STALE, RelayClock::Submission, |_| {
+                    stale.iter().all(|(shadow, from, to)| !shadow.writes_pending_in(*from, *to))
+                });
                 crate::watch::ask_once(ranges);
                 stale = stale_under_flights(runs);
                 if stale.is_empty() {
@@ -10332,7 +10417,7 @@ impl Host {
             } else if relay_exact() && why == WHY_READ {
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
-                relay_wait(why, |line| {
+                relay_wait(why, RelayClock::Submission, |line| {
                     blocked_by(line.blocking(), runs, false).is_none() && !card_steps::copied_read(&card_steps::copies(line), runs)
                 });
             } else {
