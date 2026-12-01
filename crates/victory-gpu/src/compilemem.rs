@@ -41,12 +41,14 @@
 //! floor. The soft floor is a count where the measured cost is small: on
 //! the 32 GB target with the title at 25-27 GB private, free physical memory
 //! sat at 270-900 MB for minutes after world entry; compiles measured 0-27
-//! MB on average and at most 275 MB, yet went one at a time, about one a
-//! second, and the pipelines a draw waited for queued behind them (337
+//! MB on average and at most 275 MB, yet went one at a time (58 started in
+//! 81 s), and the pipelines a draw waited for queued behind them (337
 //! compiles waited 726 s in all; run 20261201-065805-nb-warm-default). When
-//! free memory came back over the floor, four ran at once and 135 were made
-//! in 5 s with free memory holding at 1.5-1.9 GB. The allocation-just-failed
-//! rule above is kept, and commit stays the hard limit.
+//! free memory came back to 1.5-1.9 GB, up to four ran at once and 135 were
+//! made in 5 s with free memory holding (some of that speed may be single
+//! compiles running faster once the PC stopped paging). The
+//! allocation-just-failed rule above is kept, and commit stays the hard
+//! limit.
 //!
 //! shortcut: the private bytes of the process are the process's, not the
 //! compile's. Persistent allocations that stay committed when the compile
