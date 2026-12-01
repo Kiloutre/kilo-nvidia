@@ -251,27 +251,40 @@ pub(crate) fn untouched_zero(fresh: &Fresh, at: usize, bytes: &[u8]) -> bool {
     (at / PAGE..=(at + bytes.len() - 1) / PAGE).all(|p| fresh.untouched(p)) && all_zero(bytes)
 }
 
-/// A static page of zeros, for readers that would otherwise read a page
-/// never written ([`zero_source`]).
-pub(crate) static ZEROS: [u8; PAGE] = [0; PAGE];
+/// Static zeros, for readers that would otherwise read pages never written
+/// ([`zero_source`]): 64 KiB, so a run of such pages is a few moves.
+pub(crate) static ZEROS: [u8; 64 << 10] = [0; 64 << 10];
 
 /// Splits the move of `n` bytes from offset `a` of a fresh destination at
 /// `base` to `to` into moves (from, to, n) where the pieces in pages never
 /// written read from [`ZEROS`] instead: the destination's page is not
 /// touched (a read of a page never written faults it into memory).
+/// Neighbouring pieces of the same kind are one move (zeros up to 64 KiB).
 pub(crate) fn zero_source(fresh: &Fresh, base: usize, a: usize, to: usize, n: usize, out: &mut Vec<(usize, usize, usize)>) {
+    let zeros = ZEROS.as_ptr() as usize;
     let end = a + n;
     let mut p = a;
+    // Whether the last move pushed here reads zeros (none pushed yet: None).
+    let mut last_zero: Option<bool> = None;
     while p < end {
         let q = ((p / PAGE + 1) * PAGE).min(end);
-        let from = if fresh.untouched(p / PAGE) { ZEROS.as_ptr() as usize + p % PAGE } else { base + p };
         let dst = to + (p - a);
-        match out.last_mut() {
-            // Joined with the move before when both read the destination.
-            Some(last) if from != base + p || last.0 + last.2 != from || last.1 + last.2 != dst => out.push((from, dst, q - p)),
-            Some(last) => last.2 += q - p,
-            None => out.push((from, dst, q - p)),
+        let zero = fresh.untouched(p / PAGE);
+        let joined = match (last_zero, out.last_mut()) {
+            (Some(true), Some(last)) if zero && last.1 + last.2 == dst && last.0 - zeros + last.2 + (q - p) <= ZEROS.len() => {
+                last.2 += q - p;
+                true
+            }
+            (Some(false), Some(last)) if !zero && last.0 + last.2 == base + p && last.1 + last.2 == dst => {
+                last.2 += q - p;
+                true
+            }
+            _ => false,
+        };
+        if !joined {
+            out.push((if zero { zeros } else { base + p }, dst, q - p));
         }
+        last_zero = Some(zero);
         p = q;
     }
 }
@@ -447,6 +460,8 @@ mod tests {
         let mut sent = vec![0xffu8; LEN];
         zero_source(&fresh, dst as usize, 100, sent.as_mut_ptr() as usize + 100, LEN - 200, &mut moves);
         assert_eq!(moves.iter().map(|m| m.2).sum::<usize>(), LEN - 200);
+        // Zeros before page 5, page 5, zeros after: three moves.
+        assert_eq!(moves.len(), 3, "{moves:?}");
         for &(from, to, n) in &moves {
             // SAFETY: sources are the static zeros or the destination; the target is `sent`.
             unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, n) };
