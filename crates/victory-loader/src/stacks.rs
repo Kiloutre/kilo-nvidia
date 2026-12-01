@@ -179,9 +179,23 @@ pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
         unsafe { ResumeThread(thread) };
         return (frames, (0, 0, 0));
     }
-    // SAFETY: the TEB of a suspended thread of this process: its NT_TIB
-    // holds the stack base at +8 and the stack limit at +0x10.
-    let (high, low) = unsafe { (info.teb.add(1).read(), info.teb.add(2).read()) };
+    // The TEB's NT_TIB holds the stack base at +8 and the stack limit at
+    // +0x10. Read through the kernel, which fails instead of faulting: a
+    // thread on its way out can still be suspended while its TEB is freed
+    // (a direct read faulted the sampler's tests, with eight helpers and
+    // test threads ending around them).
+    let mut tib = [0usize; 3];
+    let mut read = 0usize;
+    // SAFETY: reads into `tib`, of the size given; the source may be gone.
+    let ok = unsafe {
+        ReadProcessMemory(GetCurrentProcess(), info.teb.cast(), tib.as_mut_ptr().cast(), size_of_val(&tib), &mut read)
+    } != 0;
+    if !ok {
+        // SAFETY: suspended above.
+        unsafe { ResumeThread(thread) };
+        return (frames, (0, 0, 0));
+    }
+    let (high, low) = (tib[1], tib[2]);
     // SAFETY: zeroed is a valid CONTEXT.
     let mut context = Aligned(unsafe { std::mem::zeroed() });
     context.0.ContextFlags = CONTEXT_FULL_AMD64;
