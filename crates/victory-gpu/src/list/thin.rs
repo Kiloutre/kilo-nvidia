@@ -125,6 +125,9 @@ impl Front {
         {
             recording.abandoned.store(true, Release);
         }
+        // Words not handed over are never translated: the boxed work in
+        // them is taken out here, not cleared with the words.
+        drop_untranslated(&self.words);
         self.words.clear();
         self.last = None;
     }
@@ -447,6 +450,11 @@ impl Recording {
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        // Only `chunks` were never translated; `kept` was, and `translate`
+        // took its boxed work out (dropping that again double-freed).
+        for stream in &inner.chunks {
+            drop_untranslated(stream);
+        }
         give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
         if inner.back != 0 {
             if !inner.closed {
@@ -459,6 +467,28 @@ impl Drop for Recording {
     }
 }
 
+/// Drops, unrun, the boxed work (`UPLOAD`, `EXTERNAL`) of a stream that is
+/// never translated. Only for such a stream: [`translate`] takes that work
+/// out of the streams it reads, and they keep the pointers.
+fn drop_untranslated(stream: &[u64]) {
+    let mut i = 0;
+    while i < stream.len() {
+        let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+        let Some(w) = stream.get(i + 1..i + 1 + len) else {
+            return;
+        };
+        i += 1 + len;
+        if op == UPLOAD && !w.is_empty() {
+            // SAFETY: made by `allocate_upload`, named once; never translated.
+            drop(unsafe { Box::from_raw(w[0] as *mut Upload) });
+        } else if op == EXTERNAL && !w.is_empty() {
+            // SAFETY: made by `put_external`, named once; never translated.
+            drop(unsafe { Box::from_raw(w[0] as *mut super::External) });
+        }
+    }
+}
+
+/// Puts streams back for reuse (their boxed work already taken out).
 fn give_back(streams: Vec<Vec<u64>>) {
     let mut words = held(&WORDS);
     for mut s in streams {
@@ -1625,7 +1655,24 @@ mod tests {
         let s = std::mem::take(&mut f.words);
         assert_eq!(super::translate(std::ptr::null(), &s, || false), (1, false));
         assert_eq!((ran.load(Relaxed), dropped.load(Relaxed)), (0, 3));
+        // Words never handed over and chunks never translated are dropped
+        // once, unrun, when let go of; a stream already translated (`kept`)
+        // is not dropped again.
+        let kept_chunk = vec![EXTERNAL | (1 << 16), Box::into_raw(Box::new(make())) as u64];
+        assert_eq!(super::translate(std::ptr::null(), &kept_chunk, || false), (1, false));
+        assert_eq!((ran.load(Relaxed), dropped.load(Relaxed)), (0, 4));
+        f.put(EXTERNAL, &[Box::into_raw(Box::new(make())) as u64]);
+        let r = Arc::new(Recording::new(0));
+        {
+            let mut inner = held(&r.inner);
+            inner.kept.push(kept_chunk);
+            inner.chunks.push_back(vec![EXTERNAL | (1 << 16), Box::into_raw(Box::new(make())) as u64]);
+        }
+        drop(r);
+        assert_eq!((ran.load(Relaxed), dropped.load(Relaxed)), (0, 5));
         f.recording = None;
+        drop(f);
+        assert_eq!((ran.load(Relaxed), dropped.load(Relaxed)), (0, 6));
     }
 
     /// Of the calls a stream holds, only those that leave the card idle
