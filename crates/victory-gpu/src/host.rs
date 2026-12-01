@@ -8738,6 +8738,7 @@ impl Host {
     /// # Safety
     /// The list is open, ranges are nonempty and within both buffers, and the
     /// caller keeps the destination and the returned upload alive through retirement.
+    #[cfg(test)]
     unsafe fn snapshot_private_ranges(&self, list: &ID3D12GraphicsCommandList, destination: &ID3D12Resource,
         source: *const u8, ranges: &[(usize, usize)]) -> ID3D12Resource {
         // SAFETY: the caller's: the ranges are inside the mirror.
