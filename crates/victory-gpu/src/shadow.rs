@@ -124,6 +124,9 @@ pub(crate) struct Shadow {
     /// buffer is new memory of its own: which of its pages were written
     /// ([`Shadow::fresh`]), and whether it stopped leaving pages out.
     one_fresh: Option<(crate::zeroskip::Fresh, std::sync::atomic::AtomicBool)>,
+    /// Of a one-sided copy in a buffer of its own: its [`ONE_SIDED_OWN`]
+    /// class and bytes.
+    own_class: Option<(u8, u64)>,
     /// A number no other copy has had. Its address is no name for a copy:
     /// one let go and another made may share it.
     id: u64,
@@ -335,28 +338,28 @@ impl Drop for CardCpu {
 /// Of a one-sided copy whose buffer is new memory of its own, with
 /// `VICTORY_ZERO_SKIP_SHARED=1`, also which of its pages were written
 /// ([`crate::zeroskip::shared_on`]).
+///
+/// The last is set for a one-sided copy in a buffer of its own
+/// ([`ONE_SIDED_OWN`]), whatever the switch.
 fn buffer_sides_fresh(size: u64, make_card: fn(u64) -> Option<ID3D12Resource>, counted: &AtomicU64)
-    -> Option<(ID3D12Resource, *mut u8, Option<CardCpu>, Option<crate::zeroskip::Fresh>)>
+    -> Option<(ID3D12Resource, *mut u8, Option<CardCpu>, Option<crate::zeroskip::Fresh>, bool)>
 {
     let host = host()?;
+    // (`shared_buffer_fresh` takes a buffer where `shared_buffer` would, and says whether it
+    // is one of its own.)
     let one_sided = |size: u64| {
-        if crate::zeroskip::shared_on() {
-            let (buffer, data, own) = host.shared_buffer_fresh(size)?;
-            let fresh = own.then(|| crate::zeroskip::Fresh::shared(size as usize));
-            Some((buffer, data, None, fresh))
-        } else {
-            let (buffer, data) = host.shared_buffer(size)?;
-            Some((buffer, data, None, None))
-        }
+        let (buffer, data, own) = host.shared_buffer_fresh(size)?;
+        let fresh = (own && crate::zeroskip::shared_on()).then(|| crate::zeroskip::Fresh::shared(size as usize));
+        Some((buffer, data, None, fresh, own))
     };
     if CardCpu::private_enabled() {
         if let Some(gpu) = make_card(size) {
             if mirror_lazy() {
                 LAZY_CPU[0].fetch_add(size, Ordering::Relaxed);
-                return Some((gpu, std::ptr::null_mut(), Some(CardCpu::Lazy { size, late: std::sync::OnceLock::new() }), None));
+                return Some((gpu, std::ptr::null_mut(), Some(CardCpu::Lazy { size, late: std::sync::OnceLock::new() }), None, false));
             }
             if let Some((cpu, data)) = CardCpu::allocate(size) {
-                return Some((gpu, data, Some(cpu), None));
+                return Some((gpu, data, Some(cpu), None, false));
             }
             counted.fetch_sub(size, Ordering::Relaxed);
             return None;
@@ -365,9 +368,34 @@ fn buffer_sides_fresh(size: u64, make_card: fn(u64) -> Option<ID3D12Resource>, c
     }
     let (buffer, data) = host.shared_buffer(size)?;
     Some(match make_card(size) {
-        Some(gpu) => (gpu, data, Some(CardCpu::Shared(buffer)), None),
-        None => (buffer, data, None, None),
+        Some(gpu) => (gpu, data, Some(CardCpu::Shared(buffer)), None, false),
+        None => (buffer, data, None, None, false),
     })
+}
+
+/// One-sided host copies (no card side) alive in a write-back buffer of
+/// their own (`Host::shared_buffer_own`: the page census's private 1-16 MB
+/// blocks), as (count, bytes) by buffer size: up to 4 MiB, to 8, to 16, past
+/// 16 MiB.
+pub(crate) static ONE_SIDED_OWN: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// [`ONE_SIDED_OWN`]'s size class of a buffer of `size` bytes.
+fn one_sided_class(size: u64) -> u8 {
+    match size {
+        ..=0x40_0000 => 0,
+        ..=0x80_0000 => 1,
+        ..=0x100_0000 => 2,
+        _ => 3,
+    }
+}
+
+/// Counts a one-sided copy in a buffer of its own of `size` bytes in
+/// [`ONE_SIDED_OWN`] while it lives (`Shadow::own_class`).
+fn one_sided_own(shadow: &mut Shadow, size: u64) {
+    let class = one_sided_class(size);
+    ONE_SIDED_OWN[2 * class as usize].fetch_add(1, Ordering::Relaxed);
+    ONE_SIDED_OWN[2 * class as usize + 1].fetch_add(size, Ordering::Relaxed);
+    shadow.own_class = Some((class, size));
 }
 
 /// One-sided host copies that left zero pages out until shaders were
@@ -6615,6 +6643,10 @@ impl Drop for Shadow {
         if self.card.is_some() && self.fallback.0 > 0 {
             SYSTEM_SECOND_SIDE_BYTES.fetch_sub(self.fallback.0, Ordering::Relaxed);
         }
+        if let Some((class, size)) = self.own_class {
+            ONE_SIDED_OWN[2 * class as usize].fetch_sub(1, Ordering::Relaxed);
+            ONE_SIDED_OWN[2 * class as usize + 1].fetch_sub(size, Ordering::Relaxed);
+        }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
         if *self.wc.get_mut() == WC_LEFT_COUNTED {
@@ -7490,6 +7522,7 @@ impl Shadow {
             unsized_asks: AtomicU64::new(0),
             written: Default::default(),
             one_fresh: None,
+            own_class: None,
             id: {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 NEXT.fetch_add(1, Ordering::Relaxed)
@@ -11046,7 +11079,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
             entry.shadow = Some(shadow);
             return BufferHit::Found(entry.shadow.clone());
         }
-        let Some((buffer, data, cpu, one_fresh)) = buffer_sides_fresh(size, card_for, &CARD_BYTES[0]) else {
+        let Some((buffer, data, cpu, one_fresh, own)) = buffer_sides_fresh(size, card_for, &CARD_BYTES[0]) else {
             // The copy made on a later ask forwards to the old one still.
             if let Some(chain) = moved {
                 MOVED_FROM.lock().unwrap_or_else(|e| e.into_inner()).push((key, chain, crate::host::now_ms()));
@@ -11089,6 +11122,9 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
         }
         let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
         shadow.one_fresh = one_fresh.map(|f| (f, std::sync::atomic::AtomicBool::new(false)));
+        if own {
+            one_sided_own(&mut shadow, size);
+        }
         shadow.card = card;
         follows(&shadow, moved);
         // Both sides were just made, as zeros (a committed buffer, a pool's piece zeroed before
@@ -11648,7 +11684,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     }
     let card_side: fn(u64) -> Option<ID3D12Resource> =
         |len| if card_late() > 0 && !windows_own() { None } else { window_card_for(len) };
-    let (buffer, data, cpu, one_fresh) = buffer_sides_fresh(len, card_side, &WINDOW_CARD_BYTES)?;
+    let (buffer, data, cpu, one_fresh, own) = buffer_sides_fresh(len, card_side, &WINDOW_CARD_BYTES)?;
     let card = cpu.map(|staging| {
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} on the card"));
         if let Some(cpu) = staging.shared() {
@@ -11676,6 +11712,9 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     );
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.one_fresh = one_fresh.map(|f| (f, std::sync::atomic::AtomicBool::new(false)));
+    if own {
+        one_sided_own(&mut shadow, len);
+    }
     shadow.window = true;
     shadow.card = card;
     // Both sides were just made, as zeros, as a title buffer's are (`buffer_sides`: a fresh

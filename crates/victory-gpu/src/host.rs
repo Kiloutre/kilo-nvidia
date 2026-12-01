@@ -7351,6 +7351,20 @@ fn late_line(frames: f64) {
                     "copies in the card's memory with no CPU mirror (VICTORY_MIRROR_LAZY): without_mib of them alive;                      mirrors made late when shaders first may write a copy, in all"
                 );
             }
+            let own: Vec<u64> = crate::shadow::ONE_SIDED_OWN.iter().map(|n| n.load(Ordering::Relaxed)).collect();
+            if own.iter().any(|&n| n != 0) {
+                tracing::info!(
+                    "one-sided host copies in write-back buffers of their own, alive (count, MB): up to 4 MiB {} {}, to 8 MiB {} {}, to 16 MiB {} {}, past 16 MiB {} {}",
+                    own[0],
+                    own[1] >> 20,
+                    own[2],
+                    own[3] >> 20,
+                    own[4],
+                    own[5] >> 20,
+                    own[6],
+                    own[7] >> 20
+                );
+            }
             if crate::zeroskip::shared_on() {
                 let z = &crate::zeroskip::SHARED_STATS;
                 tracing::info!(
