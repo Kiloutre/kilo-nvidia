@@ -6817,6 +6817,14 @@ pub(crate) fn live_copies() -> [u64; 2] {
     [LIVE[0].load(Ordering::Relaxed), LIVE[1].load(Ordering::Relaxed)]
 }
 
+/// The snapshot buffers kept for reuse ([`give_back`]) and the bytes they reserve, in our Rust
+/// heap (mimalloc's arenas): for the always-on `process memory:` line (`crate::procmem`) and
+/// [`memory`].
+pub(crate) fn snapshot_pool() -> [u64; 2] {
+    let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    [pool.idle.len() as u64, pool.idle.iter().map(|v| v.bytes.capacity() as u64).sum::<u64>()]
+}
+
 /// Where the host copies' bytes are, for the always-on `process memory:` line
 /// (`crate::procmem`): CPU mirrors in temporary file views (mapped, not private
 /// commit), CPU mirrors in pageable private memory, GPU-visible sides in system
@@ -6854,13 +6862,7 @@ pub(crate) fn memory() -> [u64; 6] {
             .sum();
         (seen.len() as u64, bytes)
     };
-    let (kept, kept_bytes) = {
-        let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            pool.idle.len() as u64,
-            pool.idle.iter().map(|v| v.bytes.capacity() as u64).sum::<u64>(),
-        )
-    };
+    let [kept, kept_bytes] = snapshot_pool();
     [
         LIVE[0].load(Ordering::Relaxed),
         LIVE[1].load(Ordering::Relaxed),

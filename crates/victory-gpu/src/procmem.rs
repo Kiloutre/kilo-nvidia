@@ -392,6 +392,7 @@ fn log() {
         crate::resource::title_memory_from_ours(),
         [AUDIO_BLOCKS[0].load(Relaxed), AUDIO_BLOCKS[1].load(Relaxed)],
         crate::texture::READ_HELD.load(Relaxed),
+        crate::shadow::snapshot_pool(),
         crate::heapcount::live(),
     );
     let biggest: Vec<String> = census
@@ -453,22 +454,24 @@ fn log() {
 
 /// The line's part on our Rust heap: the arenas' shape from the walk, the title memory given out
 /// of it ([`crate::resource::title_memory_from_ours`] and the title's audio memory, [`audio_block`]:
-/// the title's, though at host addresses), and with
-/// `VICTORY_HEAP_COUNT=1` our live blocks ([`crate::heapcount::live`]) and what the arenas have
-/// committed beyond them (mimalloc's own keeping: freed pages not decommitted yet, pages partly
+/// the title's, though at host addresses), the layer's own holders that the census cannot tell
+/// apart (texture read buffers, the snapshot pool), and with `VICTORY_HEAP_COUNT=1` our live blocks
+/// ([`crate::heapcount::live`]) and what the arenas have committed beyond them (mimalloc's own keeping: freed pages not decommitted yet, pages partly
 /// used, its bookkeeping).
 pub(crate) fn rust_heap_text(
     arenas: &Arenas,
     title_from_ours: [u64; 2],
     audio: [u64; 2],
     texture_reads: u64,
+    snapshots: [u64; 2],
     live: Option<[u64; 2 * crate::heapcount::CLASSES]>,
 ) -> String {
     let mb = |b: u64| b >> 20;
     let mut text = format!(
         "; private reservations of 1 GiB at host addresses (the shape of mimalloc's arenas, our Rust heap): {}, {} MB \
          committed; of our heap, title memory given out (heaps the title made, descriptor heaps): {} blocks, {} MB; \
-         the title's audio memory: {} blocks, {} MB; the threads' texture read buffers {} MB",
+         the title's audio memory: {} blocks, {} MB; the threads' texture read buffers {} MB; \
+         snapshot buffers kept for reuse {} ({} MB)",
         arenas.count,
         mb(arenas.committed),
         title_from_ours[0],
@@ -476,6 +479,8 @@ pub(crate) fn rust_heap_text(
         audio[0],
         mb(audio[1]),
         mb(texture_reads),
+        snapshots[0],
+        mb(snapshots[1]),
     );
     if let Some(l) = live {
         const C: usize = crate::heapcount::CLASSES;
@@ -601,20 +606,21 @@ mod tests {
     fn the_rust_heap_part_says_live_blocks_only_when_counted() {
         const MB: u64 = 1 << 20;
         let a = Arenas { count: 6, committed: 5620 * MB };
-        let off = rust_heap_text(&a, [3, 700 * MB], [2, 658 * MB], 96 * MB, None);
+        let off = rust_heap_text(&a, [3, 700 * MB], [2, 658 * MB], 96 * MB, [7, 300 * MB], None);
         assert!(off.contains(": 6, 5620 MB committed"), "{off}");
         assert!(off.contains("descriptor heaps): 3 blocks, 700 MB"), "{off}");
         assert!(off.contains("the title's audio memory: 2 blocks, 658 MB"), "{off}");
         assert!(off.contains("texture read buffers 96 MB"), "{off}");
+        assert!(off.contains("snapshot buffers kept for reuse 7 (300 MB)"), "{off}");
         assert!(!off.contains("VICTORY_HEAP_COUNT"), "{off}");
         // Bytes by class, then blocks by class.
         let live = [100 * MB, 200 * MB, 300 * MB, 400 * MB, 1000 * MB, 5, 6, 7, 8, 9];
-        let on = rust_heap_text(&a, [0, 0], [0, 0], 0, Some(live));
+        let on = rust_heap_text(&a, [0, 0], [0, 0], 0, [0, 0], Some(live));
         assert!(on.contains("2000 MB in 35 blocks"), "{on}");
         assert!(on.contains("larger 1000 MB in 9"), "{on}");
         assert!(on.contains("beyond them 3620 MB"), "{on}");
         // Live bytes over the arenas' commit (blocks outside arenas): no wrap.
-        let over = rust_heap_text(&Arenas { count: 0, committed: 0 }, [0, 0], [0, 0], 0, Some(live));
+        let over = rust_heap_text(&Arenas { count: 0, committed: 0 }, [0, 0], [0, 0], 0, [0, 0], Some(live));
         assert!(over.contains("beyond them 0 MB"), "{over}");
     }
 
