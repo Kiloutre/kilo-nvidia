@@ -79,7 +79,7 @@ fn alias_roundtrips(two_sided: bool) {
     let [base, alias] = memory.views;
     assert!(crate::inplace::native_stretch(base, BYTES).is_none(), "file import is excluded");
     let (buffer, data, cpu) = if two_sided {
-        super::buffer_sides(BYTES as u64, super::card_for, &super::CARD_BYTES[0]).expect("two-sided buffer")
+        super::buffer_sides_fresh(BYTES as u64, super::card_for, &super::CARD_BYTES[0]).map(|(b, d, c, _)| (b, d, c)).expect("two-sided buffer")
     } else {
         let (buffer, data) = host.shared_buffer(BYTES as u64).expect("copy-only host buffer");
         (buffer, data, None)

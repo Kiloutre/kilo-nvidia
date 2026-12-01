@@ -7351,6 +7351,16 @@ fn late_line(frames: f64) {
                     "copies in the card's memory with no CPU mirror (VICTORY_MIRROR_LAZY): without_mib of them alive;                      mirrors made late when shaders first may write a copy, in all"
                 );
             }
+            if crate::zeroskip::shared_on() {
+                let z = &crate::zeroskip::SHARED_STATS;
+                tracing::info!(
+                    "zero pages of title memory left out of fresh one-sided host copies (VICTORY_ZERO_SKIP_SHARED=1), since the start: {} MB left out, {} MB written, {} pages left out after a look at them in memory; copies that stopped leaving out as shaders may write them: {}",
+                    z[0].load(Ordering::Relaxed) >> 20,
+                    z[1].load(Ordering::Relaxed) >> 20,
+                    z[2].load(Ordering::Relaxed),
+                    crate::shadow::ZERO_SKIP_SHARED_STOPPED.load(Ordering::Relaxed)
+                );
+            }
             if crate::zeroskip::on() {
                 let z = &crate::zeroskip::STATS;
                 tracing::info!(
@@ -18092,6 +18102,22 @@ impl Host {
             return Some(made);
         }
         self.shared_buffer_now(size)
+    }
+
+    /// [`Host::shared_buffer`], and whether the buffer is an allocation of
+    /// its own made now ([`Host::shared_buffer_own`]): new memory that no
+    /// one wrote, not a piece of a block or one made ahead
+    /// (`crate::zeroskip::shared_on`).
+    pub(crate) fn shared_buffer_fresh(&self, size: u64) -> Option<(ID3D12Resource, *mut u8, bool)> {
+        if size == crate::ahead::SIZE
+            && let Some((buffer, data)) = crate::ahead::shared()
+        {
+            return Some((buffer, data, false));
+        }
+        if let Some((buffer, data)) = crate::pool::cpu_buffer(&self.device, crate::pool::CpuBuffer::Shared, size) {
+            return Some((buffer, data, false));
+        }
+        self.shared_buffer_own(size).map(|(buffer, data)| (buffer, data, true))
     }
 
     /// [`Host::shared_buffer`], made now.

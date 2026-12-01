@@ -43,6 +43,30 @@ pub(crate) const PAGE: usize = 4096;
 /// written, and pages left out after a look at the working set.
 pub(crate) static STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// [`STATS`] of the one-sided host copies ([`shared_on`]).
+pub(crate) static SHARED_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Whether copies into the fresh buffers of one-sided host copies of title
+/// memory leave out zero pages (`VICTORY_ZERO_SKIP_SHARED=1`; off by
+/// default; apart from [`on`]).
+///
+/// Those copies have no card side: their buffer, a write-back system-memory
+/// buffer of their own (`Host::shared_buffer_own`, the page census's ~400
+/// private blocks of 1-16 MB, 69% zero), is what shaders read. Shaders may
+/// write it too, so a copy leaves pages out only while no shader write was
+/// ever declared for it, and no store by address kept (`Shadow::fresh`):
+/// from the first such declaration on, it writes every page as before.
+/// Pooled pieces (up to 4 MiB, cut from 64 MiB blocks and zeroed by the CPU
+/// on reuse) and buffers made ahead are not fresh and are left as they are.
+///
+/// It saves memory only where the driver does not put such a buffer in
+/// memory as it makes it: the AMD driver on the helper PC does (test
+/// `d3d12_write_back_buffers_physical_cost`), so there it saves nothing.
+pub(crate) fn shared_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::live_once!("VICTORY_ZERO_SKIP_SHARED", ON, |live| crate::live::var_os(&live, "VICTORY_ZERO_SKIP_SHARED").is_some_and(|v| v == "1"))
+}
+
 /// Whether copies into fresh CPU sides leave out zero pages
 /// (`VICTORY_ZERO_SKIP=1`). Read when a copy is made: a copy made while it
 /// was off keeps writing every page.
@@ -56,6 +80,8 @@ pub(crate) fn on() -> bool {
 pub(crate) struct Fresh {
     written: Box<[AtomicU64]>,
     len: usize,
+    /// Where [`copy`] and [`put`] count ([`STATS`] or [`SHARED_STATS`]).
+    stats: &'static [AtomicU64; 3],
 }
 
 impl Fresh {
@@ -63,7 +89,13 @@ impl Fresh {
     /// Its first byte must lie at the start of a kernel page.
     pub(crate) fn new(len: usize) -> Self {
         let pages = len.div_ceil(PAGE);
-        Self { written: (0..pages.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(), len }
+        Self { written: (0..pages.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(), len, stats: &STATS }
+    }
+
+    /// [`Fresh::new`] for a one-sided host copy's buffer ([`shared_on`]):
+    /// counted in [`SHARED_STATS`].
+    pub(crate) fn shared(len: usize) -> Self {
+        Self { stats: &SHARED_STATS, ..Self::new(len) }
     }
 
     /// The bytes it is of.
@@ -234,10 +266,10 @@ pub(crate) unsafe fn put(base: *mut u8, fresh: &Fresh, at: usize, bytes: &[u8]) 
             p = q;
         }
     });
-    STATS[0].fetch_add(skipped as u64, Ordering::Relaxed);
-    STATS[1].fetch_add((end - at - skipped) as u64, Ordering::Relaxed);
+    fresh.stats[0].fetch_add(skipped as u64, Ordering::Relaxed);
+    fresh.stats[1].fetch_add((end - at - skipped) as u64, Ordering::Relaxed);
     if looked_skipped != 0 {
-        STATS[2].fetch_add(looked_skipped, Ordering::Relaxed);
+        fresh.stats[2].fetch_add(looked_skipped, Ordering::Relaxed);
     }
     skipped
 }

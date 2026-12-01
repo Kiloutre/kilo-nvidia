@@ -120,6 +120,10 @@ pub(crate) struct Shadow {
     unsized_asks: AtomicU64,
     /// Whether shaders were ever declared to write it.
     written: std::sync::atomic::AtomicBool,
+    /// With `VICTORY_ZERO_SKIP_SHARED=1`, of a copy with no card side whose
+    /// buffer is new memory of its own: which of its pages were written
+    /// ([`Shadow::fresh`]), and whether it stopped leaving pages out.
+    one_fresh: Option<(crate::zeroskip::Fresh, std::sync::atomic::AtomicBool)>,
     /// A number no other copy has had. Its address is no name for a copy:
     /// one let go and another made may share it.
     id: u64,
@@ -327,31 +331,49 @@ impl Drop for CardCpu {
 
 /// Allocate the GPU side first only for the private-mirror experiment. The
 /// stock path keeps its allocation order and neither path allocates an unused mirror.
-fn buffer_sides(size: u64, make_card: fn(u64) -> Option<ID3D12Resource>, counted: &AtomicU64)
-    -> Option<(ID3D12Resource, *mut u8, Option<CardCpu>)>
+///
+/// Of a one-sided copy whose buffer is new memory of its own, with
+/// `VICTORY_ZERO_SKIP_SHARED=1`, also which of its pages were written
+/// ([`crate::zeroskip::shared_on`]).
+fn buffer_sides_fresh(size: u64, make_card: fn(u64) -> Option<ID3D12Resource>, counted: &AtomicU64)
+    -> Option<(ID3D12Resource, *mut u8, Option<CardCpu>, Option<crate::zeroskip::Fresh>)>
 {
     let host = host()?;
+    let one_sided = |size: u64| {
+        if crate::zeroskip::shared_on() {
+            let (buffer, data, own) = host.shared_buffer_fresh(size)?;
+            let fresh = own.then(|| crate::zeroskip::Fresh::shared(size as usize));
+            Some((buffer, data, None, fresh))
+        } else {
+            let (buffer, data) = host.shared_buffer(size)?;
+            Some((buffer, data, None, None))
+        }
+    };
     if CardCpu::private_enabled() {
         if let Some(gpu) = make_card(size) {
             if mirror_lazy() {
                 LAZY_CPU[0].fetch_add(size, Ordering::Relaxed);
-                return Some((gpu, std::ptr::null_mut(), Some(CardCpu::Lazy { size, late: std::sync::OnceLock::new() })));
+                return Some((gpu, std::ptr::null_mut(), Some(CardCpu::Lazy { size, late: std::sync::OnceLock::new() }), None));
             }
             if let Some((cpu, data)) = CardCpu::allocate(size) {
-                return Some((gpu, data, Some(cpu)));
+                return Some((gpu, data, Some(cpu), None));
             }
             counted.fetch_sub(size, Ordering::Relaxed);
             return None;
         }
-        let (buffer, data) = host.shared_buffer(size)?;
-        return Some((buffer, data, None));
+        return one_sided(size);
     }
     let (buffer, data) = host.shared_buffer(size)?;
     Some(match make_card(size) {
-        Some(gpu) => (gpu, data, Some(CardCpu::Shared(buffer))),
-        None => (buffer, data, None),
+        Some(gpu) => (gpu, data, Some(CardCpu::Shared(buffer)), None),
+        None => (buffer, data, None, None),
     })
 }
+
+/// One-sided host copies that left zero pages out until shaders were
+/// declared to write them, or stores by address were kept
+/// ([`Shadow::fresh`]): from then on they write every page.
+pub(crate) static ZERO_SKIP_SHARED_STOPPED: AtomicU64 = AtomicU64::new(0);
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
 /// shaders see.
@@ -7467,6 +7489,7 @@ impl Shadow {
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
             unsized_asks: AtomicU64::new(0),
             written: Default::default(),
+            one_fresh: None,
             id: {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 NEXT.fetch_add(1, Ordering::Relaxed)
@@ -9592,8 +9615,31 @@ impl Shadow {
 
     /// With `VICTORY_ZERO_SKIP=1`, of a copy whose CPU side is the CPU's own
     /// fresh memory: which of its pages were ever written ([`crate::zeroskip`]).
+    ///
+    /// Of a copy with no card side (`VICTORY_ZERO_SKIP_SHARED=1`), only while
+    /// no shader was ever declared to write it and no store by address is
+    /// kept: shaders write its buffer itself, which says nothing of which
+    /// pages. From the first such declaration on it is `None` for good, and
+    /// every page is written and read as before.
     pub(crate) fn fresh(&self) -> Option<&crate::zeroskip::Fresh> {
-        self.card.as_ref()?.staging.fresh()
+        if let Some(card) = &self.card {
+            return card.staging.fresh();
+        }
+        let (fresh, stopped) = self.one_fresh.as_ref()?;
+        if stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        if self.written.load(Ordering::Acquire)
+            || self.changes_only.load(Ordering::Acquire)
+            || self.place.is_some()
+            || self.taken_over.load(Ordering::Acquire)
+        {
+            if !stopped.swap(true, Ordering::AcqRel) {
+                ZERO_SKIP_SHARED_STOPPED.fetch_add(1, Ordering::Relaxed);
+            }
+            return None;
+        }
+        Some(fresh)
     }
 
     /// Offsets `[from, to)` of the CPU side are about to be written by
@@ -10182,6 +10228,82 @@ mod land_tests {
             arena: super::Arena::No,
         });
         Some(shadow)
+    }
+
+    /// `VICTORY_ZERO_SKIP_SHARED=1`: a one-sided host copy in a write-back
+    /// buffer of its own (`Host::shared_buffer_own`) leaves the zero pages
+    /// of its title memory unwritten while no shader write is declared, reads
+    /// back exactly through refreshes, and from a declared shader write on
+    /// writes every page (and its zeros) as before.
+    #[test]
+    fn one_sided_copies_leave_zero_pages_until_shaders_may_write() {
+        const PAGES: usize = 64;
+        const LEN: usize = PAGES * crate::zeroskip::PAGE;
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU
+        };
+        let title = memory(LEN, false);
+        for demand_zero in [false, true] {
+        let Some((buffer, mut data)) = host.shared_buffer_own(LEN as u64) else {
+            return;
+        };
+        if demand_zero {
+            // The same over fresh demand-zero process pages, as a driver that does not put a
+            // new buffer in memory would give (the buffer is only a name here).
+            data = memory(LEN, false) as *mut u8;
+        }
+        // SAFETY: a fresh title for each round.
+        unsafe { std::ptr::write_bytes(title as *mut u8, 0, LEN) };
+        let mut shadow = Shadow::new(buffer, data, 0, title as u64, LEN as u64);
+        shadow.one_fresh = Some((crate::zeroskip::Fresh::shared(LEN), AtomicBool::new(false)));
+        // SAFETY: the title memory and the buffer's mapping, LEN bytes each.
+        let title_bytes = || unsafe { std::slice::from_raw_parts_mut(title as *mut u8, LEN) };
+        let held = || unsafe { std::slice::from_raw_parts(data.cast_const(), LEN) }.to_vec();
+        let resident = || {
+            use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            let mut q: Vec<PSAPI_WORKING_SET_EX_INFORMATION> = (0..PAGES)
+                .map(|p| PSAPI_WORKING_SET_EX_INFORMATION { VirtualAddress: (data as usize + p * crate::zeroskip::PAGE) as *mut _, VirtualAttributes: unsafe { std::mem::zeroed() } })
+                .collect();
+            // SAFETY: plain query of our own pages.
+            unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), q.as_mut_ptr().cast(), (q.len() * size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32) };
+            q.iter().filter(|e| unsafe { e.VirtualAttributes.Flags } & 1 != 0).count()
+        };
+        let as_made = resident();
+        // Every 8th page holds bytes.
+        for p in (0..PAGES).step_by(8) {
+            title_bytes()[p * crate::zeroskip::PAGE + 17] = p as u8 + 1;
+        }
+        assert!(shadow.fresh().is_some());
+        shadow.copy(title, title + LEN);
+        // (Counted before the readback, which faults every page in.)
+        let after_first = resident();
+        assert_eq!(held(), title_bytes().to_vec());
+        eprintln!("one-sided copy of {PAGES} pages (demand-zero destination: {demand_zero}): in memory as made {as_made}, after the first refresh {after_first} (8 hold bytes)");
+        if demand_zero {
+            assert_eq!(as_made, 0);
+        }
+        if as_made == 0 {
+            assert_eq!(after_first, PAGES / 8, "zero pages left out of memory");
+        }
+        // Refreshes: a page going to zero, a new page with bytes.
+        title_bytes()[17] = 0;
+        title_bytes()[3 * crate::zeroskip::PAGE] = 7;
+        shadow.copy(title, title + LEN);
+        assert_eq!(held(), title_bytes().to_vec());
+        // Shaders may write it from now on: no page is left out any more.
+        shadow.written.store(true, Ordering::Release);
+        let stopped = super::ZERO_SKIP_SHARED_STOPPED.load(Ordering::Relaxed);
+        assert!(shadow.fresh().is_none());
+        assert_eq!(super::ZERO_SKIP_SHARED_STOPPED.load(Ordering::Relaxed), stopped + 1);
+        // A shader's bytes in a page never written; the title's zeros there go over them.
+        // SAFETY: inside the mapping.
+        unsafe { data.add(5 * crate::zeroskip::PAGE + 40).write(0x55) };
+        shadow.copy(title, title + LEN);
+        assert_eq!(held(), title_bytes().to_vec());
+        assert!(shadow.fresh().is_none());
+        assert_eq!(super::ZERO_SKIP_SHARED_STOPPED.load(Ordering::Relaxed), stopped + 1, "counted once");
+        }
     }
 
     /// Memory that stays (`crate::watch` knows its addresses): private, or a
@@ -10924,7 +11046,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
             entry.shadow = Some(shadow);
             return BufferHit::Found(entry.shadow.clone());
         }
-        let Some((buffer, data, cpu)) = buffer_sides(size, card_for, &CARD_BYTES[0]) else {
+        let Some((buffer, data, cpu, one_fresh)) = buffer_sides_fresh(size, card_for, &CARD_BYTES[0]) else {
             // The copy made on a later ask forwards to the old one still.
             if let Some(chain) = moved {
                 MOVED_FROM.lock().unwrap_or_else(|e| e.into_inner()).push((key, chain, crate::host::now_ms()));
@@ -10966,6 +11088,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
             );
         }
         let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
+        shadow.one_fresh = one_fresh.map(|f| (f, std::sync::atomic::AtomicBool::new(false)));
         shadow.card = card;
         follows(&shadow, moved);
         // Both sides were just made, as zeros (a committed buffer, a pool's piece zeroed before
@@ -11525,7 +11648,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     }
     let card_side: fn(u64) -> Option<ID3D12Resource> =
         |len| if card_late() > 0 && !windows_own() { None } else { window_card_for(len) };
-    let (buffer, data, cpu) = buffer_sides(len, card_side, &WINDOW_CARD_BYTES)?;
+    let (buffer, data, cpu, one_fresh) = buffer_sides_fresh(len, card_side, &WINDOW_CARD_BYTES)?;
     let card = cpu.map(|staging| {
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} on the card"));
         if let Some(cpu) = staging.shared() {
@@ -11552,6 +11675,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
         "loose memory copied to the host"
     );
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    shadow.one_fresh = one_fresh.map(|f| (f, std::sync::atomic::AtomicBool::new(false)));
     shadow.window = true;
     shadow.card = card;
     // Both sides were just made, as zeros, as a title buffer's are (`buffer_sides`: a fresh
