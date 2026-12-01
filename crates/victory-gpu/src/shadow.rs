@@ -1421,8 +1421,10 @@ fn second_side_in_system_memory(on_card: bool, card_all: bool, one_side: bool, s
 /// Whether a refresh of a title buffer's copy, or of a window of memory outside buffers, with two
 /// sides leaves title zeros unwritten where both sides still hold the zeros they were made with
 /// (`VICTORY_COPY_SKIP_ZERO=1`; off by default; read when a copy is made, and by the refreshes of
-/// the copies made with it). Windows only while they do not grow ([`grow`]: a longer window's
-/// refreshes are forwarded to the shorter ones it took the place of); ray-tracing arenas never.
+/// the copies made with it). Growing windows ([`grow`]) too: each window has its own bits over
+/// its own two sides, and a longer window's refreshes and declared writes forwarded to the shorter
+/// ones it took the place of ([`Shadow::forward`]) act on those windows' sides and bits only.
+/// Ray-tracing arenas never.
 ///
 /// The page census of 2026-12-01 found 1,618 of the CPU mirrors' 2,786 resident MiB all zero.
 /// A mirror page is in memory only once something touched it, and [`Shadow::copy`] and
@@ -1641,6 +1643,133 @@ mod skip_zero_tests {
             assert_eq!(cpu[from..to], title[from..to], "round {round}");
             assert_eq!(card, cpu, "round {round}");
         }
+    }
+
+    /// With `VICTORY_WINDOW_GROW=1` a longer window takes the place of a shorter one over the same
+    /// title memory, and its refreshes go to the shorter one too while a slot shows it
+    /// (`Shadow::forward`). Shaders write through either one's card side once a UAV is made on it
+    /// (all its bits cleared, as `uav_made`), and what they wrote is copied back into title memory
+    /// and that window's CPU side (`card_merge`); the other sees it only at its next refresh. Each
+    /// window keeps its own bits: after every step both sides of each are equal, equal the title
+    /// over what was just refreshed, and are zeros wherever a bit is still set. The Python port
+    /// `scripts/model_grown_windows.py` runs the same steps.
+    #[test]
+    fn a_grown_window_and_the_one_it_took_over_keep_their_own_bits() {
+        use std::sync::atomic::AtomicU64;
+        struct Window {
+            start: usize,
+            cpu: Vec<u8>,
+            card: Vec<u8>,
+            bits: Box<[AtomicU64]>,
+        }
+        impl Window {
+            fn new(start: usize, len: usize) -> Self {
+                Window { start, cpu: vec![0; len], card: vec![0; len], bits: zero_bits(len) }
+            }
+            /// A refresh of the part of title bytes `[x, y)` in this window; the bytes left.
+            fn refresh(&mut self, title: &[u8], x: usize, y: usize) -> usize {
+                let (from, to) = (x.max(self.start), y.min(self.start + self.cpu.len()));
+                if from >= to {
+                    return 0;
+                }
+                let s = self.start;
+                let bits = &self.bits;
+                let (runs, left) =
+                    zero_skip_runs(from - s, to - s, |b| zero_bit(bits, b), |p, q| all_zero(&title[s + p..s + q]));
+                for (p, q) in runs {
+                    self.cpu[p..q].copy_from_slice(&title[s + p..s + q]);
+                    self.card[p..q].copy_from_slice(&self.cpu[p..q]);
+                    clear_zero_bits(&self.bits, p / K, q.div_ceil(K));
+                }
+                assert_eq!(self.cpu[from - s..to - s], title[from..to]);
+                left
+            }
+            /// Shaders store `v` at title bytes `[x, y)` through this window's card side, and it
+            /// is copied back.
+            fn shader_write(&mut self, title: &mut [u8], x: usize, y: usize, v: u8) {
+                clear_zero_bits(&self.bits, 0, self.cpu.len().div_ceil(K));
+                let (from, to) = (x.max(self.start), y.min(self.start + self.cpu.len()));
+                if from >= to {
+                    return;
+                }
+                let s = self.start;
+                self.card[from - s..to - s].fill(v);
+                title[from..to].copy_from_slice(&self.card[from - s..to - s]);
+                self.cpu[from - s..to - s].copy_from_slice(&self.card[from - s..to - s]);
+            }
+            fn check(&self, round: usize) {
+                assert_eq!(self.card, self.cpu, "round {round}");
+                for b in 0..self.cpu.len().div_ceil(K) {
+                    if zero_bit(&self.bits, b) {
+                        let end = ((b + 1) * K).min(self.cpu.len());
+                        assert!(
+                            all_zero(&self.cpu[b * K..end]) && all_zero(&self.card[b * K..end]),
+                            "round {round}: block {b} known zero"
+                        );
+                    }
+                }
+            }
+        }
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let len = 40 * K + 123;
+        let mut title = vec![0u8; len];
+        let mut short = Window::new(6 * K + 512, 17 * K + 50);
+        let mut long: Option<Window> = None;
+        let mut short_shown = true;
+        let mut long_left = 0;
+        for round in 0..600 {
+            // The title writes some bytes (or zeros them).
+            let at = next() as usize % len;
+            let n = (next() as usize % (3 * K)).min(len - at);
+            let v = if round % 3 == 0 { 0 } else { (next() % 255 + 1) as u8 };
+            title[at..at + n].fill(v);
+            // A refresh; with the longer window, forwarded to the shorter while a slot shows it.
+            let from = next() as usize % len;
+            let to = (from + next() as usize % (8 * K)).min(len);
+            match long.as_mut() {
+                None => {
+                    short.refresh(&title, from, to);
+                }
+                Some(long) => {
+                    long_left += long.refresh(&title, from, to);
+                    if short_shown {
+                        short.refresh(&title, from, to);
+                    }
+                }
+            }
+            // The longer window takes the shorter one's place, all of the title and new.
+            if round == 150 {
+                long = Some(Window::new(0, len));
+            }
+            // No slot shows the shorter one any more: nothing is forwarded to it.
+            if round == 450 {
+                short_shown = false;
+            }
+            // Now and then shaders write through one of them.
+            if round % 9 == 4 {
+                let at = next() as usize % len;
+                let n = (1 + next() as usize % (2 * K)).min(len - at);
+                let v = if next() % 2 == 0 { 0 } else { (next() % 255 + 1) as u8 };
+                if round % 2 == 0
+                    && let Some(long) = long.as_mut()
+                {
+                    long.shader_write(&mut title, at, at + n, v);
+                } else if long.is_none() || short_shown {
+                    short.shader_write(&mut title, at, at + n, v);
+                }
+            }
+            short.check(round);
+            if let Some(long) = &long {
+                long.check(round);
+            }
+        }
+        assert!(long_left > 0, "the longer window left some title zeros unwritten");
     }
 
     #[test]
@@ -11288,8 +11417,10 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     shadow.card = card;
     // Both sides were just made, as zeros, as a title buffer's are (`buffer_sides`: a fresh
     // temporary file, private pages or a shared buffer beside a `uav_buffer` on the card, or a
-    // shared buffer with `VICTORY_WINDOWS_OWN`). Not with growing windows ([`skip_zero`]).
-    if shadow.card.is_some() && skip_zero() && !grow() {
+    // shared buffer with `VICTORY_WINDOWS_OWN`). A grown window too ([`grown`]): it is made here,
+    // new, and nothing copies the shorter window's sides into it; what the shorter one holds
+    // reaches it only through title memory (copy back, then refresh), as any title byte does.
+    if shadow.card.is_some() && skip_zero() {
         let bits = zero_bits(len as usize);
         ZERO_SKIP[1].fetch_add(zero_bit_bytes(&bits), Ordering::Relaxed);
         shadow.zero_known = Some(bits);
