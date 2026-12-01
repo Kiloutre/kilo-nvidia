@@ -755,7 +755,10 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
                     warm: true,
                 });
             }
-            Err(e) => tracing::info!(error = %e, "host pipeline library rejected; starting an empty one"),
+            // A warning: the whole cache is lost (every pipeline compiled
+            // again), and harness logs filtered to warn could not tell this
+            // from a library never saved (nb-floor256 started at 0 MB).
+            Err(e) => tracing::warn!(error = %e, bytes = blob.bytes().len(), "host pipeline library rejected; starting an empty one"),
         }
     } else {
         tracing::info!("no host pipeline library yet; starting an empty one");
