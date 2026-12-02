@@ -161,14 +161,20 @@ pub(crate) fn live() -> Option<[u64; 2 * CLASSES]> {
 /// `VICTORY_HEAP_SITES=1` is (`crate::heapsites`).
 pub(crate) struct Counted;
 
-// SAFETY: every call goes to mimalloc unchanged; only counters and samples
-// are kept beside it, and they allocate nothing of this allocator's. A
-// recorded block is taken off before mimalloc has it back.
+// SAFETY: every call goes to mimalloc unchanged, or, for a big block with
+// `VICTORY_HEAP_DIRECT_MB` (`crate::heapdirect`), to a reservation of its own; which of the two is
+// a function of the layout and of a switch read once at the first allocation, so a block always
+// goes back where it came from. Counters and samples are kept beside, and allocate nothing of
+// this allocator's. A recorded block is taken off before its memory is given back.
 unsafe impl GlobalAlloc for Counted {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: the caller's contract, passed on.
-        let at = unsafe { mimalloc::MiMalloc.alloc(layout) };
+        let at = if crate::heapdirect::direct(layout) {
+            crate::heapdirect::take(layout.size())
+        } else {
+            // SAFETY: the caller's contract, passed on.
+            unsafe { mimalloc::MiMalloc.alloc(layout) }
+        };
         if !at.is_null() {
             if on() {
                 count(layout.size(), true);
@@ -182,8 +188,13 @@ unsafe impl GlobalAlloc for Counted {
 
     #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: the caller's contract, passed on.
-        let at = unsafe { mimalloc::MiMalloc.alloc_zeroed(layout) };
+        let at = if crate::heapdirect::direct(layout) {
+            // The system's fresh pages are zero: nothing to write.
+            crate::heapdirect::take(layout.size())
+        } else {
+            // SAFETY: the caller's contract, passed on.
+            unsafe { mimalloc::MiMalloc.alloc_zeroed(layout) }
+        };
         if !at.is_null() {
             if on() {
                 count(layout.size(), true);
@@ -203,12 +214,34 @@ unsafe impl GlobalAlloc for Counted {
         if crate::heapsites::on() {
             crate::heapsites::released(at);
         }
-        // SAFETY: the caller's contract, passed on.
-        unsafe { mimalloc::MiMalloc.dealloc(at, layout) };
+        if crate::heapdirect::direct(layout) {
+            // SAFETY: made by `alloc` or `alloc_zeroed` for this layout, so by `take` with its
+            // size; the caller uses it no more.
+            unsafe { crate::heapdirect::give_back(at, layout.size()) };
+        } else {
+            // SAFETY: the caller's contract, passed on.
+            unsafe { mimalloc::MiMalloc.dealloc(at, layout) };
+        }
     }
 
     #[inline]
     unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        // SAFETY: `realloc`'s contract: `size`, rounded up to `layout.align()`, does not overflow
+        // `isize`.
+        let new_layout = unsafe { Layout::from_size_align_unchecked(size, layout.align()) };
+        if crate::heapdirect::direct(layout) || crate::heapdirect::direct(new_layout) {
+            // A big block on either side: a new block, the bytes copied, the old one given back
+            // (each counted and sampled by `alloc` and `dealloc`).
+            // SAFETY: the caller's contract: a non-zero size.
+            let moved = unsafe { self.alloc(new_layout) };
+            if !moved.is_null() {
+                // SAFETY: both blocks hold at least the bytes copied and do not overlap.
+                unsafe { std::ptr::copy_nonoverlapping(at, moved, layout.size().min(size)) };
+                // SAFETY: the caller's block, with its layout, used no more.
+                unsafe { self.dealloc(at, layout) };
+            }
+            return moved;
+        }
         // Taken off first (the block may move, and its old address be given out again); if
         // mimalloc refuses, the old block lives on unrecorded.
         let sites = crate::heapsites::on();

@@ -462,6 +462,19 @@ fn log() {
             mb(bytes)
         ),
     };
+    // With `VICTORY_HEAP_DIRECT_MB=<n>`: the big blocks of our heap that are reservations of their own.
+    let direct = match crate::heapdirect::on() {
+        None => String::new(),
+        Some(min) => {
+            let [blocks, bytes, made] = crate::heapdirect::live();
+            format!(
+                "; our heap's blocks of {} MiB and more straight from the system (VICTORY_HEAP_DIRECT_MB): {blocks} \
+                 alive, {} MB, {made} made since the start",
+                min >> 20,
+                mb(bytes)
+            )
+        }
+    };
     let biggest: Vec<String> = census
         .biggest
         .iter()
@@ -478,7 +491,7 @@ fn log() {
          mirrors, {} MB sides the card reads in system memory, of them {} MB second sides beside a mirror, {} MB \
          ray-tracing sides spilled], XMem heap blocks {} ({} MB); the pipeline library file {} MB, last save {} MB, {} MB let go from memory | in the \
          PC's memory shared with the card: staging of textures {} MB, upload buffers held by lists {} ({} MB) | named \
-         {} MB, unnamed {} MB of the private bytes; largest at host addresses: {}{heaps}{zero_skip}{wc_left}{rust_heap}{title_pages}",
+         {} MB, unnamed {} MB of the private bytes; largest at host addresses: {}{heaps}{zero_skip}{wc_left}{rust_heap}{title_pages}{direct}",
         mb(private),
         mb(working),
         mb(seen),
