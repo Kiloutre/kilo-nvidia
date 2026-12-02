@@ -310,6 +310,28 @@ fn buffer_desc(width: u64) -> D3D12_RESOURCE_DESC {
     }
 }
 
+/// Whether tile `t` of heap `h` in `heaps` was given before ([`PoolHeap::given`]).
+fn was_given(heaps: &[Option<PoolHeap>], h: u32, t: u32) -> bool {
+    heaps.get(h as usize).and_then(Option::as_ref).and_then(|p| p.given.as_ref()).is_some_and(|g| g[t as usize / 64] & (1 << (t % 64)) != 0)
+}
+
+/// Takes `n` tiles out of `free` for which `given` is false, from its end (as [`Pool::take`]
+/// takes), keeping the others in their order. Fewer if there are not as many.
+pub(crate) fn pick_fresh(free: &mut Vec<(u32, u32)>, n: usize, given: impl Fn(u32, u32) -> bool) -> Vec<(u32, u32)> {
+    let mut taken = Vec::with_capacity(n);
+    let mut keep = Vec::with_capacity(free.len());
+    for &(h, t) in free.iter().rev() {
+        if taken.len() < n && !given(h, t) {
+            taken.push((h, t));
+        } else {
+            keep.push((h, t));
+        }
+    }
+    keep.reverse();
+    *free = keep;
+    taken
+}
+
 impl Pool {
     /// A new heap of [`HEAP_TILES`] tiles ([`CARD_HEAP_TILES`] in the card's memory), its
     /// tiles free.
@@ -381,11 +403,22 @@ impl Pool {
     /// `n` tiles, zeros: cleared through the CPU mapping; in the card's memory cleared by the
     /// card in a scratch buffer before the side maps them ([`Side::map`], [`clear_card_tiles`]), or (`VICTORY_SPARSE_CARD_CLEAR=0`) never given
     /// before.
-    fn take(&mut self, device: &ID3D12Device, n: usize) -> windows::core::Result<Vec<(u32, u32)>> {
-        while self.free.len() < n {
-            self.grow(device)?;
-        }
-        let taken = self.free.split_off(self.free.len() - n);
+    ///
+    /// `fresh`: only tiles never given before (the card's pool when its clear could not be set up
+    /// for this call, review F3): new heaps are zeroed by D3D12 as with `VICTORY_SPARSE_CARD_CLEAR=0`.
+    fn take(&mut self, device: &ID3D12Device, n: usize, fresh: bool) -> windows::core::Result<Vec<(u32, u32)>> {
+        let taken = if fresh && self.card {
+            while self.free.iter().filter(|&&(h, t)| !self.was_given(h, t)).count() < n {
+                self.grow(device)?;
+            }
+            let heaps = &self.heaps;
+            pick_fresh(&mut self.free, n, |h, t| was_given(heaps, h, t))
+        } else {
+            while self.free.len() < n {
+                self.grow(device)?;
+            }
+            self.free.split_off(self.free.len() - n)
+        };
         for &(h, t) in &taken {
             let heap = self.heaps[h as usize].as_mut().expect("a free tile's heap stands");
             heap.used += 1;
@@ -399,6 +432,11 @@ impl Pool {
             }
         }
         Ok(taken)
+    }
+
+    /// Whether tile `t` of heap `h` was given before ([`PoolHeap::given`]).
+    fn was_given(&self, h: u32, t: u32) -> bool {
+        was_given(&self.heaps, h, t)
     }
 
     /// Tiles back; a heap none of whose tiles is given goes, while another
@@ -547,21 +585,26 @@ impl Side {
         let host = crate::host::host().ok_or_else(windows::core::Error::empty)?;
         let began = std::time::Instant::now();
         let clear = self.kind == Kind::CardWindow && card_clear_on();
-        // Made before any tile is taken: a failure here takes nothing.
+        // Made before any tile is taken. If the clear cannot be set up, this call takes only
+        // tiles never given (zeroed by D3D12 as with the clear off) instead of failing (review F3).
         let scratch = if clear {
-            ensure_clear(&host.device)?;
-            let mut made: Option<ID3D12Resource> = None;
-            // SAFETY: plain creation.
-            unsafe {
-                host.device.CreateReservedResource(&buffer_desc(want.len() as u64 * TILE as u64), D3D12_RESOURCE_STATE_COMMON, None, &mut made)?;
+            match ensure_clear(&host.device).and_then(|()| scratch_for(&host.device, want.len() as u32)) {
+                Ok(scratch) => Some(scratch),
+                Err(error) => {
+                    static SAID: AtomicBool = AtomicBool::new(false);
+                    if !SAID.swap(true, Ordering::Relaxed) {
+                        tracing::warn!(%error, tiles = want.len(), "no clear for the card pool's tiles; this mapping takes only tiles never given");
+                    }
+                    None
+                }
             }
-            Some(made.ok_or_else(windows::core::Error::empty)?)
         } else {
             None
         };
+        let fresh = clear && scratch.is_none();
         let (taken, heaps) = {
             let mut pool = pool_for(self.kind);
-            let taken = pool.take(&host.device, want.len())?;
+            let taken = pool.take(&host.device, want.len(), fresh)?;
             let heaps: Vec<Option<ID3D12Heap>> = pool.heaps.iter().map(|h| h.as_ref().map(|h| h.heap.clone())).collect();
             (taken, heaps)
         };
@@ -592,10 +635,15 @@ impl Side {
                 // After the scratch mappings and before this side's, on the same queue.
                 cleared = clear_card_tiles(queue, scratch, taken.len() as u32);
                 if cleared.is_err() {
+                    unmap_scratch(queue, scratch, taken.len() as u32);
                     return;
                 }
             }
             update_tile_mappings(queue, &self.resource, &by_heap, &heaps);
+            if let Some(scratch) = &scratch {
+                // After the side's mapping (the tiles keep their memory there), before the wait.
+                unmap_scratch(queue, scratch, taken.len() as u32);
+            }
         })
         .and(cleared)
         .inspect_err(|_| {
@@ -730,6 +778,9 @@ struct Clear {
     card_zeros: ID3D12Resource,
     /// `card_zeros` was filled by a list already run.
     filled: bool,
+    /// The reserved buffer [`Side::map`] clears tiles in ([`scratch_for`]), and its tiles.
+    scratch: Option<ID3D12Resource>,
+    scratch_tiles: u32,
 }
 
 // SAFETY: free-threaded D3D12 objects, used under `CLEAR`'s lock.
@@ -765,9 +816,68 @@ fn ensure_clear(device: &ID3D12Device) -> windows::core::Result<()> {
         let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
         let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
         list.Close()?;
-        *clear = Some(Clear { allocator, list, zeros, card_zeros, filled: false });
+        *clear = Some(Clear { allocator, list, zeros, card_zeros, filled: false, scratch: None, scratch_tiles: 0 });
     }
     Ok(())
+}
+
+/// Tiles [`scratch_for`] makes its buffer with at least.
+const SCRATCH_TILES_MIN: u32 = 256;
+
+/// [`CLEAR`]'s reserved buffer of at least `n` tiles that [`Side::map`] clears tiles in, made once
+/// and only grown (review F4): a call no longer makes and destroys one, nor can fail making it once
+/// it stands. Each use maps its tiles back to null inside the same copy-queue wait
+/// ([`unmap_scratch`]), so it never keeps a mapping into a pool heap that may go. A buffer it
+/// replaces is held by any call still using it ([`ID3D12Resource`] counts its references).
+fn scratch_for(device: &ID3D12Device, n: u32) -> windows::core::Result<ID3D12Resource> {
+    let mut clear = CLEAR.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(c) = clear.as_mut() else { return Err(windows::core::Error::empty()) };
+    if c.scratch.is_none() || c.scratch_tiles < n {
+        let tiles = scratch_tiles_for(n);
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation.
+        unsafe {
+            device.CreateReservedResource(&buffer_desc(u64::from(tiles) * TILE as u64), D3D12_RESOURCE_STATE_COMMON, None, &mut made)?;
+        }
+        c.scratch = Some(made.ok_or_else(windows::core::Error::empty)?);
+        c.scratch_tiles = tiles;
+    }
+    c.scratch.clone().ok_or_else(windows::core::Error::empty)
+}
+
+/// The tiles of a scratch buffer that holds `n`: at least [`SCRATCH_TILES_MIN`], a power of two,
+/// so a run's growing calls remake it a few times only.
+pub(crate) fn scratch_tiles_for(n: u32) -> u32 {
+    n.max(SCRATCH_TILES_MIN).checked_next_power_of_two().unwrap_or(n)
+}
+
+/// On the copy queue `queue`, inside the same wait as the mapping and clear: tiles `[0, tiles)` of
+/// `scratch` back to no memory.
+fn unmap_scratch(queue: &ID3D12CommandQueue, scratch: &ID3D12Resource, tiles: u32) {
+    if tiles == 0 {
+        return;
+    }
+    let coordinate = D3D12_TILED_RESOURCE_COORDINATE::default();
+    let region = D3D12_TILE_REGION_SIZE { NumTiles: tiles, UseBox: false.into(), ..Default::default() };
+    let flag = D3D12_TILE_RANGE_FLAG_NULL;
+    let start = 0u32;
+    let count = tiles;
+    // SAFETY: a live reserved buffer of at least `tiles` tiles; one region and one null range of
+    // `tiles` tiles, in locals that live through the call.
+    unsafe {
+        queue.UpdateTileMappings(
+            scratch,
+            1,
+            Some(&raw const coordinate),
+            Some(&raw const region),
+            None::<&ID3D12Heap>,
+            1,
+            Some(&raw const flag),
+            Some(&raw const start),
+            Some(&raw const count),
+            D3D12_TILE_MAPPING_FLAG_NONE,
+        );
+    }
 }
 
 /// On the copy queue `queue` (inside [`crate::host::with_copy_queue_sync`], after the tiles'
@@ -1220,6 +1330,30 @@ pub(crate) mod tests {
     }
 
     /// Runs of consecutive tiles for the clear, at most `most` a run.
+    #[test]
+    fn pick_fresh_takes_never_given_from_the_end() {
+        // Heap 0's tile 1 and heap 1's tile 0 were given before.
+        let given = |h: u32, t: u32| (h, t) == (0, 1) || (h, t) == (1, 0);
+        let mut free = vec![(0, 0), (0, 1), (0, 2), (1, 0), (1, 1)];
+        let taken = super::pick_fresh(&mut free, 2, given);
+        assert_eq!(taken, [(1, 1), (0, 2)], "from the end, skipping given tiles");
+        assert_eq!(free, [(0, 0), (0, 1), (1, 0)], "the rest kept in order");
+        let taken = super::pick_fresh(&mut free, 5, given);
+        assert_eq!(taken, [(0, 0)], "fewer when there are not as many");
+        assert_eq!(free, [(0, 1), (1, 0)]);
+        assert!(super::pick_fresh(&mut free, 0, given).is_empty());
+    }
+
+    #[test]
+    fn scratch_tiles_grow_by_powers_of_two() {
+        assert_eq!(super::scratch_tiles_for(0), 256);
+        assert_eq!(super::scratch_tiles_for(1), 256);
+        assert_eq!(super::scratch_tiles_for(256), 256);
+        assert_eq!(super::scratch_tiles_for(257), 512);
+        assert_eq!(super::scratch_tiles_for(16_384), 16_384);
+        assert_eq!(super::scratch_tiles_for(u32::MAX), u32::MAX, "no overflow");
+    }
+
     #[test]
     fn tile_runs_split() {
         use super::tile_runs;
