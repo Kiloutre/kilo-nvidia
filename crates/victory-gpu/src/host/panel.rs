@@ -374,6 +374,8 @@ struct Pc {
     /// [`Host::video_memory`]: budget, used, shared budget, shared used.
     vram: [u64; 4],
     pressure: bool,
+    /// `VICTORY_COPY_BESIDE`, `VICTORY_STORE_BESIDE` (live switches).
+    beside: (bool, bool),
 }
 
 fn gb(bytes: u64) -> f64 {
@@ -465,6 +467,8 @@ fn build_rows(c: &[f64; COUNTERS], ms: f64, window: Option<FrameStats>, cost: f6
     let drop_col = if c[at::DROPPED] >= 1.0 { theme::CORAL } else { theme::MINT };
     let free_col = if pc.free < (3u64 << 30) { theme::AMBER } else { theme::TEXT };
     let (pressure, pressure_col) = if pc.pressure { ("ON", theme::AMBER) } else { ("OFF", theme::MUTED) };
+    let on_off = |on: bool| if on { "ON" } else { "OFF" };
+    let beside_col = if pc.beside.0 || pc.beside.1 { theme::MINT } else { theme::MUTED };
     let private_ws = pc.game.private_ws.map_or_else(|| "N/A".to_owned(), |b| format!("{:.2} GB", gb(b)));
 
     let mut rows = vec![
@@ -487,6 +491,7 @@ fn build_rows(c: &[f64; COUNTERS], ms: f64, window: Option<FrameStats>, cost: f6
         metric("TEX REFRESH", ms_mb(c[at::TEX_US], c[at::TEX_BYTES]), theme::TEXT),
         metric("CARD COPIES", format!("{:.1} MB", c[at::CARD_BYTES] / 1e6), theme::TEXT),
         metric("COPY BACK", ms_mb(c[at::BACK_US], c[at::BACK_BYTES]), theme::MUTED),
+        metric("COPY / STORE BESIDE", format!("{} / {}", on_off(pc.beside.0), on_off(pc.beside.1)), beside_col),
         StatRow::Heading("THIS PROCESS (GAME + LAYER)".to_owned()),
         metric("GAME COMMIT", format!("{:.2} GB", gb(pc.game.commit)), theme::TEXT),
         metric("GAME WS", format!("{:.2} GB", gb(pc.game.working_set)), theme::TEXT),
@@ -813,7 +818,8 @@ impl Panel {
             }
             graph.push(sample);
         }
-        Pc { cpu_game, cpu_pc, free, total, commit_left, game, faults_per_s, vram, pressure: crate::residency::pressured() }
+        let beside = (crate::titlewrite::copies_on(), crate::titlewrite::stores_on());
+        Pc { cpu_game, cpu_pc, free, total, commit_left, game, faults_per_s, vram, pressure: crate::residency::pressured(), beside }
     }
 
     pub(super) fn frame(&mut self, line: bool) {

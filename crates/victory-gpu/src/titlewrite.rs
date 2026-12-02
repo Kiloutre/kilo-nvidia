@@ -40,7 +40,7 @@ fn add(what: usize) {
     DONE[what].fetch_add(1, Relaxed);
 }
 
-fn copies_on() -> bool {
+pub(crate) fn copies_on() -> bool {
     #[cfg(test)]
     if ON_IN_TEST.get() {
         return true;
@@ -48,7 +48,7 @@ fn copies_on() -> bool {
     crate::asked_for!("VICTORY_COPY_BESIDE")
 }
 
-fn stores_on() -> bool {
+pub(crate) fn stores_on() -> bool {
     #[cfg(test)]
     if ON_IN_TEST.get() {
         return true;
