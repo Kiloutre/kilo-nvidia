@@ -57,7 +57,8 @@ pub enum Atom {
 pub struct Bools {
     /// (variable, low, high); nodes 0 and 1 are the constants.
     nodes: Vec<(u32, Bool, Bool)>,
-    unique: Map<(u32, Bool, Bool), Bool>,
+    /// The node of each (variable, low, high): see [`Unique`].
+    unique: Unique,
     /// `ite`'s results; emptied when it holds [`memo_cap`] of them.
     memo: Map<(Bool, Bool, Bool), Bool>,
     /// [`memo_cap`], read when the diagram is made.
@@ -71,6 +72,64 @@ pub struct Bools {
 
 /// The tables below have small integer keys; SipHash dominated run time.
 type Map<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
+
+/// `Bools`' unique table: an open-addressing set of node indices (4 bytes a slot) whose keys are
+/// the nodes themselves, at most half full. A `HashMap<(u32, Bool, Bool), Bool>` kept 16 bytes and
+/// a control byte an entry, with a copy of every node: ~34 MiB at [`MAX_NODES`] against 16 MiB here.
+/// Nodes are numbered in the order `mk` makes them, so the diagram is the same node for node.
+#[derive(Debug, Clone, Default)]
+struct Unique {
+    /// Node indices; 0 (the constant false, never a key) is an empty slot. Empty or a power of two.
+    slots: Vec<u32>,
+    len: usize,
+}
+
+impl Unique {
+    fn start(&self, key: (u32, Bool, Bool)) -> usize {
+        let mut h = Fx::default();
+        h.write_u32(key.0);
+        h.write_u32(key.1.0);
+        h.write_u32(key.2.0);
+        // The multiply's high bits are the well-mixed ones.
+        (h.finish() >> (64 - self.slots.len().trailing_zeros())) as usize
+    }
+
+    /// The node made for `key`, or the empty slot where it goes.
+    fn find(&self, nodes: &[(u32, Bool, Bool)], key: (u32, Bool, Bool)) -> Result<Bool, usize> {
+        if self.slots.is_empty() {
+            return Err(usize::MAX);
+        }
+        let mask = self.slots.len() - 1;
+        let mut i = self.start(key);
+        loop {
+            match self.slots[i] {
+                0 => return Err(i),
+                n if nodes[n as usize] == key => return Ok(Bool(n)),
+                _ => i = (i + 1) & mask,
+            }
+        }
+    }
+
+    /// Puts `b` (already the last of `nodes`) in `slot`, from the `find` that missed it.
+    fn insert(&mut self, nodes: &[(u32, Bool, Bool)], slot: usize, b: Bool) {
+        self.len += 1;
+        if self.len * 2 > self.slots.len() {
+            let mut grown = Unique {
+                slots: vec![0; (self.slots.len() * 2).max(64)],
+                len: self.len,
+            };
+            for &n in self.slots.iter().filter(|&&n| n != 0).chain([&b.0]) {
+                let Err(i) = grown.find(nodes, nodes[n as usize]) else {
+                    unreachable!("a node twice in the unique table");
+                };
+                grown.slots[i] = n;
+            }
+            *self = grown;
+        } else {
+            self.slots[slot] = b.0;
+        }
+    }
+}
 
 /// FxHash's multiply-rotate step.
 #[derive(Default)]
@@ -143,7 +202,7 @@ impl Bools {
                 (TERMINAL, Bool::FALSE, Bool::FALSE),
                 (TERMINAL, Bool::TRUE, Bool::TRUE),
             ],
-            unique: Map::default(),
+            unique: Unique::default(),
             memo: Map::default(),
             memo_cap: memo_cap(),
             atoms: Vec::new(),
@@ -196,9 +255,10 @@ impl Bools {
         if lo == hi {
             return lo;
         }
-        if let Some(&b) = self.unique.get(&(v, lo, hi)) {
-            return b;
-        }
+        let slot = match self.unique.find(&self.nodes, (v, lo, hi)) {
+            Ok(b) => return b,
+            Err(slot) => slot,
+        };
         if self.nodes.len() >= MAX_NODES {
             // The caller fails once it sees `overflow`.
             self.overflow = true;
@@ -206,7 +266,7 @@ impl Bools {
         }
         let b = Bool(self.nodes.len() as u32);
         self.nodes.push((v, lo, hi));
-        self.unique.insert((v, lo, hi), b);
+        self.unique.insert(&self.nodes, slot, b);
         b
     }
 
@@ -1638,6 +1698,12 @@ mod tests {
             (f, b.nodes.clone())
         };
         let whole = run(usize::MAX);
+        // The unique table against the map it replaced: every node once, found again by its key.
+        let mut map = HashMap::new();
+        for (i, &key) in whole.1.iter().enumerate().skip(2) {
+            assert!(map.insert(key, i).is_none(), "node {i} made twice");
+        }
+        assert!(whole.1.len() > 1000, "the test grows the table past a few doublings");
         for cap in [1, 7, 64, 1000] {
             assert_eq!(run(cap), whole, "memo emptied every {cap} results");
         }
