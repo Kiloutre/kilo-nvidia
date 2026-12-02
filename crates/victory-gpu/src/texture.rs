@@ -292,8 +292,10 @@ impl Last {
 
 /// Whether a guarded texture that the guard saw no write to, and whose last
 /// [`BACKOFF_AFTER`] turns read it whole and found it as it was, is read on
-/// only one of every [`BACKOFF_EVERY`] of its turns (`VICTORY_TEXTURE_BACKOFF=1`;
-/// off unless asked for, and live).
+/// only one of every [`BACKOFF_EVERY`] of its turns (`VICTORY_TEXTURE_BACKOFF`, live;
+/// on unless `=0` since the s20 test window: -2.36 ms a frame in the live ABBA of run
+/// 20261202-134054-s20-L5-screens, 47.21 -> 44.85 ms, no picture difference there or in the
+/// owner's play check 20261202-140124-owner-check4; `=0`: every turn reads, as before).
 ///
 /// Why: on its turn (every eighth frame, [`turn_phase`]) a guarded texture is
 /// read whole and hashed although the guard saw no write, to catch writes
@@ -307,7 +309,7 @@ impl Last {
 /// write the guard sees is read at the next check, as before; a texture the
 /// hash found changed is hot ([`hot_textures`]) and read at every check.
 pub(crate) fn texture_backoff() -> bool {
-    crate::asked_for!("VICTORY_TEXTURE_BACKOFF")
+    crate::toggled!("VICTORY_TEXTURE_BACKOFF")
 }
 
 /// Quiet turns in a row before a texture backs off ([`texture_backoff`]).

@@ -8,8 +8,8 @@
 //!   sides);
 //! - `VICTORY_SPARSE_CARD_ALL=1`: `VICTORY_CARD_ALL`'s second sides in system
 //!   memory of title buffers' copies the card refused;
-//! - `VICTORY_SPARSE_CARD_WINDOWS=1`: windows the card *accepted* (their side
-//!   in the card's own memory), with tiles from a second pool of heaps in the
+//! - `VICTORY_SPARSE_CARD_WINDOWS` (on unless `=0` since the s20 test window): windows the
+//!   card *accepted* (their side in the card's own memory), with tiles from a second pool of heaps in the
 //!   card's memory ([`Kind::CardWindow`], [`card_windows_on`]). Their tiles are cleared by
 //!   the card when given (`VICTORY_SPARSE_CARD_CLEAR`, on unless `=0`: [`card_clear_on`]), so
 //!   tiles given back are given again.
@@ -134,15 +134,18 @@ pub(crate) fn card_all_on() -> bool {
     *ON.get_or_init(|| switch("VICTORY_SPARSE_CARD_ALL"))
 }
 
-/// `VICTORY_SPARSE_CARD_WINDOWS=1`: windows given a side in the card's own memory get a
+/// `VICTORY_SPARSE_CARD_WINDOWS`: windows given a side in the card's own memory get a
 /// reserved buffer whose 64 KiB tiles get card memory only where the window holds bytes
-/// other than zeros, is written by the card, or is made dense by shaders' writes. Off by
-/// default; read once (memory ownership cannot change under copies already made). Only on
-/// cards with tiled resources tier 2 or more (tiles without memory read as zeros):
-/// [`card_windows_ready`].
+/// other than zeros, is written by the card, or is made dense by shaders' writes. On by
+/// default since the s20 test window (with `VICTORY_CARD_BUFFERS_ADAPTIVE_WINDOWS_YIELD`
+/// following it to 0, `crate::cardadmit::settings_from`: -1.62 and -1.73 GiB game private
+/// commit in runs 20261202-132446-s20-L2-sparse and -134054-s20-L5-screens against the landing
+/// build's 25.21, at no frame cost); `=0` rolls both back. Read once, a launch-time switch
+/// (memory ownership cannot change under copies already made). Only on cards with tiled
+/// resources tier 2 or more (tiles without memory read as zeros): [`card_windows_ready`].
 pub(crate) fn card_windows_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| switch("VICTORY_SPARSE_CARD_WINDOWS"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPARSE_CARD_WINDOWS").is_none_or(|v| v != "0"))
 }
 
 /// [`card_windows_on`] and the card's tiled resources tier is 2 or more (asked once).

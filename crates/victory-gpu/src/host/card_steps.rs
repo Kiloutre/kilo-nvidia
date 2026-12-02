@@ -3070,6 +3070,9 @@ void main() {
         let Some(host) = host() else {
             return;
         };
+        // Small fills of memory nothing landed in: `VICTORY_FILL_TITLE` (on by default) would
+        // let them go on without the flights; this reads the flights' plan, so pin it off.
+        crate::host::FILL_TITLE_IN_TEST.set(Some(false));
         let (root, pso) = root_cbv_pipeline(host);
         let uav_title = vec![0x11u8; 4096];
         let mut cpu_title = vec![0x22u8; 4096];
@@ -3249,6 +3252,9 @@ void main() {
                     .env("VICTORY_RELAY", "2")
                     .env("VICTORY_CARD_STEPS", "2")
                     .env("VICTORY_SCRATCH_SHARED", shared)
+                    // Its small fills must wait for the flights (`VICTORY_FILL_TITLE`, on by
+                    // default, would let them go on).
+                    .env("VICTORY_FILL_TITLE", "0")
                     .output()
                     .unwrap();
                 let stderr = String::from_utf8_lossy(&out.stderr);

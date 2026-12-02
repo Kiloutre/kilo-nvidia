@@ -1597,8 +1597,8 @@ fn inplace_notes(level: u8, late: bool) -> (bool, bool) {
 }
 
 /// Candidate switches with the value each has at launch (unset: the default in brackets). The
-/// s19 test window's winners are on by default (`=0` rolls each back); the rest stay off until
-/// decided. Live ones (`live`) can be changed later from the live file or menu; their own lines
+/// s19 and s20 test windows' winners are on by default (`=0` rolls each back); the rest stay off
+/// until decided. Live ones (`live`) can be changed later from the live file or menu; their own lines
 /// say so.
 const INTEGRATION_CANDIDATES: &[(&str, &str)] = &[
     // s19 frame-time winners, on by default (live)
@@ -1608,20 +1608,25 @@ const INTEGRATION_CANDIDATES: &[(&str, &str)] = &[
     // s19 RAM bundle, on by default (launch-time)
     ("VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_MB", "512"),
     ("VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_YIELD", "1"),
-    ("VICTORY_CARD_BUFFERS_ADAPTIVE_WINDOWS_YIELD", "1"),
     ("VICTORY_CARD_ROOM_FOR_TARGETS_PEAK_SETTLE", "1"),
     ("VICTORY_SHARED_ZEROS_LET_GO", "1"),
     ("VICTORY_SPARSE_LET_GO", "1"),
     ("VICTORY_WORKER_COLLECT", "2"),
     ("VICTORY_BDD_MEMO", "1048576"),
     ("VICTORY_DEFLIST_POOL", "1"),
+    // s20 frame-time winners, on by default (live)
+    ("VICTORY_TEXTURE_BACKOFF", "1"),
+    ("VICTORY_FILL_TITLE", "1"),
+    ("VICTORY_NOTE_BLOCKS", "1"),
+    // s20 RAM pair, on by default (launch-time): `=0` on the first rolls both back (the second
+    // follows it while unset)
+    ("VICTORY_SPARSE_CARD_WINDOWS", "1"),
+    ("VICTORY_CARD_BUFFERS_ADAPTIVE_WINDOWS_YIELD", "0"),
     // refreshoff (live)
     ("VICTORY_REFRESH_ASYNC", "0"),
-    ("VICTORY_NOTE_BLOCKS", "0"),
     // vramcensus
     ("VICTORY_VRAM_CENSUS", "0"),
     ("VICTORY_SAMPLED_SHRINK", "0"),
-    ("VICTORY_SPARSE_CARD_WINDOWS", "0"),
     ("VICTORY_SPARSE_CARD_WEIGH_TILES", "0"),
     ("VICTORY_SPARSE_CARD_CLEAR", "1"),
     // heapowners (launch-time)
@@ -1629,8 +1634,6 @@ const INTEGRATION_CANDIDATES: &[(&str, &str)] = &[
     ("VICTORY_HEAP_COUNT", "0"),
     ("VICTORY_TITLE_PAGES", "0"),
     ("VICTORY_HEAP_DIRECT_MB", "0"),
-    // copygap (live)
-    ("VICTORY_TEXTURE_BACKOFF", "0"),
     // floorfix (live): the reflections' miss program for opaque and transparent surfaces
     ("VICTORY_RAYMISS_KEEP", "0"),
     ("VICTORY_RAYMISS_DARK", "0"),
@@ -1687,7 +1690,7 @@ fn say_separation_switches() {
     }
     let adaptive_textures = crate::cardadmit::settings_from(|name| std::env::var(name).ok());
     tracing::info!(
-        "memory separation: effective defaults: VICTORY_SPARSE_WINDOWS={} VICTORY_MIRROR_LAZY={} VICTORY_CARD_BUFFERS_ADAPTIVE={} VICTORY_CARD_SYNC_JOIN={} VICTORY_CARD_COPY_ASYNC={} (=0 turns each off; lazy also needs file mirrors, own sends, no VICTORY_SEND_CHANGED, which the copies line reports); adaptive copies leave textures VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_MB={} and yield while they are short VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_YIELD={} (both =0: the rule of 7ed2584), windows too VICTORY_CARD_BUFFERS_ADAPTIVE_WINDOWS_YIELD={} (=0: windows weigh only the textures' room; nothing without TEXTURES_YIELD=1); the texture queue's room for targets settles VICTORY_CARD_ROOM_FOR_TARGETS_PEAK_SETTLE={} (=0: kept whole); candidate switches (unset: [default]; the s19 winners on, =0 rolls each back): {}",
+        "memory separation: effective defaults: VICTORY_SPARSE_WINDOWS={} VICTORY_MIRROR_LAZY={} VICTORY_CARD_BUFFERS_ADAPTIVE={} VICTORY_CARD_SYNC_JOIN={} VICTORY_CARD_COPY_ASYNC={} (=0 turns each off; lazy also needs file mirrors, own sends, no VICTORY_SEND_CHANGED, which the copies line reports); adaptive copies leave textures VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_MB={} and yield while they are short VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_YIELD={} (both =0: the rule of 7ed2584), windows too VICTORY_CARD_BUFFERS_ADAPTIVE_WINDOWS_YIELD={} (=0: windows weigh only the textures' room; nothing without TEXTURES_YIELD=1; unset: 0 while VICTORY_SPARSE_CARD_WINDOWS is on, 1 with it =0); sparse card windows VICTORY_SPARSE_CARD_WINDOWS={} (=0 off, launch-time); the texture queue's room for targets settles VICTORY_CARD_ROOM_FOR_TARGETS_PEAK_SETTLE={} (=0: kept whole); candidate switches (unset: [default]; the s19 and s20 winners on, =0 rolls each back): {}",
         crate::sparse::windows_on(),
         std::env::var_os("VICTORY_MIRROR_LAZY").is_none_or(|v| v != "0"),
         value("VICTORY_CARD_BUFFERS_ADAPTIVE").is_none_or(|v| v.trim() != "0"),
@@ -1696,6 +1699,7 @@ fn say_separation_switches() {
         adaptive_textures.map_or(0, |s| s.texture_reserve >> 20),
         adaptive_textures.is_some_and(|s| s.yield_to_textures),
         adaptive_textures.is_some_and(|s| s.windows_yield),
+        crate::sparse::card_windows_on(),
         value("VICTORY_CARD_ROOM_FOR_TARGETS_PEAK_SETTLE").is_none_or(|v| v != "0")
             && value("VICTORY_CARD_ROOM_FOR_TARGETS_MB").is_none()
             && value("VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS").is_none_or(|v| v.trim() != "0"),
@@ -2023,8 +2027,14 @@ mod tests {
         });
         assert!(line.contains("VICTORY_REFRESH_ASYNC=2 "), "{line}");
         assert!(line.contains("VICTORY_TITLE_PAGES=1 "), "{line}");
-        assert!(line.contains("VICTORY_NOTE_BLOCKS=[0]"), "{line}");
         assert!(line.contains("VICTORY_VRAM_CENSUS=[0]"), "{line}");
+        assert!(line.contains("VICTORY_RAYMISS_DARK=[0]"), "{line}");
+        // The s20 winners: on by default (the windows' yield follows sparse card windows to 0).
+        assert!(line.contains("VICTORY_NOTE_BLOCKS=[1]"), "{line}");
+        assert!(line.contains("VICTORY_TEXTURE_BACKOFF=[1]"), "{line}");
+        assert!(line.contains("VICTORY_FILL_TITLE=[1]"), "{line}");
+        assert!(line.contains("VICTORY_SPARSE_CARD_WINDOWS=[1]"), "{line}");
+        assert!(line.contains("VICTORY_CARD_BUFFERS_ADAPTIVE_WINDOWS_YIELD=[0]"), "{line}");
         // The s19 winners: on by default.
         assert!(line.contains("VICTORY_SPARSE_LET_GO=[1]"), "{line}");
         assert!(line.contains("VICTORY_SUBMIT_SPLIT=[1]"), "{line}");
@@ -6609,7 +6619,9 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
 
 /// Whether a small fill of upload memory, or copy of a title buffer, goes on without waiting for
 /// flights when the title itself wrote the memory since they were given it
-/// (`VICTORY_FILL_TITLE=1`; off by default).
+/// (`VICTORY_FILL_TITLE`, live; on unless `=0` since the s20 test window: -1.07 ms a frame in
+/// the live ABBA of run 20261202-134054-s20-L5-screens, no picture difference there or in the
+/// owner's play check 20261202-140124-owner-check4; `=0`: every such fill waits, as before).
 ///
 /// The title's 174 MB heap is declared written as a whole (a root view has
 /// no size), and the title keeps a ring of constants in it: one fill of 480
@@ -6629,8 +6641,18 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
 fn fill_is_titles(src: usize, len: usize) -> bool {
     const SMALL: usize = 64 << 10;
     static ON: OnceLock<bool> = OnceLock::new();
-    let on = crate::live_once!("VICTORY_FILL_TITLE", ON, |live| crate::live::var_os(&live, "VICTORY_FILL_TITLE").is_some_and(|v| v == "1"));
+    let on = || crate::live_once!("VICTORY_FILL_TITLE", ON, |live| crate::live::var_os(&live, "VICTORY_FILL_TITLE").is_none_or(|v| v != "0"));
+    #[cfg(test)]
+    let on = || FILL_TITLE_IN_TEST.get().unwrap_or_else(on);
+    let on = on();
     on && len <= SMALL && (crate::watch::written_since_taken(src, len) || !crate::watch::landed_lately(src, len, 600))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`fill_is_titles`] for this thread's plans, whatever the environment (tests that
+    /// read the flights' waits on small fills pin it off).
+    pub(crate) static FILL_TITLE_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Diagnostics: the waits for flights, by what waited, why it was not done

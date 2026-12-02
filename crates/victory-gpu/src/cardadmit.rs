@@ -102,8 +102,11 @@ pub(crate) struct Settings {
     /// not, as in `7ed2584`). What today's rule admits is still admitted.
     pub yield_to_textures: bool,
     /// Whether windows (`VICTORY_CARD_BUFFERS_ADAPTIVE_WINDOWS`) yield too
-    /// (`VICTORY_CARD_BUFFERS_ADAPTIVE_WINDOWS_YIELD=0`: they do not, and weigh only
-    /// [`Settings::texture_reserve`]; on by default, as in `fb7fdac`..`caa5360`). A window turned
+    /// (`VICTORY_CARD_BUFFERS_ADAPTIVE_WINDOWS_YIELD=1`: they do, as in `fb7fdac`..`b4704ea`;
+    /// `=0`: they do not, and weigh only [`Settings::texture_reserve`]). Unset, it follows
+    /// `VICTORY_SPARSE_CARD_WINDOWS`: off while sparse card windows are on (their default since the
+    /// s20 test window, measured as that pair: -1.6 GiB game private commit, no frame cost), on
+    /// with `VICTORY_SPARSE_CARD_WINDOWS=0`, so that one switch rolls the pair back. A window turned
     /// down is not asked again while it is used (`card_reask` asks title buffers alone; only
     /// `VICTORY_CARD_WINDOWS_LATE` gives one-sided windows a side later), so one turned down in the
     /// world-load burst's few seconds of Yield can stay in the PC's memory, read over the bus, for
@@ -132,7 +135,9 @@ impl Default for Settings {
             cut_reserve: 1792 * MIB,
             texture_reserve: 512 * MIB,
             yield_to_textures: true,
-            windows_yield: true,
+            // Sparse card windows are on by default (`VICTORY_SPARSE_CARD_WINDOWS`), and this
+            // follows them.
+            windows_yield: false,
         }
     }
 }
@@ -161,7 +166,12 @@ pub(crate) fn settings_from(get: impl Fn(&str) -> Option<String>) -> Option<Sett
         cut_reserve: num("VICTORY_CARD_BUFFERS_ADAPTIVE_CUT_MB").map_or(d.cut_reserve, |mb| mb.min(8192) * MIB),
         texture_reserve: num("VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_MB").map_or(d.texture_reserve, |mb| mb.min(8192) * MIB),
         yield_to_textures: get("VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_YIELD").is_none_or(|v| v.trim() != "0"),
-        windows_yield: get("VICTORY_CARD_BUFFERS_ADAPTIVE_WINDOWS_YIELD").is_none_or(|v| v.trim() != "0"),
+        windows_yield: match get("VICTORY_CARD_BUFFERS_ADAPTIVE_WINDOWS_YIELD") {
+            Some(v) => v.trim() != "0",
+            // Unset: off while sparse card windows are on (`crate::sparse::card_windows_on`'s
+            // reading: on unless exactly `0`), on with them off.
+            None => get("VICTORY_SPARSE_CARD_WINDOWS").is_some_and(|v| v == "0"),
+        },
     })
 }
 
@@ -1015,11 +1025,20 @@ mod tests {
 
     #[test]
     fn windows_may_skip_yield_but_keep_the_texture_reserve() {
-        let d = Settings::default();
-        assert!(d.windows_yield);
-        let off = settings_from(env(&[("VICTORY_CARD_BUFFERS_ADAPTIVE_WINDOWS_YIELD", "0")])).unwrap();
-        assert_eq!(off, Settings { windows_yield: false, ..d });
-        // On (the default): windows yield as title buffers do.
+        // Off by default since the s20 test window (it follows sparse card windows, on by
+        // default); `=1`, or sparse card windows off, turns it back on.
+        assert!(!Settings::default().windows_yield);
+        let off = settings_from(env(&[])).unwrap();
+        assert_eq!(off, Settings::default());
+        assert_eq!(settings_from(env(&[("VICTORY_CARD_BUFFERS_ADAPTIVE_WINDOWS_YIELD", "0")])), Some(off));
+        let d = settings_from(env(&[("VICTORY_CARD_BUFFERS_ADAPTIVE_WINDOWS_YIELD", "1")])).unwrap();
+        assert_eq!(d, Settings { windows_yield: true, ..off });
+        assert_eq!(settings_from(env(&[("VICTORY_SPARSE_CARD_WINDOWS", "0")])), Some(d));
+        assert_eq!(settings_from(env(&[("VICTORY_SPARSE_CARD_WINDOWS", "1")])), Some(off));
+        // An explicit value wins over the sparse switch, either way.
+        let both = env(&[("VICTORY_SPARSE_CARD_WINDOWS", "0"), ("VICTORY_CARD_BUFFERS_ADAPTIVE_WINDOWS_YIELD", "0")]);
+        assert_eq!(settings_from(both), Some(off));
+        // On: windows yield as title buffers do.
         for p in [Pressure::Calm, Pressure::Hold, Pressure::Shed, Pressure::Yield] {
             assert_eq!(for_windows(&d, p), p);
         }

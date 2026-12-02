@@ -266,11 +266,12 @@ pub(crate) fn ahead_snapshot_into(out: &mut Vec<(usize, usize)>) {
 
 /// Whether a multi-page look at the write epochs passes a group of 16 pages
 /// (1 MiB) on the group's newest epoch without reading its pages
-/// (`VICTORY_NOTE_BLOCKS=1`; off by default: page by page, as before). The
+/// (`VICTORY_NOTE_BLOCKS`, live; on unless `=0` since the s20 test window: -0.34 ms a frame in
+/// the live ABBA of run 20261202-134054-s20-L5-screens; `=0`: page by page, as before). The
 /// groups' newest epochs are kept in every build; this only reads them.
 fn note_blocks_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    crate::live_once!("VICTORY_NOTE_BLOCKS", ON, |live| crate::live::var_os(&live, "VICTORY_NOTE_BLOCKS").is_some_and(|v| v == "1"))
+    crate::live_once!("VICTORY_NOTE_BLOCKS", ON, |live| crate::live::var_os(&live, "VICTORY_NOTE_BLOCKS").is_none_or(|v| v != "0"))
 }
 
 /// 3-level lock-free page-write epoch table mirroring [`Journal::written`] for 128 TiB of 64 KiB pages.
