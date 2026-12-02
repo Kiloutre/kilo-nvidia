@@ -1968,7 +1968,7 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
         .map(|(f, &rows)| u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth))
         .max()
         .unwrap_or(0);
-    let buffer = match shared_zeros(host, most) {
+    let buffer = match shared_zeros(host, list, most) {
         Some(buffer) => {
             // Each subresource reads the same zeros from the start.
             for footprint in &mut footprints {
@@ -1993,8 +1993,8 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 },
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: as above; the list holds an upload buffer until it is
-            // reset, and the shared zeros are never let go.
+            // SAFETY: as above; the list holds an upload buffer, and the
+            // shared zeros (`HostList::keep`), until it is reset.
             pResource: unsafe { std::mem::transmute_copy(&buffer) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
@@ -2009,9 +2009,13 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
 /// `VICTORY_SHARED_ZEROS=0`. Before it each texture's zeros were an upload
 /// buffer of the whole texture (a level, for [`card_writes`]), made, waited
 /// resident and cleared while the list was recorded, and sent over the bus
-/// again. The buffer grows by powers of two; one outgrown stays, as a list
-/// recorded with it may not have run.
-fn shared_zeros(host: &crate::host::Host, size: u64) -> Option<ID3D12Resource> {
+/// again. The buffer grows by powers of two ([`zeros_len`]). `list`, which
+/// records a copy from it, keeps it until it is reset
+/// (`HostList::keep`), so an outgrown buffer is let go here at once and
+/// lives as long as a list that read it may still run
+/// (`VICTORY_SHARED_ZEROS_LET_GO=0`: every outgrown one stays, as before,
+/// up to 252 MiB of card memory once the buffer is 256 MiB).
+fn shared_zeros(host: &crate::host::Host, list: &HostList, size: u64) -> Option<ID3D12Resource> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !crate::live_once!("VICTORY_SHARED_ZEROS", ON, |live| crate::live::var_os(&live, "VICTORY_SHARED_ZEROS").is_none_or(|v| v != "0")) || size > 256 << 20 {
         return None;
@@ -2021,9 +2025,10 @@ fn shared_zeros(host: &crate::host::Host, size: u64) -> Option<ID3D12Resource> {
     if let Some((buffer, len)) = &zeros.0
         && *len >= size
     {
+        list.keep(buffer);
         return Some(buffer.clone());
     }
-    let len = size.next_power_of_two().max(4 << 20);
+    let len = zeros_len(size);
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -2057,11 +2062,44 @@ fn shared_zeros(host: &crate::host::Host, size: u64) -> Option<ID3D12Resource> {
         }
     };
     crate::host::name(&buffer, || format!("zeros {len:#x}"));
-    if let Some((outgrown, _)) = zeros.0.take() {
-        zeros.1.push(outgrown);
+    static LET_GO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let let_go = crate::live_once!("VICTORY_SHARED_ZEROS_LET_GO", LET_GO, |live| crate::live::var_os(&live, "VICTORY_SHARED_ZEROS_LET_GO").is_none_or(|v| v != "0"));
+    if let Some((outgrown, outgrown_len)) = zeros.0.take() {
+        if let_go {
+            // Lists that read it keep it (above); the last one reset lets it go.
+            ZEROS_BYTES.fetch_sub(outgrown_len, std::sync::atomic::Ordering::Relaxed);
+            drop(outgrown);
+        } else {
+            zeros.1.push(outgrown);
+        }
     }
+    ZEROS_BYTES.fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+    list.keep(&buffer);
     zeros.0 = Some((buffer.clone(), len));
     Some(buffer)
+}
+
+/// The bytes of the shared zeros [`shared_zeros`] holds: the buffer in use, and with
+/// `VICTORY_SHARED_ZEROS_LET_GO=0` those it outgrew (for `crate::vramcensus`).
+static ZEROS_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`ZEROS_BYTES`] now.
+pub(crate) fn shared_zeros_bytes() -> u64 {
+    ZEROS_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The length of the shared zeros made for a copy of `size` bytes: the next power of two, at
+/// least 4 MiB.
+fn zeros_len(size: u64) -> u64 {
+    size.next_power_of_two().max(4 << 20)
+}
+
+/// What [`shared_zeros`] holds once its buffer has grown to `len` from 4 MiB by powers of
+/// two: `len` alone when outgrown ones are let go, or `len` and every outgrown one (`len`
+/// less 4 MiB more) when they stay (`VICTORY_SHARED_ZEROS_LET_GO=0`).
+#[cfg(test)]
+fn zeros_held(len: u64, let_go: bool) -> u64 {
+    if let_go { len } else { len + len.saturating_sub(4 << 20) }
 }
 
 /// Levels on demand (`crate::tiles`): the card itself is about to write
@@ -2107,7 +2145,7 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
                 host.device
                     .GetCopyableFootprints(&d, level, 1, 0, Some(&mut footprint), None, None, Some(&mut bytes));
             }
-            let made = shared_zeros(host, bytes).or_else(|| {
+            let made = shared_zeros(host, list, bytes).or_else(|| {
                 let (buffer, data) = list.upload(host, bytes)?;
                 // SAFETY: a mapped buffer of `bytes` bytes, just made.
                 unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
@@ -2167,6 +2205,32 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
 /// (`format=65`, 2048x2048), where only the Bink signal held the gate.
 fn movie_alpha_plane_format(format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> bool {
     format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_A8_UNORM
+}
+
+#[cfg(test)]
+mod shared_zeros_tests {
+    use super::{zeros_held, zeros_len};
+    const MIB: u64 = 1 << 20;
+
+    /// The shared zeros grow by powers of two from 4 MiB.
+    #[test]
+    fn the_zeros_grow_by_powers_of_two_from_4_mib() {
+        assert_eq!(zeros_len(1), 4 * MIB);
+        assert_eq!(zeros_len(4 * MIB), 4 * MIB);
+        assert_eq!(zeros_len(4 * MIB + 1), 8 * MIB);
+        // A 2560x1440 RGBA16F level (29.5 MB) reads from 32 MiB of zeros.
+        assert_eq!(zeros_len(2560 * 1440 * 8), 32 * MIB);
+        assert_eq!(zeros_len(256 * MIB), 256 * MIB);
+    }
+
+    /// Kept outgrown, a buffer of 256 MiB holds 252 MiB more beside it; let go, none.
+    #[test]
+    fn outgrown_zeros_let_go_free_all_but_the_buffer_in_use() {
+        assert_eq!(zeros_held(256 * MIB, false), 508 * MIB);
+        assert_eq!(zeros_held(256 * MIB, true), 256 * MIB);
+        assert_eq!(zeros_held(32 * MIB, false) - zeros_held(32 * MIB, true), 28 * MIB);
+        assert_eq!(zeros_held(4 * MIB, false), 4 * MIB);
+    }
 }
 
 #[cfg(test)]

@@ -70,10 +70,13 @@ pub(crate) enum Owner {
     SwapChain,
     /// Shader-visible view and sampler heaps (counted here as they are made; never let go).
     ViewHeaps,
+    /// The shared buffer of zeros textures are cleared from, with those it outgrew while they are
+    /// kept (`texture::shared_zeros_bytes`, `VICTORY_SHARED_ZEROS_LET_GO`).
+    SharedZeros,
 }
 
 impl Owner {
-    pub(crate) const ALL: [Owner; 16] = [
+    pub(crate) const ALL: [Owner; 17] = [
         Owner::TexturesFilled,
         Owner::TextureTiles,
         Owner::TexturesWritten,
@@ -90,6 +93,7 @@ impl Owner {
         Owner::Ahead,
         Owner::SwapChain,
         Owner::ViewHeaps,
+        Owner::SharedZeros,
     ];
 
     /// The key the line gives it.
@@ -111,6 +115,7 @@ impl Owner {
             Owner::Ahead => "ahead_64k",
             Owner::SwapChain => "swap_chain",
             Owner::ViewHeaps => "view_heaps",
+            Owner::SharedZeros => "shared_zeros",
         }
     }
 }
@@ -400,6 +405,7 @@ fn parts() -> Vec<(Owner, u64)> {
                 Owner::Ahead => crate::ahead::card_kept_bytes(),
                 Owner::SwapChain => OWN[0].load(Relaxed),
                 Owner::ViewHeaps => OWN[1].load(Relaxed),
+                Owner::SharedZeros => crate::texture::shared_zeros_bytes(),
             };
             (owner, bytes)
         })
