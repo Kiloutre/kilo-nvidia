@@ -10,7 +10,9 @@
 //!   memory of title buffers' copies the card refused;
 //! - `VICTORY_SPARSE_CARD_WINDOWS=1`: windows the card *accepted* (their side
 //!   in the card's own memory), with tiles from a second pool of heaps in the
-//!   card's memory ([`Kind::CardWindow`], [`card_windows_on`]).
+//!   card's memory ([`Kind::CardWindow`], [`card_windows_on`]). Their tiles are cleared by
+//!   the card when given (`VICTORY_SPARSE_CARD_CLEAR`, on unless `=0`: [`card_clear_on`]), so
+//!   tiles given back are given again.
 //!
 //! The text below tells the story for the first population; the others are
 //! the same mechanism on another population of the same kind of buffer (a
@@ -87,9 +89,10 @@ pub(crate) enum Kind {
     /// replaces was (`shadow::card_for`).
     CardAll = 3,
     /// A window whose side is in the card's own memory (`VICTORY_SPARSE_CARD_WINDOWS`): its
-    /// tiles come from heaps in the card's memory ([`CARD_POOL`]), never reused once given
-    /// back (a heap in the card's memory cannot be cleared through a CPU mapping; a new heap
-    /// is zeros). Counted in the windows' card bytes by its whole size, as the side it
+    /// tiles come from heaps in the card's memory ([`CARD_POOL`]), cleared by the card's copy
+    /// queue when given ([`card_clear_on`]) and so reused once given back; with
+    /// `VICTORY_SPARSE_CARD_CLEAR=0`, never reused (a heap in the card's memory cannot be
+    /// cleared through a CPU mapping, and a new heap is trusted to be zeros). Counted in the windows' card bytes by its whole size, as the side it
     /// replaces was (`shadow::window_room_for`); the census counts its pool heaps instead.
     CardWindow = 4,
 }
@@ -160,6 +163,23 @@ pub(crate) fn card_windows_ready(device: &ID3D12Device) -> bool {
         })
 }
 
+/// `VICTORY_SPARSE_CARD_CLEAR` (on unless `=0`; read once): the tiles [`CARD_POOL`] gives
+/// are cleared by the card (a copy of zeros on the copy queue, after the mapping and before the
+/// mapping call returns), and tiles given back are given again.
+///
+/// Why: D3D12 makes heaps without `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED` zeroed "almost always",
+/// not always: memory the process itself freed may come back as it was, and the pool lets heaps
+/// go and makes new ones. A sparse copy trusts its tiles to be zeros where it skips the title's
+/// zeros (`Shadow::zero_known`, every sparse copy), so a tile holding old bytes would show them
+/// to shaders. With the clear, no tile is trusted: given ones are zeros on the card before
+/// anything else the card runs can see them.
+///
+/// `=0` rolls back to session 7's pool: trust a new heap's zeros, never reuse a tile.
+pub(crate) fn card_clear_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPARSE_CARD_CLEAR").is_none_or(|v| v != "0"))
+}
+
 /// Whether any of the four is on (the memory line).
 pub(crate) fn any_on() -> bool {
     one_sided_on() || windows_on() || card_all_on() || card_windows_on()
@@ -203,12 +223,14 @@ pub(crate) fn pool_bytes() -> u64 {
 }
 
 /// Tiles of one heap of [`CARD_POOL`] (16 MiB): smaller than the PC's pool's, as a heap there
-/// goes only when none of its tiles is given (no reuse), so one tile left keeps a whole heap.
+/// goes only when none of its tiles is given, so one tile left keeps a whole heap (without reuse,
+/// `VICTORY_SPARSE_CARD_CLEAR=0`, its other tiles are lost until then).
 const CARD_HEAP_TILES: u32 = 256;
 
 /// [`CARD_POOL`]: its heaps' bytes now (the card's memory the sparse card windows take), and
-/// since the start the bytes of tiles given back and never reused, and heaps let go.
-pub(crate) static CARD_POOL_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// since the start the bytes of tiles given back and never reused (`VICTORY_SPARSE_CARD_CLEAR=0`),
+/// heaps let go, bytes the card cleared ([`card_clear_on`]), and bytes of tiles given again.
+pub(crate) static CARD_POOL_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// [`CARD_POOL`]'s heaps' bytes now: the card's memory the sparse card windows take.
 pub(crate) fn card_pool_bytes() -> u64 {
@@ -239,12 +261,15 @@ struct PoolHeap {
     used: u32,
     /// Its tiles.
     tiles: u32,
+    /// In [`CARD_POOL`]: a bit per tile, given before (counts reuse on the memory line).
+    given: Option<Box<[u64]>>,
 }
 
 #[derive(Default)]
 struct Pool {
     heaps: Vec<Option<PoolHeap>>,
-    /// Free tiles: (heap, tile). In [`CARD_POOL`] only tiles never given (zeros).
+    /// Free tiles: (heap, tile). In [`CARD_POOL`] with `VICTORY_SPARSE_CARD_CLEAR=0` only tiles
+    /// never given (trusted zeros); with the clear also tiles given back (cleared when given again).
     free: Vec<(u32, u32)>,
     /// In the card's memory ([`CARD_POOL`]).
     card: bool,
@@ -312,13 +337,14 @@ impl Pool {
         let (Some(heap), Some(alias)) = (heap, alias) else {
             return Err(windows::core::Error::empty());
         };
-        self.place(PoolHeap { heap, _alias: Some(alias), cpu: cpu as usize, used: 0, tiles: HEAP_TILES });
+        self.place(PoolHeap { heap, _alias: Some(alias), cpu: cpu as usize, used: 0, tiles: HEAP_TILES, given: None });
         STATS[3].fetch_add(bytes, Ordering::Relaxed);
         Ok(())
     }
 
     /// A new heap of [`CARD_HEAP_TILES`] tiles in the card's memory. Made without
-    /// `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED`, so D3D12 gives it zeroed: its tiles need no clear.
+    /// `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED`, so D3D12 gives it zeroed almost always; its tiles are
+    /// cleared when given all the same ([`card_clear_on`]).
     fn grow_card(&mut self, device: &ID3D12Device) -> windows::core::Result<()> {
         let bytes = u64::from(CARD_HEAP_TILES) * TILE as u64;
         let properties = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
@@ -331,7 +357,7 @@ impl Pool {
             )?;
         }
         let heap = heap.ok_or_else(windows::core::Error::empty)?;
-        self.place(PoolHeap { heap, _alias: None, cpu: 0, used: 0, tiles: CARD_HEAP_TILES });
+        self.place(PoolHeap { heap, _alias: None, cpu: 0, used: 0, tiles: CARD_HEAP_TILES, given: Some(vec![0; CARD_HEAP_TILES.div_ceil(64) as usize].into()) });
         CARD_POOL_STATS[0].fetch_add(bytes, Ordering::Relaxed);
         Ok(())
     }
@@ -348,8 +374,9 @@ impl Pool {
         self.free.extend((0..tiles).rev().map(|t| (slot as u32, t)));
     }
 
-    /// `n` tiles, zeros: cleared through the CPU mapping, or (in the card's memory) never
-    /// given before.
+    /// `n` tiles, zeros: cleared through the CPU mapping; in the card's memory cleared by the
+    /// card once mapped ([`clear_card_tiles`]), or (`VICTORY_SPARSE_CARD_CLEAR=0`) never given
+    /// before.
     fn take(&mut self, device: &ID3D12Device, n: usize) -> windows::core::Result<Vec<(u32, u32)>> {
         while self.free.len() < n {
             self.grow(device)?;
@@ -358,6 +385,9 @@ impl Pool {
         for &(h, t) in &taken {
             let heap = self.heaps[h as usize].as_mut().expect("a free tile's heap stands");
             heap.used += 1;
+            if self.card && heap.given.as_ref().is_some_and(|g| g[t as usize / 64] & (1 << (t % 64)) != 0) {
+                CARD_POOL_STATS[4].fetch_add(TILE as u64, Ordering::Relaxed);
+            }
             if heap.cpu != 0 {
                 // SAFETY: inside the heap's mapping; the tile is free, so nothing
                 // the card runs holds it (the buffer that last had it is gone).
@@ -368,12 +398,20 @@ impl Pool {
     }
 
     /// Tiles back; a heap none of whose tiles is given goes, while another
-    /// heap has free tiles. In the card's memory a tile given back is never given again
-    /// (it is not zeros), and a heap goes as soon as none of its tiles is given.
+    /// heap has free tiles. In the card's memory with `VICTORY_SPARSE_CARD_CLEAR=0` a tile given
+    /// back is never given again (it is not zeros), and a heap goes as soon as none of its tiles
+    /// is given; with the clear, as in the PC's pool.
     fn give(&mut self, tiles: &[(u32, u32)]) {
-        if self.card {
+        if self.card && !card_clear_on() {
             self.give_card(tiles);
             return;
+        }
+        if self.card {
+            for &(h, t) in tiles {
+                if let Some(given) = self.heaps[h as usize].as_mut().and_then(|p| p.given.as_mut()) {
+                    given[t as usize / 64] |= 1 << (t % 64);
+                }
+            }
         }
         for &(h, t) in tiles {
             if let Some(heap) = self.heaps[h as usize].as_mut() {
@@ -389,9 +427,14 @@ impl Pool {
                 keep_one = false;
                 continue;
             }
-            self.heaps[h as usize] = None;
+            let gone = self.heaps[h as usize].take().map_or(0, |p| u64::from(p.tiles) * TILE as u64);
             self.free.retain(|&(x, _)| x != h);
-            STATS[3].fetch_sub(u64::from(HEAP_TILES) * TILE as u64, Ordering::Relaxed);
+            if self.card {
+                CARD_POOL_STATS[0].fetch_sub(gone, Ordering::Relaxed);
+                CARD_POOL_STATS[2].fetch_add(1, Ordering::Relaxed);
+            } else {
+                STATS[3].fetch_sub(gone, Ordering::Relaxed);
+            }
         }
     }
 
@@ -495,6 +538,8 @@ impl Side {
             entry.0.push(D3D12_TILED_RESOURCE_COORDINATE { X: tile, Y: 0, Z: 0, Subresource: 0 });
             entry.1.push(t);
         }
+        let clear = self.kind == Kind::CardWindow && card_clear_on();
+        let mut cleared: windows::core::Result<()> = Ok(());
         crate::host::with_copy_queue_sync(&host.device, |queue| {
             for (h, (coordinates, starts)) in &by_heap {
                 let Some(heap) = heaps[*h as usize].as_ref() else { continue };
@@ -520,7 +565,12 @@ impl Side {
                     );
                 }
             }
+            if clear {
+                // After the mappings on the same queue, waited for with them.
+                cleared = clear_card_tiles(&host.device, queue, &self.resource, &want);
+            }
         })
+        .and(cleared)
         .inspect_err(|_| {
             STATS[9].fetch_add(1, Ordering::Relaxed);
         })?;
@@ -589,6 +639,88 @@ impl Side {
         });
         self.map(&want)
     }
+}
+
+/// Runs of consecutive tiles in `tiles` (ascending, no repeats; in order otherwise), at most
+/// `most` tiles each: (first tile, tiles).
+pub(crate) fn tile_runs(tiles: &[u32], most: u32) -> Vec<(u32, u32)> {
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for &t in tiles {
+        match runs.last_mut() {
+            Some((first, n)) if *first + *n == t && *n < most => *n += 1,
+            _ => runs.push((t, 1)),
+        }
+    }
+    runs
+}
+
+/// Tiles of zeros [`clear_card_tiles`] copies at once.
+const CLEAR_TILES: u32 = 16;
+
+/// [`clear_card_tiles`]'s list and its source of zeros (an upload buffer of [`CLEAR_TILES`]
+/// tiles the CPU wrote zeros into), made once. Used only under the copy queue's lock
+/// ([`crate::host::with_copy_queue_sync`]), which waits for each use before the next.
+struct Clear {
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    zeros: ID3D12Resource,
+}
+
+// SAFETY: free-threaded D3D12 objects, used under `CLEAR`'s lock.
+unsafe impl Send for Clear {}
+
+static CLEAR: Mutex<Option<Clear>> = Mutex::new(None);
+
+/// On the copy queue `queue` (inside [`crate::host::with_copy_queue_sync`], after the tiles'
+/// mappings): copies zeros over `tiles` of `resource`, a reserved buffer, so tiles from
+/// [`CARD_POOL`] read zeros whatever their heap held ([`card_clear_on`]). The buffer goes from
+/// the common state to a copy's destination and back by itself (a buffer on a copy queue).
+fn clear_card_tiles(device: &ID3D12Device, queue: &ID3D12CommandQueue, resource: &ID3D12Resource, tiles: &[u32]) -> windows::core::Result<()> {
+    let mut clear = CLEAR.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: plain creation; the upload buffer is mapped and written within its size; the list
+    // and allocator are reset only once their last use was waited for (the queue's lock and wait).
+    unsafe {
+        if clear.is_none() {
+            let width = u64::from(CLEAR_TILES) * TILE as u64;
+            let mut zeros: Option<ID3D12Resource> = None;
+            let mut desc = buffer_desc(width);
+            desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut zeros,
+            )?;
+            let zeros = zeros.ok_or_else(windows::core::Error::empty)?;
+            let mut cpu = std::ptr::null_mut();
+            zeros.Map(0, None, Some(&mut cpu))?;
+            std::ptr::write_bytes(cpu.cast::<u8>(), 0, width as usize);
+            zeros.Unmap(0, None);
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+            list.Close()?;
+            *clear = Some(Clear { allocator, list, zeros });
+        }
+        let Some(c) = clear.as_ref() else { return Ok(()) };
+        let width = resource.GetDesc().Width;
+        c.allocator.Reset()?;
+        c.list.Reset(&c.allocator, None)?;
+        let mut bytes = 0u64;
+        for (first, n) in tile_runs(tiles, CLEAR_TILES) {
+            let at = u64::from(first) * TILE as u64;
+            let len = (u64::from(n) * TILE as u64).min(width.saturating_sub(at));
+            if len != 0 {
+                c.list.CopyBufferRegion(resource, at, &c.zeros, 0, len);
+                bytes += len;
+            }
+        }
+        c.list.Close()?;
+        queue.ExecuteCommandLists(&[Some(c.list.cast()?)]);
+        CARD_POOL_STATS[3].fetch_add(bytes, Ordering::Relaxed);
+    }
+    Ok(())
 }
 
 /// Whether `bytes` are all zeros.
@@ -694,7 +826,8 @@ pub(crate) fn log_line() {
         "sparse host copies (VICTORY_SPARSE_ONE_SIDED/_WINDOWS/_CARD_ALL): {} alive of {} MB, {} MB of them given memory ({} tiles); the pool's heaps {} MB; \
          title buffers {}, windows {}, windows' second sides {}, CARD_ALL's second sides {}; \
          since the start {} made, {} made dense, {} mapping calls in {} ms ({} failed), {} tiles given; \
-         card windows (VICTORY_SPARSE_CARD_WINDOWS) {}, their heaps in the card's memory {} MB, {} MB given back and never reused, {} heaps let go",
+         card windows (VICTORY_SPARSE_CARD_WINDOWS) {}, their heaps in the card's memory {} MB, {} MB given back and never reused, {} heaps let go, \
+         {} MB cleared by the card (VICTORY_SPARSE_CARD_CLEAR), {} MB of tiles given again",
         s[0],
         s[1] >> 20,
         (s[2] * TILE as u64) >> 20,
@@ -713,7 +846,9 @@ pub(crate) fn log_line() {
         k(Kind::CardWindow),
         card[0] >> 20,
         card[1] >> 20,
-        card[2]
+        card[2],
+        card[3] >> 20,
+        card[4] >> 20
     );
 }
 
@@ -943,8 +1078,75 @@ pub(crate) mod tests {
         drop(side);
         drop(buffer);
         assert_eq!(kind_bytes(Kind::CardWindow).1, given_was);
-        assert!(CARD_POOL_STATS[2].load(Relaxed) > gone_was, "the heap went with its last tile");
+        if !super::card_clear_on() {
+            assert!(CARD_POOL_STATS[2].load(Relaxed) > gone_was, "the heap went with its last tile");
+        }
         eprintln!("card pool: {} MB now, {} MB given back since the start", card_pool_bytes() >> 20, CARD_POOL_STATS[1].load(Relaxed) >> 20);
+    }
+
+    /// `VICTORY_SPARSE_CARD_CLEAR` (on by default), on the card: a tile of [`super::CARD_POOL`]
+    /// written through one reserved buffer, given back with it and given again to another, reads
+    /// zeros there.
+    #[test]
+    #[ignore = "needs the card; run by hand"]
+    fn card_window_tiles_cleared_when_given_again() {
+        use super::{CARD_POOL_STATS, Kind, TILE, card_clear_on, make};
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(host) = crate::host::host() else {
+            eprintln!("no D3D12 device");
+            return;
+        };
+        if !card_clear_on() {
+            eprintln!("VICTORY_SPARSE_CARD_CLEAR=0: tiles are never given again");
+            return;
+        }
+        let device = &host.device;
+        let mut rig = Rig::new(device);
+        let upload = committed(device, D3D12_HEAP_TYPE_UPLOAD, TILE as u64, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let readback = committed(device, D3D12_HEAP_TYPE_READBACK, TILE as u64, D3D12_RESOURCE_STATE_COPY_DEST);
+        // SAFETY: the upload buffer is mapped and written within its size.
+        unsafe {
+            let mut cpu = std::ptr::null_mut();
+            upload.Map(0, None, Some(&mut cpu)).expect("mapped");
+            std::ptr::write_bytes(cpu.cast::<u8>(), 0xab, TILE);
+            upload.Unmap(0, None);
+        }
+        let (first, side) = make(device, TILE as u64, Kind::CardWindow).expect("a reserved buffer");
+        side.map(&[0]).expect("mapped");
+        // SAFETY: live buffers of the right sizes; the rig waits.
+        rig.run(|list| unsafe { list.CopyBufferRegion(&first, 0, &upload, 0, TILE as u64) });
+        drop(side);
+        drop(first);
+        let (cleared, reused) = (CARD_POOL_STATS[3].load(Relaxed), CARD_POOL_STATS[4].load(Relaxed));
+        let (second, side) = make(device, TILE as u64, Kind::CardWindow).expect("a reserved buffer");
+        side.map(&[0]).expect("mapped");
+        assert!(CARD_POOL_STATS[4].load(Relaxed) > reused, "the tile given back was given again");
+        assert!(CARD_POOL_STATS[3].load(Relaxed) >= cleared + TILE as u64, "the card cleared it");
+        // SAFETY: as above.
+        rig.run(|list| unsafe { list.CopyBufferRegion(&readback, 0, &second, 0, TILE as u64) });
+        // SAFETY: the readback buffer is mapped and read within its size, the copy waited for.
+        let zeros = unsafe {
+            let mut cpu = std::ptr::null_mut();
+            readback.Map(0, Some(&D3D12_RANGE { Begin: 0, End: TILE }), Some(&mut cpu)).expect("mapped");
+            let zeros = super::all_zero(std::slice::from_raw_parts(cpu.cast::<u8>(), TILE));
+            readback.Unmap(0, None);
+            zeros
+        };
+        assert!(zeros, "a tile given again reads zeros ({})", removed(device));
+    }
+
+    /// Runs of consecutive tiles for the clear, at most `most` a run.
+    #[test]
+    fn tile_runs_split() {
+        use super::tile_runs;
+        assert!(tile_runs(&[], 16).is_empty());
+        assert_eq!(tile_runs(&[3], 16), vec![(3, 1)]);
+        assert_eq!(tile_runs(&[0, 1, 2, 5, 6, 9], 16), vec![(0, 3), (5, 2), (9, 1)]);
+        assert_eq!(tile_runs(&[0, 1, 2, 3, 4], 2), vec![(0, 2), (2, 2), (4, 1)]);
+        // Out of order: a new run, nothing lost.
+        assert_eq!(tile_runs(&[4, 2, 3], 16), vec![(4, 1), (2, 2)]);
+        let many: Vec<u32> = (0..40).collect();
+        assert_eq!(tile_runs(&many, 16).iter().map(|r| r.1).sum::<u32>(), 40);
     }
 
     /// The kinds counted in the card's bytes by their whole size.
