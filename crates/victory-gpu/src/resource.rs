@@ -1664,6 +1664,8 @@ pub(crate) fn want_level(this: This, first: u32) {
     // use within a minute, then a list that would not close).
     if r.host.small.load(Relaxed) != 0 {
         r.host.wanted.fetch_min(first, Relaxed);
+        // (One made small for being cold and viewed again later grows.)
+        shrunk_viewed(this);
         return;
     }
     if host.base == 0 || host.base <= base_level(&r.desc, first) {
@@ -1939,25 +1941,49 @@ pub(crate) fn sampled_shrink() -> bool {
 
 /// Since the start, of [`sampled_shrink`]: textures made small, and the
 /// bytes of the copies they had; grown again for a shader's mark, for a
-/// look that found them warm, for the switch turned off; gone from the
-/// list another way (let go, or made small for want of room since); and
-/// looked at but kept as they were (state changed, a list holding the
-/// copy, its copy already that small, no smaller level to begin at).
+/// look that found them warm or a view of them made again later, for the
+/// switch turned off; gone from the list another way (let go, or made small
+/// for want of room since); and looked at but kept as they were (state
+/// changed since the look, a list holding the copy, its copy already that
+/// small, no smaller level to begin at).
 #[cfg(windows)]
 pub(crate) static SHRINK: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
-/// Textures made small by [`shrink_cold`] and not grown since, by address,
-/// with the level they begin at.
+/// Why [`grow_shrunk`] grows a texture: the index in [`SHRINK`].
 #[cfg(windows)]
-static SHRUNK: std::sync::Mutex<std::collections::BTreeMap<usize, u32>> =
+const GROW_MARK: usize = 2;
+#[cfg(windows)]
+const GROW_WARM: usize = 3;
+#[cfg(windows)]
+const GROW_OFF: usize = 4;
+
+/// Textures made small by [`shrink_cold`] and not grown since, by address:
+/// the level they begin at, and when they were made small.
+#[cfg(windows)]
+static SHRUNK: std::sync::Mutex<std::collections::BTreeMap<usize, (u32, u64)>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+#[cfg(windows)]
+static SHRUNK_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A texture slot eviction's look found cold, for [`shrink_cold`]: its
+/// address, its host copy then (raw pointer), its last use then (low 32
+/// bits, as `slot_look` notes it), the indices of its slots, and the look's
+/// cutoff frame for the marks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+struct ShrinkPick {
+    at: usize,
+    raw: usize,
+    stamp: u64,
+    indices: Vec<u32>,
+    cutoff: u64,
+}
 
 /// The textures [`shrink_cold`] is to make small (from slot eviction's last
-/// look, the oldest first, as many as cover its need), with the indices of
-/// their slots picked by index; and those a look found warm again, for
-/// [`grow_shrunk`].
+/// look, the oldest first, as many as cover its need); and those to grow
+/// again, with why ([`GROW_MARK`] ...), for [`grow_shrunk`].
 #[cfg(windows)]
-static SHRINK_DUE: std::sync::Mutex<(Vec<(usize, Vec<u32>)>, Vec<usize>)> =
+static SHRINK_DUE: std::sync::Mutex<(Vec<ShrinkPick>, Vec<(usize, usize)>)> =
     std::sync::Mutex::new((Vec::new(), Vec::new()));
 #[cfg(windows)]
 static SHRINK_DUE_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1968,31 +1994,40 @@ static SHRINK_DUE_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 #[cfg(windows)]
 const SHRINK_PER_PASS: usize = 256;
 
+/// A view of a texture made small this long after (ms) is the title's (a
+/// slot written again, at another index or in a table), not the remake of
+/// its slots that the shrink itself asked for: it grows again.
+#[cfg(windows)]
+const SHRUNK_VIEW_AFTER_MS: u64 = 5_000;
+
 /// Textures made small by [`shrink_cold`] now.
 #[cfg(windows)]
 pub(crate) fn shrunk_now() -> usize {
     SHRUNK.lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 
-/// Of `cold` (title texture, indices of its slots picked by index) and the
+/// Of `cold` (title texture, host texture, indices of its slots) and the
 /// idle `copies` (address, last use, bytes): the cold ones the oldest first
-/// (then by address), as many as cover `need` bytes of their copies.
+/// (then by address), as many as cover `need` bytes of their copies, with
+/// their last use and `cutoff`.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn shrink_pick(cold: Vec<(usize, Vec<u32>)>, copies: &[(usize, u64, u64)], need: u64) -> Vec<(usize, Vec<u32>)> {
+fn shrink_pick(cold: Vec<(usize, usize, Vec<u32>)>, copies: &[(usize, u64, u64)], need: u64, cutoff: u64) -> Vec<ShrinkPick> {
     let of: std::collections::HashMap<usize, (u64, u64)> = copies.iter().map(|&(at, stamp, bytes)| (at, (stamp, bytes))).collect();
-    let mut cold: Vec<(u64, u64, usize, Vec<u32>)> = cold
+    let mut cold: Vec<(u64, ShrinkPick)> = cold
         .into_iter()
-        .filter_map(|(at, indices)| of.get(&at).map(|&(stamp, bytes)| (stamp, bytes, at, indices)))
+        .filter_map(|(at, raw, indices)| {
+            of.get(&at).map(|&(stamp, bytes)| (bytes, ShrinkPick { at, raw, stamp, indices, cutoff }))
+        })
         .collect();
-    cold.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
+    cold.sort_unstable_by(|a, b| a.1.stamp.cmp(&b.1.stamp).then(a.1.at.cmp(&b.1.at)));
     let mut covered = 0u64;
     let mut out = Vec::new();
-    for (_, bytes, at, indices) in cold {
+    for (bytes, pick) in cold {
         if covered >= need {
             break;
         }
         covered = covered.saturating_add(bytes);
-        out.push((at, indices));
+        out.push(pick);
     }
     out
 }
@@ -2000,25 +2035,60 @@ fn shrink_pick(cold: Vec<(usize, Vec<u32>)>, copies: &[(usize, u64, u64)], need:
 /// For slot eviction's look ([`slot_choose`]): what [`sampled_shrink`] is
 /// to do at the next texture passes.
 #[cfg(windows)]
-fn shrink_plan(cold: Vec<(usize, Vec<u32>)>, warm: Vec<usize>, copies: &[(usize, u64, u64)], need: u64) {
+fn shrink_plan(cold: Vec<(usize, usize, Vec<u32>)>, warm: Vec<usize>, copies: &[(usize, u64, u64)], need: u64, cutoff: u64) {
     use std::sync::atomic::Ordering::Relaxed;
-    let warm: Vec<usize> = {
+    let warm: Vec<usize> = if SHRUNK_ANY.load(Relaxed) {
         let shrunk = SHRUNK.lock().unwrap_or_else(|e| e.into_inner());
         warm.into_iter().filter(|at| shrunk.contains_key(at)).collect()
+    } else {
+        Vec::new()
     };
-    let pick = shrink_pick(cold, copies, need);
+    let pick = shrink_pick(cold, copies, need, cutoff);
     if pick.is_empty() && warm.is_empty() {
         return;
     }
     let mut due = SHRINK_DUE.lock().unwrap_or_else(|e| e.into_inner());
     // The last look's choice replaces what is left of the one before; the
-    // warm ones add up until grown.
+    // warm ones add up until grown, once each.
     due.0 = pick;
-    // (Once each: with no room for a while they are not taken.)
-    due.1.extend(warm);
+    due.1.extend(warm.into_iter().map(|at| (at, GROW_WARM)));
     due.1.sort_unstable();
-    due.1.dedup();
+    due.1.dedup_by_key(|d| d.0);
     SHRINK_DUE_ANY.store(true, Relaxed);
+}
+
+/// A view of title texture `this` was made ([`want_level`], with its `made`
+/// lock held): one made small by [`shrink_cold`] more than
+/// [`SHRUNK_VIEW_AFTER_MS`] ago grows again (a slot written again, which
+/// the marks of the indices noted at the shrink would not see).
+#[cfg(windows)]
+fn shrunk_viewed(this: This) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !SHRUNK_ANY.load(Relaxed) {
+        return;
+    }
+    let late = SHRUNK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(this as usize))
+        .is_some_and(|&(_, when)| crate::host::long_ago(when, SHRUNK_VIEW_AFTER_MS, 0));
+    if late {
+        let mut due = SHRINK_DUE.lock().unwrap_or_else(|e| e.into_inner());
+        if !due.1.iter().any(|&(at, _)| at == this as usize) {
+            due.1.push((this as usize, GROW_WARM));
+        }
+        SHRINK_DUE_ANY.store(true, Relaxed);
+    }
+}
+
+/// Title texture `address` leaves the table (it is being freed): no longer
+/// one made small ([`SHRUNK`]). Called under the table's lock.
+#[cfg(windows)]
+fn shrunk_gone(address: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if SHRUNK_ANY.load(Relaxed) && SHRUNK.lock().unwrap_or_else(|e| e.into_inner()).remove(&address).is_some() {
+        SHRINK[5].fetch_add(1, Relaxed);
+    }
 }
 
 /// [`sampled_shrink`]: makes small the textures slot eviction's last look
@@ -2026,7 +2096,11 @@ fn shrink_plan(cold: Vec<(usize, Vec<u32>)>, warm: Vec<usize>, copies: &[(usize,
 /// [`grow_small`] with the other base: the copy is taken out (held a second
 /// more, [`REPLACED`], and the slots go on showing it until the small one's
 /// upload has run), and the next pass makes the small one. Called by the
-/// texture pass, where [`grow_small`] is.
+/// texture pass, where [`grow_small`] is, but not by one that bakes (a
+/// target baked from a small copy would keep its blur). Each is looked at
+/// again first, as slot eviction does with what its look aside chose: the
+/// same host copy, not asked for since the look, no shader mark of its
+/// slots since the look's cutoff.
 #[cfg(windows)]
 pub(crate) fn shrink_cold() -> usize {
     use std::sync::atomic::Ordering::Relaxed;
@@ -2036,7 +2110,7 @@ pub(crate) fn shrink_cold() -> usize {
     let list = {
         let mut due = SHRINK_DUE.lock().unwrap_or_else(|e| e.into_inner());
         let take = due.0.len().min(SHRINK_PER_PASS);
-        let list: Vec<(usize, Vec<u32>)> = due.0.drain(..take).collect();
+        let list: Vec<ShrinkPick> = due.0.drain(..take).collect();
         if due.0.is_empty() && due.1.is_empty() {
             SHRINK_DUE_ANY.store(false, Relaxed);
         }
@@ -2061,7 +2135,8 @@ pub(crate) fn shrink_cold() -> usize {
             SHRINK_DUE_ANY.store(true, Relaxed);
             return 0;
         };
-        for (at, indices) in list {
+        for pick in list {
+            let at = pick.at;
             if !all.contains(&at) {
                 continue;
             }
@@ -2070,9 +2145,9 @@ pub(crate) fn shrink_cold() -> usize {
             let r = unsafe { &*(at as *const Resource) };
             if !fills(&r.desc)
                 || !r.host.placed.load(Relaxed)
-                || r.host.small.load(Relaxed) != 0
                 || targets.contains(&(r.data() as u64))
                 || crate::texture::host_wrote(at)
+                || pick.indices.iter().any(|&index| crate::sampled::sampled_since(index, pick.cutoff) == Some(true))
             {
                 SHRINK[6].fetch_add(1, Relaxed);
                 continue;
@@ -2086,15 +2161,22 @@ pub(crate) fn shrink_cold() -> usize {
                 Ok(made) => made,
                 Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
                 Err(std::sync::TryLockError::WouldBlock) => {
-                    back.push((at, indices));
+                    back.push(pick);
                     continue;
                 }
             };
-            // Only a copy no list holds now (as slot eviction asks), whole
-            // in memory of its own, with larger levels than the small one.
-            let fits = made
-                .as_ref()
-                .is_some_and(|(host, _)| std::sync::Arc::strong_count(host) == 1 && host.tiled.is_none() && host.base < base);
+            // Under `made` (`make_small` sets `small` under it): not made
+            // small since; the copy the look saw, not asked for since, held
+            // by no list now, whole in memory of its own, with larger
+            // levels than the small one.
+            let fits = r.host.small.load(Relaxed) == 0
+                && r.host.used.load(Relaxed) & 0xffff_ffff == pick.stamp
+                && made.as_ref().is_some_and(|(host, _)| {
+                    windows::core::Interface::as_raw(&host.texture) as usize == pick.raw
+                        && std::sync::Arc::strong_count(host) == 1
+                        && host.tiled.is_none()
+                        && host.base < base
+                });
             if !fits {
                 SHRINK[6].fetch_add(1, Relaxed);
                 continue;
@@ -2111,7 +2193,7 @@ pub(crate) fn shrink_cold() -> usize {
             // show it once its upload has run (`HostHeap::texture_slot_flip`).
             remade_due(r);
             SHRINK[0].fetch_add(1, Relaxed);
-            shrunk.push((at, base, indices));
+            shrunk.push((at, base, pick.indices));
         }
     }
     if !back.is_empty() {
@@ -2121,10 +2203,12 @@ pub(crate) fn shrink_cold() -> usize {
     }
     let n = shrunk.len();
     if n > 0 {
+        let when = crate::host::moment();
         let mut map = SHRUNK.lock().unwrap_or_else(|e| e.into_inner());
         for &(at, base, _) in &shrunk {
-            map.insert(at, base);
+            map.insert(at, (base, when));
         }
+        SHRUNK_ANY.store(true, Relaxed);
         drop(map);
         for (at, _, indices) in &shrunk {
             crate::sampled::shrunk(*at, indices);
@@ -2134,36 +2218,45 @@ pub(crate) fn shrink_cold() -> usize {
 }
 
 /// With room: textures [`shrink_cold`] made small grow again, those a
-/// shader marked or a look found warm (all of them once the switch is off),
-/// up to `most` bytes of their whole console layouts this call, as
-/// [`grow_small`] grows its own. Returns how many grew.
+/// shader marked, a look found warm or a view was made of later (all of
+/// them once the switch is off), up to `most` bytes of their whole console
+/// layouts this call, as [`grow_small`] grows its own. A texture grown so
+/// is not looked at by slot eviction (nor made small again) for a while, as
+/// one that came back after eviction (`slot_returned`). Returns the bytes
+/// of console layout grown.
 #[cfg(windows)]
-pub(crate) fn grow_shrunk(most: u64) -> usize {
+pub(crate) fn grow_shrunk(most: u64) -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
-    let mut due: Vec<(usize, usize)> = crate::sampled::take_grow_due().into_iter().map(|at| (at, 2)).collect();
+    let mut due: Vec<(usize, usize)> = crate::sampled::take_grow_due().into_iter().map(|at| (at, GROW_MARK)).collect();
     if SHRINK_DUE_ANY.load(Relaxed) {
-        let warm = std::mem::take(&mut SHRINK_DUE.lock().unwrap_or_else(|e| e.into_inner()).1);
-        due.extend(warm.into_iter().map(|at| (at, 3)));
+        let more = std::mem::take(&mut SHRINK_DUE.lock().unwrap_or_else(|e| e.into_inner()).1);
+        due.extend(more);
     }
-    if !sampled_shrink() {
+    if !sampled_shrink() && SHRUNK_ANY.load(Relaxed) {
         let map = SHRUNK.lock().unwrap_or_else(|e| e.into_inner());
-        due.extend(map.keys().map(|&at| (at, 4)));
+        due.extend(map.keys().map(|&at| (at, GROW_OFF)));
+        if map.is_empty() {
+            SHRUNK_ANY.store(false, Relaxed);
+            drop(map);
+            // Nothing small is left to grow: the marks need not be routed.
+            crate::sampled::shrunk_forget();
+        }
     }
     if due.is_empty() {
         return 0;
     }
-    due.sort_unstable();
+    // (A mark first: `GROW_MARK` sorts before the others.)
+    due.sort_unstable_by_key(|&(at, why)| (at, why));
     due.dedup_by_key(|d| d.0);
     let due: Vec<(usize, usize, u32)> = {
         let shrunk = SHRUNK.lock().unwrap_or_else(|e| e.into_inner());
-        due.into_iter().filter_map(|(at, why)| Some((at, why, *shrunk.get(&at)?))).collect()
+        due.into_iter().filter_map(|(at, why)| Some((at, why, shrunk.get(&at)?.0))).collect()
     };
     if due.is_empty() {
         return 0;
     }
     let mut keep = Vec::new();
     let mut left = Vec::new();
-    let mut n = 0;
     let mut bytes = 0u64;
     {
         let Some(all) = textures_now() else {
@@ -2211,10 +2304,12 @@ pub(crate) fn grow_shrunk(most: u64) -> usize {
                 drop(made);
                 remade_due(r);
             }
+            // Not looked at again for a while (`slot_look`, `PROTECT_MS`):
+            // else, used every few seconds, it went small and whole by turns.
+            r.host.slot_returned.store(crate::host::moment().max(1), Relaxed);
             bytes += footprint(&r.desc).map_or(0, |f| f.size);
             SHRINK[why].fetch_add(1, Relaxed);
             left.push(at);
-            n += 1;
         }
     }
     if !left.is_empty() {
@@ -2226,14 +2321,17 @@ pub(crate) fn grow_shrunk(most: u64) -> usize {
     if !keep.is_empty() {
         grow_shrunk_later(keep);
     }
-    n
+    bytes
 }
 
-/// Textures [`grow_shrunk`] could not grow this call: tried again at the next.
+/// Textures [`grow_shrunk`] could not grow this call: tried again at the
+/// next, for the same reason (those for the switch off are found again).
 #[cfg(windows)]
 fn grow_shrunk_later(due: Vec<(usize, usize)>) {
     let mut d = SHRINK_DUE.lock().unwrap_or_else(|e| e.into_inner());
-    d.1.extend(due.into_iter().filter(|&(_, why)| why != 4).map(|(at, _)| at));
+    d.1.extend(due.into_iter().filter(|&(_, why)| why != GROW_OFF));
+    d.1.sort_unstable();
+    d.1.dedup_by_key(|e| e.0);
     SHRINK_DUE_ANY.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -4783,7 +4881,7 @@ fn slot_choose(look: SlotLook, job: &SlotJob) -> Vec<SlotVictim> {
     }
     // (Not for a flush, which asks for everything.)
     if job.flush == 0 && (!shrinkable.is_empty() || !warm.is_empty()) {
-        shrink_plan(shrinkable, warm, &copies, job.need);
+        shrink_plan(shrinkable, warm, &copies, job.need, job.cutoff);
     }
     copies.retain(|&(at, ..)| slots.contains_key(&at));
     let raw_of: std::collections::HashMap<usize, usize> = raws.iter().map(|(&raw, &at)| (at, raw)).collect();
@@ -5938,7 +6036,10 @@ impl Drop for Resource {
         if self.desc.dimension != BUFFER {
             let address = std::ptr::from_ref::<Resource>(self) as usize;
             crate::texback::released(address);
-            textures().remove(&address);
+            let mut all = textures();
+            all.remove(&address);
+            shrunk_gone(address);
+            drop(all);
             if !fills(&self.desc) {
                 TARGET_TEXTURES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
@@ -6720,18 +6821,27 @@ mod tests {
     fn the_coldest_textures_are_shrunk_first_until_the_need_is_covered() {
         // (address, last use, bytes) of the idle copies looked at.
         let copies = [(0x10, 50, 8 << 20), (0x20, 10, 4 << 20), (0x30, 30, 16 << 20), (0x40, 10, 1 << 20)];
-        let cold = vec![(0x10, vec![1]), (0x20, vec![2, 3]), (0x30, vec![4]), (0x40, vec![5]), (0x99, vec![6])];
+        // (title texture, host texture, slot indices) the look found cold.
+        let cold = vec![
+            (0x10, 0xa10, vec![1]),
+            (0x20, 0xa20, vec![2, 3]),
+            (0x30, 0xa30, vec![4]),
+            (0x40, 0xa40, vec![5]),
+            (0x99, 0xa99, vec![6]),
+        ];
         // Oldest first, ties by address; 0x99 was not looked at (no copy).
-        let all = super::shrink_pick(cold.clone(), &copies, u64::MAX);
-        assert_eq!(all.iter().map(|c| c.0).collect::<Vec<_>>(), vec![0x20, 0x40, 0x30, 0x10]);
-        assert_eq!(all[0].1, vec![2, 3]);
+        let all = super::shrink_pick(cold.clone(), &copies, u64::MAX, 77);
+        assert_eq!(all.iter().map(|c| c.at).collect::<Vec<_>>(), vec![0x20, 0x40, 0x30, 0x10]);
+        // Each carries what `shrink_cold` looks at again: its copy, its last
+        // use and the look's cutoff.
+        assert_eq!(all[0], super::ShrinkPick { at: 0x20, raw: 0xa20, stamp: 10, indices: vec![2, 3], cutoff: 77 });
         // 5 MiB needed: 0x20 (4) and 0x40 (1) cover it.
-        let some = super::shrink_pick(cold.clone(), &copies, 5 << 20);
-        assert_eq!(some.iter().map(|c| c.0).collect::<Vec<_>>(), vec![0x20, 0x40]);
+        let some = super::shrink_pick(cold.clone(), &copies, 5 << 20, 77);
+        assert_eq!(some.iter().map(|c| c.at).collect::<Vec<_>>(), vec![0x20, 0x40]);
         // One byte more takes the next as well.
-        assert_eq!(super::shrink_pick(cold.clone(), &copies, (5 << 20) + 1).len(), 3);
+        assert_eq!(super::shrink_pick(cold.clone(), &copies, (5 << 20) + 1, 77).len(), 3);
         // No need, nothing.
-        assert!(super::shrink_pick(cold, &copies, 0).is_empty());
+        assert!(super::shrink_pick(cold, &copies, 0, 77).is_empty());
     }
     use super::*;
     use crate::object::slot;

@@ -2162,9 +2162,10 @@ pub(crate) struct EvictionSlot {
 /// once a shader reads them (`crate::sampled::evicted`). The fifth, with
 /// `VICTORY_SAMPLED_SHRINK=1` only (else empty): of the fourth, those
 /// `VICTORY_SAMPLED_EVICT=1` would take (every other slot of theirs a
-/// draw's to make again), by title texture, with the indices of their slots
-/// picked by index: `crate::resource::shrink_cold` makes them small instead
-/// of null, and a shader's mark of one of those indices grows them again;
+/// draw's to make again), by title texture and host texture, with the
+/// indices of all their slots: `crate::resource::shrink_cold` makes them
+/// small instead of null, and a shader's mark of one of those indices grows
+/// them again;
 /// and the title textures of `raws` a shader marked or a table showed since
 /// `cutoff` (known so, not merely not known cold), for those made small so
 /// to grow again.
@@ -2174,7 +2175,7 @@ pub(crate) fn evictable_slots(
     raws: &std::collections::HashMap<usize, usize>,
     frame: u64,
     cutoff: u64,
-) -> (std::collections::HashMap<usize, Vec<EvictionSlot>>, u64, u64, Vec<usize>, (Vec<(usize, Vec<u32>)>, Vec<usize>)) {
+) -> (std::collections::HashMap<usize, Vec<EvictionSlot>>, u64, u64, Vec<usize>, (Vec<(usize, usize, Vec<u32>)>, Vec<usize>)) {
     let set: std::collections::HashSet<usize> = raws.keys().copied().collect();
     let mut by_texture: std::collections::HashMap<usize, Vec<EvictionSlot>> = std::collections::HashMap::new();
     let mut blocked = std::collections::HashSet::new();
@@ -2222,16 +2223,21 @@ pub(crate) fn evictable_slots(
         .filter(|raw| !sampled.contains(raw) && !seen.contains(raw))
         .filter_map(|raw| raws.get(raw).copied())
         .collect();
-    let shrinkable: Vec<(usize, Vec<u32>)> = if shrink {
+    // (Every slot index of theirs, those a draw's table reads included: a
+    // mark of any grows them again.)
+    let shrinkable: Vec<(usize, usize, Vec<u32>)> = if shrink {
         blocked
             .iter()
             .filter(|raw| !other.contains(raw) && !sampled.contains(raw) && !seen.contains(raw))
             .filter_map(|raw| {
-                let mut indices: Vec<u32> =
-                    by_texture.get(raw)?.iter().filter(|slot| slot.indexed).map(|slot| slot.index).collect();
+                let slots = by_texture.get(raw)?;
+                if !slots.iter().any(|slot| slot.indexed) {
+                    return None;
+                }
+                let mut indices: Vec<u32> = slots.iter().map(|slot| slot.index).collect();
                 indices.sort_unstable();
                 indices.dedup();
-                Some((*raws.get(raw)?, indices)).filter(|(_, indices)| !indices.is_empty())
+                Some((*raws.get(raw)?, *raw, indices))
             })
             .collect()
     } else {

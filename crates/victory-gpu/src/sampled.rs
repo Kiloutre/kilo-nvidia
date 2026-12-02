@@ -195,6 +195,14 @@ pub(crate) fn shrunk(at: usize, indices: &[u32]) {
     SHRUNK_ANY.store(true, Relaxed);
 }
 
+/// No texture made small for being cold is left (the switch turned off and
+/// all grown): the marks are no longer routed.
+pub(crate) fn shrunk_forget() {
+    let mut s = SHRUNK.lock().unwrap_or_else(|e| e.into_inner());
+    s.clear();
+    SHRUNK_ANY.store(false, Relaxed);
+}
+
 /// The textures made small for being cold that a shader marked since the
 /// last call (each at most once per mark).
 pub(crate) fn take_grow_due() -> Vec<usize> {
@@ -383,7 +391,7 @@ fn consume_readback(m: &Marks, frame: u64) {
             let [shrunk, bytes, mark, look, off, gone, kept] = crate::resource::SHRINK.each_ref().map(|c| c.load(Relaxed));
             tracing::info!(
                 "textures made small for being cold (VICTORY_SAMPLED_SHRINK=1), since the start: {shrunk} from {} MB of copies, \
-                 {} small now; grown again {mark} on a shader's mark, {look} on a look, {off} with the switch off; {gone} gone another way, \
+                 {} small now; grown again {mark} on a shader's mark, {look} on a look or a later view, {off} with the switch off; {gone} gone another way, \
                  {kept} looked at and kept",
                 bytes >> 20,
                 crate::resource::shrunk_now(),

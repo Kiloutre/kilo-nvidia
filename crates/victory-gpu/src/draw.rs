@@ -4298,21 +4298,26 @@ impl State {
                 // And the textures made small for want of room get their
                 // levels, a part each pass (their copies are made at the
                 // next pass; the queue asks for room every 32 MiB).
-                crate::resource::grow_small(GROW_PER_PASS);
                 // So do those made small for being cold that a shader read
-                // again (`VICTORY_SAMPLED_SHRINK=1`).
-                crate::resource::grow_shrunk(GROW_PER_PASS);
+                // again (`VICTORY_SAMPLED_SHRINK=1`), within the same part.
+                if crate::resource::grow_small(GROW_PER_PASS) == 0 {
+                    crate::resource::grow_shrunk(GROW_PER_PASS);
+                }
             } else if let Some(free) = crate::pool::texture_room().checked_sub(GROW_KEEP_FREE).filter(|&f| f > 0) {
                 // No room on the card, but blocks of the texture pool that
                 // are already the card's stand partly free (run lt6: 1.5 GB
                 // of 4.5 GB, for minutes): copies grown there take no more
                 // of it, and the small ones they replace go back there.
-                crate::resource::grow_small(free.min(GROW_PER_PASS));
-                crate::resource::grow_shrunk(free.min(GROW_PER_PASS));
+                if crate::resource::grow_small(free.min(GROW_PER_PASS)) == 0 {
+                    crate::resource::grow_shrunk(free.min(GROW_PER_PASS));
+                }
             }
             // Textures slot eviction found cold but may not take, made
             // small instead (`VICTORY_SAMPLED_SHRINK=1`; nothing to do else).
-            crate::resource::shrink_cold();
+            // Not while baking: a target baked from a small copy keeps it.
+            if !baking {
+                crate::resource::shrink_cold();
+            }
             // Slots whose texture's memory the runtime mapped, unmapped or
             // wrote since the last pass are due again.
             host.texture_slots_remapped(frame);

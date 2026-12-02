@@ -291,11 +291,11 @@ pub(crate) fn buffer_line(b: &BufferSlack) -> String {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Bindless {
     /// How long ago the last look was (ms; `None`: none yet: slot eviction looks only while the
-    /// card is over its line), and whether eviction was evicting then.
+    /// card is over its line), and whether eviction is evicting now (it was at the look).
     pub age_ms: Option<u64>,
     pub evicting: bool,
     /// Idle-looking texture copies it looked at; kept as a draw's table showed one of their slots;
-    /// shown by a slot it may not take (picked by index, dynamic, or shown by no table lately).
+    /// shown by a slot it may not take (picked by index, dynamic, or never shown by a table).
     pub idle: u64,
     pub drawn: u64,
     pub pinned: u64,
@@ -304,8 +304,8 @@ pub(crate) struct Bindless {
     pub cold: u64,
     pub cold_bytes: u64,
     /// `VICTORY_SAMPLED_SHRINK=1`: whether it is on; textures small now; since the start, made
-    /// small and the bytes of the copies they had; grown again on a shader's mark, on a later look,
-    /// with the switch turned off.
+    /// small and the bytes of the copies they had (not the bytes saved: less the small copies);
+    /// grown again on a shader's mark, on a later look or view of them, with the switch turned off.
     pub shrink_on: bool,
     pub small_now: u64,
     pub shrunk: u64,
@@ -318,7 +318,7 @@ pub(crate) fn bindless_line(b: &Bindless) -> String {
     let look = match b.age_ms {
         None => "slot eviction has not looked yet (it looks only while the card is over its line)".to_string(),
         Some(ms) => format!(
-            "slot eviction's last look {} s ago ({}): {} idle-looking texture copies, {} kept as a table showed them, \
+            "slot eviction's last look {} s ago (now {}): {} idle-looking texture copies, {} kept as a table showed them, \
              {} shown by a slot it may not take; of those, {} marked by no shader within the idle time: {} MB",
             ms / 1000,
             if b.evicting { "evicting" } else { "not evicting" },
@@ -331,7 +331,7 @@ pub(crate) fn bindless_line(b: &Bindless) -> String {
     };
     let shrink = if b.shrink_on || b.shrunk > 0 {
         format!(
-            "; made small for that (VICTORY_SAMPLED_SHRINK={}): {} now; since the start {} from {} MB of copies, grown again {} on a shader's mark, {} on a look, {} with the switch off",
+            "; made small for that (VICTORY_SAMPLED_SHRINK={}): {} now; since the start {} from {} MB of copies, grown again {} on a shader's mark, {} on a look or a later view, {} with the switch off",
             u8::from(b.shrink_on),
             b.small_now,
             b.shrunk,
@@ -818,7 +818,7 @@ mod tests {
         let off = bindless_line(&b);
         assert_eq!(
             off,
-            "VRAM census, bindless textures (MB): slot eviction's last look 4 s ago (evicting): 35430 idle-looking texture copies, \
+            "VRAM census, bindless textures (MB): slot eviction's last look 4 s ago (now evicting): 35430 idle-looking texture copies, \
              2100 kept as a table showed them, 32814 shown by a slot it may not take; of those, 20000 marked by no shader within \
              the idle time: 1501 MB"
         );
@@ -832,7 +832,7 @@ mod tests {
         assert!(on.starts_with(&off));
         assert!(on.ends_with(
             "; made small for that (VICTORY_SAMPLED_SHRINK=1): 900 now; since the start 1000 from 700 MB of copies, \
-             grown again 80 on a shader's mark, 15 on a look, 5 with the switch off"
+             grown again 80 on a shader's mark, 15 on a look or a later view, 5 with the switch off"
         ));
         // Turned off live with textures shrunk before: still said, with =0.
         b.shrink_on = false;
