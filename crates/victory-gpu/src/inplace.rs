@@ -834,6 +834,35 @@ pub(crate) fn shown_elsewhere_in(spans: impl IntoIterator<Item = (usize, usize)>
     out
 }
 
+/// The other addresses at which the title shows the 64 KiB pages of
+/// `[start, end)`, as [`shown_elsewhere_in`] finds them; `None` if it shows
+/// one of them in very many views (`crate::watch::MANY_VIEWS`), which are
+/// left out there.
+pub(crate) fn shown_beside(start: usize, end: usize) -> Option<Vec<usize>> {
+    let mut out = Vec::new();
+    if start >= end || PAGES_TWICE.load(Ordering::Acquire) == 0 {
+        return Some(out);
+    }
+    if end <= VIEWS_MIN.load(Ordering::Acquire) || start >= VIEWS_MAX.load(Ordering::Acquire) {
+        return Some(out);
+    }
+    let v = views();
+    let first = v.views.range(..=start).next_back().filter(|(base, view)| *base + view.0 > start).map(|(base, _)| *base);
+    for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(start)..end) {
+        let from = start.max(base) & !(K64 - 1);
+        for page in (from..end.min(base + bytes)).step_by(K64) {
+            let Some(shown) = v.pages.get(&(section, offset + (page - base) as u64)) else {
+                continue;
+            };
+            if shown.len() > crate::watch::MANY_VIEWS {
+                return None;
+            }
+            out.extend(shown.iter().copied().filter(|&at| at != page));
+        }
+    }
+    Some(out)
+}
+
 /// If `[start, start + len)` (rounded up to 64 KiB pages) is completely mapped
 /// from one physical `Section` and at least one of its pages is currently
 /// aliased at another virtual address (`shown.len() >= 2`), returns

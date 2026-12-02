@@ -1488,6 +1488,16 @@ pub(crate) fn wrote(at: usize, len: usize) {
     }
 }
 
+/// Where else the title shows the blocks of `[at, at + len)`: those [`wrote`]
+/// notes too. `None` if that cannot be said of all of them: one is shown in
+/// more than [`MANY_VIEWS`] places, or with `VICTORY_VIEW_GUARD=0`.
+pub(crate) fn shown_beside(at: usize, len: usize) -> Option<Vec<usize>> {
+    if !view_guard() {
+        return None;
+    }
+    crate::inplace::shown_beside(at / BLOCK * BLOCK, at.saturating_add(len))
+}
+
 /// The blocks of `[at, at + len)` whose pages the title shows at other
 /// addresses too, and there.
 fn elsewhere(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {

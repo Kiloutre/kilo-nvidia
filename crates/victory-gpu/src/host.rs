@@ -8316,6 +8316,7 @@ mod prelude_beside;
 mod recycle;
 mod refresh_steps;
 mod covered;
+mod title_spans;
 
 /// A buffer of at least `size` bytes for one recording of a list: taken
 /// again from [`recycle`] (`VICTORY_BUFFER_POOL=1`) or made by `make`. Its
@@ -14038,7 +14039,11 @@ impl HostList {
                         batch.title_written();
                     }
                     let kept = batch.forwards.iter().any(|f| f.copy == (n, i));
-                    match p.prepare(free, kept) {
+                    let prepared = p.prepare(free, kept);
+                    if free {
+                        batch.note_written(p.dst, p.len);
+                    }
+                    match prepared {
                         Some((bytes, true)) => {
                             if kept {
                                 batch.kept.push(((n, i), bytes.clone()));
@@ -14065,6 +14070,7 @@ impl HostList {
                     let run_started = std::time::Instant::now();
                     if matches!(step, Step::Run(_)) {
                         batch.title_written();
+                        batch.behind.anywhere();
                         // (It may write anywhere, a heap's records too.)
                         if crate::heap_marks::on() {
                             crate::heap_marks::prep_wrote();
@@ -14361,6 +14367,7 @@ fn submit_split_line(frames: f64) {
     prelude_beside::line(frames);
     refresh_async_line(frames);
     refresh_kinds_line(frames);
+    refresh_parts_line(frames);
     let g = crate::watch::guard_parts();
     if g[0] > 0 {
         tracing::info!(
@@ -14560,6 +14567,10 @@ struct Batch {
     /// Copies (by address) brought up to date ahead of the steps, and the
     /// range (from, to) ([`Batch::refresh_ahead`]).
     ahead: ByCopy<(usize, usize)>,
+    /// Title memory written by the submission's steps so far, where it is
+    /// noted ([`Batch::note_written`]); and what is counted of it.
+    written: Vec<(usize, usize)>,
+    behind: title_spans::Behind,
     /// Reusable snapshot of `watch`'s `ahead` ranges across flushes (zero alloc).
     ahead_snap: Vec<(usize, usize)>,
     /// `ahead` holds everything the submission refreshes
@@ -14707,6 +14718,13 @@ fn refresh_kinds_line(frames: f64) {
         part(5),
         part(0),
     );
+}
+
+/// The frame line of [`title_spans`], in diagnostics builds and with `VICTORY_QUEUE_GAPS=1`.
+/// (In the counter's base this function also says the FRONT and AMONG counters, which this
+/// tree does not have.)
+fn refresh_parts_line(frames: f64) {
+    title_spans::line(frames, cfg!(feature = "diagnostics") || gaps::enabled());
 }
 
 fn refresh_async_line(frames: f64) {
@@ -15097,7 +15115,9 @@ fn wide_textures() -> bool {
 impl Batch {
     /// This thread's last one, emptied ([`SPARE_BATCH`]), or a new one.
     fn reused() -> Batch {
-        SPARE_BATCH.take().unwrap_or_default()
+        let mut batch: Batch = SPARE_BATCH.take().unwrap_or_default();
+        batch.behind.on = cfg!(feature = "diagnostics") || gaps::enabled();
+        batch
     }
 
     /// Emptied (the room kept) for the thread's next submission.
@@ -15116,6 +15136,8 @@ impl Batch {
         self.forwards.clear();
         self.kept.clear();
         self.ahead.clear();
+        self.written.clear();
+        self.behind.end();
         self.front = false;
         self.spans.clear();
         self.spans_at.clear();
@@ -15197,6 +15219,7 @@ impl Batch {
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
+        self.behind.refresh(key, address, end, &self.written);
         if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
             return;
         }
@@ -15265,8 +15288,16 @@ impl Batch {
     /// first, and textures are checked again after it.
     fn title_written(&mut self) {
         self.flush();
+        self.behind.title_write(self.ahead.iter().filter(|_| self.front).map(|(&copy, &(from, to))| (copy, from, to)));
         self.ahead.clear();
         self.textures.clear();
+    }
+
+    /// A step wrote title memory `[at, at + len)`.
+    fn note_written(&mut self, at: usize, len: usize) {
+        if self.behind.on && !title_spans::note(&mut self.written, at, len) {
+            self.behind.anywhere();
+        }
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
@@ -15712,6 +15743,7 @@ impl Batch {
         crate::port::copied(dst, src, len);
         copy_mapped(dst as *mut u8, src as *const u8, len, true);
         crate::watch::wrote(dst, len);
+        self.note_written(dst, len);
         if send::own() {
             crate::shadow::send_copied(dst, len);
         }
@@ -15779,7 +15811,9 @@ impl Batch {
         let (began, all) = (std::time::Instant::now(), self.refreshes.len());
         let _flush = crate::timeline::span("refreshes of copies");
         self.flush_all();
-        SPLIT[6].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let ns = began.elapsed().as_nanos() as u64;
+        self.behind.flushed(all, ns);
+        SPLIT[6].fetch_add(ns, Ordering::Relaxed);
         FLUSHES[0].fetch_add(1, Ordering::Relaxed);
         FLUSHES[1].fetch_add(all as u64, Ordering::Relaxed);
     }
