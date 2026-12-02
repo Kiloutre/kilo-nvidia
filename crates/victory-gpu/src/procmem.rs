@@ -561,8 +561,8 @@ pub(crate) fn wc_left_text([copies, bytes]: [u64; 2]) -> String {
 /// Which allocator made the arena-shaped reservation at `base`: whether it is ours, and the file
 /// name of the module that holds it. A mimalloc arena starts with its header, whose `subproc`
 /// (+24, in mimalloc v3 before and at 3.3.2) points at the static `_mi_subproc_main` of the
-/// mimalloc that made it, so into that module's data. `None` if the header cannot be read
-/// (not committed or not readable) or points into no module (not an arena of mimalloc's).
+/// mimalloc that made it, so into that module's data. `None` if the header is not recognised:
+/// not committed, not readable, or pointing into no module (not an arena of mimalloc's).
 pub(crate) fn arena_owner(base: usize) -> Option<(bool, String)> {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
     /// PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY and their executable forms.
@@ -579,9 +579,19 @@ pub(crate) fn arena_owner(base: usize) -> Option<(bool, String)> {
     {
         return None;
     }
-    // SAFETY: committed and readable for at least 32 bytes from `base` (an arena's first slice,
-    // its header, is never decommitted).
-    let subproc = unsafe { std::ptr::read_volatile((base + 24) as *const usize) };
+    // Read through the system, not directly: another module may release or protect a
+    // reservation of its own between the query and the read (a fault would end the process).
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut subproc = 0usize;
+    let mut got = 0usize;
+    // SAFETY: reads into `subproc`, of the size given; the source may be gone (then it fails).
+    let ok = unsafe {
+        ReadProcessMemory(GetCurrentProcess(), (base + 24) as *const _, (&raw mut subproc).cast(), size_of::<usize>(), &mut got)
+    } != 0;
+    if !ok || got != size_of::<usize>() {
+        return None;
+    }
     let (module, file) = crate::heapsites::module_of(subproc)?;
     let (own, _) = crate::heapsites::module_of(arena_owner as *const () as usize)?;
     Some((module == own, file))
@@ -596,7 +606,7 @@ pub(crate) fn arena_owners_text(owners: &[(Option<(bool, String)>, u64)], mine: 
         let name = match owner {
             Some((true, file)) => format!("ours ({file})"),
             Some((false, file)) => file.clone(),
-            None => "no arena header read".to_owned(),
+            None => "no arena header recognised".to_owned(),
         };
         match by.iter().position(|(n, _, _)| *n == name) {
             Some(i) => {
@@ -606,7 +616,7 @@ pub(crate) fn arena_owners_text(owners: &[(Option<(bool, String)>, u64)], mine: 
             None => by.push((name, 1, *held)),
         }
     }
-    by.sort_by(|a, b| b.2.cmp(&a.2));
+    by.sort_by_key(|e| std::cmp::Reverse(e.2));
     let mut text = String::new();
     if !by.is_empty() {
         let parts: Vec<String> = by.iter().map(|(n, c, b)| format!("{n} {c}, {} MB", mb(*b))).collect();
@@ -800,7 +810,7 @@ mod tests {
         ];
         let t = arena_owners_text(&owners, Some((950 * MB, 2048 * MB)));
         assert!(
-            t.contains("points into): nvwgf2umx.dll 2, 1800 MB; ours (victory.exe) 1, 900 MB; nvgpucomp64.dll 1, 500 MB; no arena header read 1, 5 MB"),
+            t.contains("points into): nvwgf2umx.dll 2, 1800 MB; ours (victory.exe) 1, 900 MB; nvgpucomp64.dll 1, 500 MB; no arena header recognised 1, 5 MB"),
             "{t}"
         );
         assert!(t.ends_with("our mimalloc's own count: 950 MB committed, 2048 MB reserved"), "{t}");
