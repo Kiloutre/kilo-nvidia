@@ -2114,11 +2114,58 @@ fn shrunk_viewed(this: This) {
     }
 }
 
+/// Title textures a decoration bake read ([`bake_source`]) while `VICTORY_SAMPLED_SHRINK=1`:
+/// [`shrink_cold`] leaves them out. A bake that read a small copy kept its blur in the baked
+/// target until the title baked again, and bake sources are idle bindless textures between bakes,
+/// the shrink's first picks (review of 0010, F3). At most [`BAKE_SEEN_MOST`] are noted.
+#[cfg(windows)]
+static BAKE_SEEN: std::sync::Mutex<std::collections::BTreeSet<usize>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+#[cfg(windows)]
+static BAKE_SEEN_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+const BAKE_SEEN_MOST: usize = 16_384;
+
+/// Title texture `this` is a decoration bake's source (`draw::State::bring_bake_sources`): with
+/// the shrink on, it is never made small for being cold, and one made small already grows at the
+/// next pass with room, so the next bake reads it whole. (The bake under way reads it as it is.)
+#[cfg(windows)]
+pub(crate) fn bake_source(this: This) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() || !sampled_shrink() {
+        return;
+    }
+    let at = this as usize;
+    {
+        let mut seen = BAKE_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() < BAKE_SEEN_MOST {
+            seen.insert(at);
+            BAKE_SEEN_ANY.store(true, Relaxed);
+        }
+    }
+    let small = SHRUNK_ANY.load(Relaxed) && SHRUNK.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&at);
+    if small {
+        let mut due = SHRINK_DUE.lock().unwrap_or_else(|e| e.into_inner());
+        if !due.1.iter().any(|&(a, _)| a == at) {
+            due.1.push((at, GROW_WARM));
+        }
+        SHRINK_DUE_ANY.store(true, Relaxed);
+    }
+}
+
+/// Whether title texture `at` was a decoration bake's source ([`BAKE_SEEN`]).
+#[cfg(windows)]
+fn bake_seen(at: usize) -> bool {
+    BAKE_SEEN_ANY.load(std::sync::atomic::Ordering::Relaxed) && BAKE_SEEN.lock().unwrap_or_else(|e| e.into_inner()).contains(&at)
+}
+
 /// Title texture `address` leaves the table (it is being freed): no longer
-/// one made small ([`SHRUNK`]). Called under the table's lock.
+/// one made small ([`SHRUNK`]) nor a bake's source ([`BAKE_SEEN`]). Called under the table's lock.
 #[cfg(windows)]
 fn shrunk_gone(address: usize) {
     use std::sync::atomic::Ordering::Relaxed;
+    if BAKE_SEEN_ANY.load(Relaxed) {
+        BAKE_SEEN.lock().unwrap_or_else(|e| e.into_inner()).remove(&address);
+    }
     if SHRUNK_ANY.load(Relaxed) && SHRUNK.lock().unwrap_or_else(|e| e.into_inner()).remove(&address).is_some() {
         SHRINK[5].fetch_add(1, Relaxed);
     }
@@ -2180,6 +2227,7 @@ pub(crate) fn shrink_cold() -> usize {
                 || !r.host.placed.load(Relaxed)
                 || targets.contains(&(r.data() as u64))
                 || crate::texture::host_wrote(at)
+                || bake_seen(at)
                 || pick.indices.iter().any(|&index| crate::sampled::sampled_since(index, pick.cutoff) == Some(true))
             {
                 SHRINK[6].fetch_add(1, Relaxed);

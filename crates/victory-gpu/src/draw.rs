@@ -3867,6 +3867,8 @@ impl State {
                 Some(&View::Shader(resource, _)) => resource as This,
                 _ => continue,
             };
+            // Never made small for being cold from now on (`VICTORY_SAMPLED_SHRINK=1`; nothing else).
+            crate::resource::bake_source(resource);
             let mut first = 0;
             if let View::Placed(false, desc_words, desc) = &view {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
