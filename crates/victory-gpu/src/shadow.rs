@@ -874,7 +874,7 @@ fn adaptive_window_verdict(
     size: u64,
 ) -> crate::cardadmit::Verdict {
     let pressure = crate::cardadmit::Pressure::from_u8(ADAPTIVE_PRESSURE.load(Ordering::Relaxed));
-    crate::cardadmit::admit(settings, card, pressure, size)
+    crate::cardadmit::admit(settings, card, crate::cardadmit::for_windows(settings, pressure), size)
 }
 
 /// Since the start, windows [`adaptive_windows`] turned down for want of room under the line, at

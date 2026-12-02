@@ -101,6 +101,13 @@ pub(crate) struct Settings {
     /// small levels since the last look (`VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_YIELD=0`: they do
     /// not, as in `7ed2584`). What today's rule admits is still admitted.
     pub yield_to_textures: bool,
+    /// Whether windows (`VICTORY_CARD_BUFFERS_ADAPTIVE_WINDOWS`) yield too
+    /// (`VICTORY_CARD_BUFFERS_ADAPTIVE_WINDOWS_YIELD=0`: they do not, and weigh only
+    /// [`Settings::texture_reserve`]; on by default, as in `fb7fdac`..`caa5360`). A window turned
+    /// down is not asked again while it is used (`card_reask` asks title buffers alone), so one
+    /// turned down in the world-load burst's few seconds of Yield can stay in the PC's memory, read
+    /// over the bus, for the whole session ([`for_windows`]).
+    pub windows_yield: bool,
 }
 
 impl Default for Settings {
@@ -121,6 +128,7 @@ impl Default for Settings {
             cut_reserve: 1792 * MIB,
             texture_reserve: 512 * MIB,
             yield_to_textures: true,
+            windows_yield: true,
         }
     }
 }
@@ -149,6 +157,7 @@ pub(crate) fn settings_from(get: impl Fn(&str) -> Option<String>) -> Option<Sett
         cut_reserve: num("VICTORY_CARD_BUFFERS_ADAPTIVE_CUT_MB").map_or(d.cut_reserve, |mb| mb.min(8192) * MIB),
         texture_reserve: num("VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_MB").map_or(d.texture_reserve, |mb| mb.min(8192) * MIB),
         yield_to_textures: get("VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_YIELD").is_none_or(|v| v.trim() != "0"),
+        windows_yield: get("VICTORY_CARD_BUFFERS_ADAPTIVE_WINDOWS_YIELD").is_none_or(|v| v.trim() != "0"),
     })
 }
 
@@ -244,6 +253,17 @@ pub(crate) fn admit(s: &Settings, card: Option<&Card>, pressure: Pressure, size:
         return Verdict::Budget;
     }
     Verdict::Admit
+}
+
+/// The pressure a window's admission is weighed under: [`Pressure::Yield`] is
+/// [`Pressure::Calm`] for windows without [`Settings::windows_yield`] (the texture reserve still
+/// applies, through [`line`]); every other pressure is itself.
+pub(crate) fn for_windows(s: &Settings, pressure: Pressure) -> Pressure {
+    if pressure == Pressure::Yield && !s.windows_yield {
+        Pressure::Calm
+    } else {
+        pressure
+    }
 }
 
 /// Whether today's rule admits a copy of `size` bytes ([`Settings::floor`]), its cap counted on
@@ -987,5 +1007,35 @@ mod tests {
         assert_eq!(room(&s, &w, Pressure::Yield), 0);
         // Without a floor, yielding admits nothing.
         assert_eq!(admit(&Settings { floor: false, ..s }, Some(&c), Pressure::Yield, MIB), Verdict::Pressure);
+    }
+
+    #[test]
+    fn windows_may_skip_yield_but_keep_the_texture_reserve() {
+        let d = Settings::default();
+        assert!(d.windows_yield);
+        let off = settings_from(env(&[("VICTORY_CARD_BUFFERS_ADAPTIVE_WINDOWS_YIELD", "0")])).unwrap();
+        assert_eq!(off, Settings { windows_yield: false, ..d });
+        // On (the default): windows yield as title buffers do.
+        for p in [Pressure::Calm, Pressure::Hold, Pressure::Shed, Pressure::Yield] {
+            assert_eq!(for_windows(&d, p), p);
+        }
+        // Off: Yield alone becomes Calm; holding and shedding still stop windows.
+        assert_eq!(for_windows(&off, Pressure::Yield), Pressure::Calm);
+        for p in [Pressure::Calm, Pressure::Hold, Pressure::Shed] {
+            assert_eq!(for_windows(&off, p), p);
+        }
+        // The smoke run's windows past their cap with the line's room: admitted while textures
+        // are short only with the switch off...
+        let w = Card { used: 9_000 * MIB, ..smoke_windows() };
+        assert_eq!(admit(&d, Some(&w), for_windows(&d, Pressure::Yield), 64 * MIB), Verdict::Pressure);
+        assert_eq!(admit(&off, Some(&w), for_windows(&off, Pressure::Yield), 64 * MIB), Verdict::Admit);
+        // ...and still not into the texture reserve: at the smoke run's 04:57:28 use the line
+        // (room line less targets, face margin and the 512 MiB reserve) is reached.
+        let at = smoke_windows();
+        assert_eq!(
+            admit(&off, Some(&at), for_windows(&off, Pressure::Yield), 64 * MIB),
+            admit(&off, Some(&at), Pressure::Calm, 64 * MIB)
+        );
+        assert_ne!(admit(&off, Some(&at), for_windows(&off, Pressure::Yield), 64 * MIB), Verdict::Admit);
     }
 }
