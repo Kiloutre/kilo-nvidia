@@ -31,7 +31,7 @@ pub(super) enum What {
 // copies of lists, per epoch; steps of any kind; lists.
 static COUNT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
-// Refreshes the lists left out as they recorded (`VICTORY_COVERED_REFRESH=1`).
+// Refreshes the lists left out as they recorded (unless `VICTORY_COVERED_REFRESH=0`).
 static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(windows)]

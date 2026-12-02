@@ -1,6 +1,6 @@
 //! Refreshes a list leaves out as it records, because they lie within one it noted already
-//! (`VICTORY_COVERED_REFRESH=1`, off by default, live; read once a recording, at its first
-//! refresh).
+//! (`VICTORY_COVERED_REFRESH`, on unless `=0` since landing5, live; read once a recording, at its
+//! first refresh).
 //!
 //! A list notes a refresh of a host copy for each range its draws use, and left out only an
 //! exact repeat. In the world some 35,600 refresh steps a frame were noted, and 22,600 of them
@@ -18,7 +18,7 @@ use super::ByCopy;
 
 #[cfg(windows)]
 pub(super) fn on() -> bool {
-    crate::asked_for!("VICTORY_COVERED_REFRESH")
+    crate::toggled!("VICTORY_COVERED_REFRESH")
 }
 
 /// The ranges noted of one copy, none within another: by their beginnings, and so by their ends.

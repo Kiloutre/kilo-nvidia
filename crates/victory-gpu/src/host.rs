@@ -1655,8 +1655,8 @@ const INTEGRATION_CANDIDATES: &[(&str, &str)] = &[
     ("VICTORY_DROP_DXIL", "1"),
     // landing5 (read live; its RAM is judged at launch): a submitted list keeps no host list until its reset
     ("VICTORY_LIST_LAZY", "1"),
-    // coverslot (live): a refresh within one its list noted already is left out of the list
-    ("VICTORY_COVERED_REFRESH", "0"),
+    // landing5 (live): a refresh within one its list noted already is left out of the list
+    ("VICTORY_COVERED_REFRESH", "1"),
 ];
 
 /// [`INTEGRATION_CANDIDATES`] as `NAME=value` (`NAME=[default]` when unset), from `value` (an
@@ -2052,6 +2052,7 @@ mod tests {
         assert!(line.contains("VICTORY_KEEP_SHOWN=[2]"), "{line}");
         assert!(line.contains("VICTORY_DROP_DXIL=[1]"), "{line}");
         assert!(line.contains("VICTORY_LIST_LAZY=[1]"), "{line}");
+        assert!(line.contains("VICTORY_COVERED_REFRESH=[1]"), "{line}");
         // The s20 winners: on by default (the windows' yield follows sparse card windows to 0).
         assert!(line.contains("VICTORY_NOTE_BLOCKS=[1]"), "{line}");
         assert!(line.contains("VICTORY_TEXTURE_BACKOFF=[1]"), "{line}");
@@ -5099,7 +5100,7 @@ struct Deferred {
     /// address, bytes): refreshing them again would find the same bytes.
     /// (Its set kept over a reset as `copies`' steps, [`deflist`].)
     refreshed: deflist::Kept<Ranges>,
-    /// What of them covers later ones, with `VICTORY_COVERED_REFRESH=1`.
+    /// What of them covers later ones, unless `VICTORY_COVERED_REFRESH=0`.
     covered: covered::Noted,
     /// The bytes of `copies` and `refreshed` at the last reset, in
     /// [`deflist::KEPT`].
@@ -13294,7 +13295,7 @@ impl HostList {
 
     /// Brings `[address, address + len)` of a buffer's host copy up to date
     /// when the list is submitted (once per range until a title copy
-    /// intervenes; with `VICTORY_COVERED_REFRESH=1` nor a range within one,
+    /// intervenes; nor, unless `VICTORY_COVERED_REFRESH=0`, a range within one,
     /// [`covered`]), keeping the copy alive until the list is reset.
     pub(crate) fn defer_refresh(
         &self,

@@ -232,6 +232,7 @@ fn differences(was: &BTreeMap<String, Option<String>>, now: &BTreeMap<String, Op
 const PROVEN: &[&str] = &[
     "VICTORY_ASYNC_SUBMIT",
     "VICTORY_COPY_BESIDE",
+    "VICTORY_COVERED_REFRESH",
     "VICTORY_GROUP_WAITS",
     "VICTORY_GUARD_HOT",
     "VICTORY_JOIN_PARTS",
