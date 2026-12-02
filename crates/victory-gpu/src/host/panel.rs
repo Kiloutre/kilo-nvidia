@@ -1,4 +1,5 @@
-//! Slim vertical Top-Left F3 stats panel (with 2-minute sparkline graphs),
+//! Slim vertical Top-Left F3 stats panel (frame times over a rolling 10 s
+//! window, this process's memory, the copy split; 2-minute sparkline graphs),
 //! startup notice banner, and F2 performance advisor, rendered with smooth
 //! anti-aliased Consolas text, 1px drop shadow, and a Vice City color theme.
 
@@ -89,7 +90,9 @@ enum Kind {
 
 fn box_size(kind: Kind, pct: u32) -> (u32, u32) {
     match kind {
-        Kind::Stats => (s(226, pct).max(170), s(394, pct).max(290)),
+        // Tall enough for every row and the graphs at any scale; what is
+        // drawn is cut at the last graph (`Buffers::draw_h`).
+        Kind::Stats => (s(240, pct).max(180), s(680, pct).max(520)),
         Kind::Notice(cols, lines) => {
             let w = s((cols.max(20) * 9 + 28).min(560), pct).max(220);
             let h = s(lines.max(1) * 20 + 20, pct).max(40);
@@ -103,44 +106,189 @@ fn box_size(kind: Kind, pct: u32) -> (u32, u32) {
 enum StatRow {
     Metric { label: &'static str, value: String, color: Rgb, bold: bool, small: bool },
     Divider,
+    /// A divider with a small title under it.
+    Heading(String),
 }
 
+/// Running totals the panel and the advisor read twice a second; their
+/// differences, per frame, are what they show. The counters the
+/// frame-rate line empties every second are read with what it took out of
+/// them (`super::running_total`), so no reset falls between two samples.
 #[derive(Clone, Copy, Default)]
 struct Counters([u64; COUNTERS]);
 
-const COUNTERS: usize = 11;
+/// Indices into [`Counters`].
+mod at {
+    /// Microseconds the submitting thread worked (preparing, copying back).
+    pub(super) const SUBMIT_US: usize = 0;
+    /// Microseconds the card had nothing of ours queued.
+    pub(super) const IDLE_US: usize = 1;
+    /// Microseconds the submitting thread stood waiting for the card.
+    pub(super) const WAITS_US: usize = 2;
+    /// Title memory copies: microseconds, bytes.
+    pub(super) const COPY_US: usize = 3;
+    pub(super) const COPY_BYTES: usize = 4;
+    /// Texture refreshes: microseconds, bytes read.
+    pub(super) const TEX_US: usize = 5;
+    pub(super) const TEX_BYTES: usize = 6;
+    /// Copy back into title memory: microseconds, bytes that differed.
+    pub(super) const BACK_US: usize = 7;
+    pub(super) const BACK_BYTES: usize = 8;
+    /// Bytes copied to card sides.
+    pub(super) const CARD_BYTES: usize = 9;
+    /// Draws dropped (no host pipeline), draws made.
+    pub(super) const DROPPED: usize = 10;
+    pub(super) const DRAWN: usize = 11;
+}
+
+const COUNTERS: usize = 12;
 
 impl Counters {
     fn now() -> Counters {
-        use super::{CARD_CLOCK_US, COPY_BACK, PREPARING};
-        #[cfg(feature = "diagnostics")]
-        let recording = crate::copystat::peek(crate::copystat::C::RecordNs);
-        #[cfg(not(feature = "diagnostics"))]
-        let recording = 0;
+        use super::{CARD_CLOCK_US, COPY_BACK, PREPARING, TAKEN_CARD_CLOCK_US, TAKEN_COPY_BACK, TAKEN_PREPARING, running_total};
         let get = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
         Counters([
             super::worked(),
-            get(&CARD_CLOCK_US[0]),
-            get(&CARD_CLOCK_US[1]),
-            get(&CARD_CLOCK_US[2]),
-            get(&PREPARING[3]),
-            get(&COPY_BACK[0]),
-            get(&COPY_BACK[1]),
+            running_total(&CARD_CLOCK_US[0], &TAKEN_CARD_CLOCK_US[0]),
+            running_total(&CARD_CLOCK_US[2], &TAKEN_CARD_CLOCK_US[2]),
+            running_total(&PREPARING[0], &TAKEN_PREPARING[0]),
+            running_total(&PREPARING[1], &TAKEN_PREPARING[1]),
+            running_total(&PREPARING[2], &TAKEN_PREPARING[2]),
+            running_total(&PREPARING[3], &TAKEN_PREPARING[3]),
+            running_total(&COPY_BACK[0], &TAKEN_COPY_BACK[0]),
+            running_total(&COPY_BACK[1], &TAKEN_COPY_BACK[1]),
             get(&crate::shadow::CARD_STATS[0]),
-            crate::draw::dropped_now(),
-            recording,
+            crate::draw::dropped_all(),
             crate::draw::drawn(),
         ])
     }
 
-    fn since(self, before: Counters, frames: f64) -> [f64; COUNTERS] {
+    /// Per frame since `before`, which becomes the newer of the two for
+    /// each counter: a running total may dip for a moment (a count taken
+    /// back, a reset not yet added to its total), and is then counted from
+    /// where it was, not twice.
+    fn since(self, before: &mut Counters, frames: f64) -> [f64; COUNTERS] {
         let mut out = [0.0; COUNTERS];
         for (i, out) in out.iter_mut().enumerate() {
             let (was, is) = (before.0[i], self.0[i]);
-            *out = if is >= was { is - was } else { is } as f64 / frames;
+            *out = is.saturating_sub(was) as f64 / frames.max(1.0);
+            before.0[i] = was.max(is);
         }
         out
     }
+}
+
+/// The rolling window of the frame-time rows.
+const WINDOW_MS: f64 = 10_000.0;
+/// Frame times kept for it: 10 s at up to 819 frames a second (32 KiB).
+const TIMES: usize = 8192;
+
+/// The times of the last frames (ms), in a ring made at the first frame
+/// the panel is shown; with room to sort a window of them, so a refresh
+/// allocates nothing.
+struct Times {
+    ring: Vec<f32>,
+    scratch: Vec<f32>,
+    next: usize,
+    len: usize,
+    room: usize,
+}
+
+impl Times {
+    fn new(room: usize) -> Times {
+        Times { ring: Vec::new(), scratch: Vec::new(), next: 0, len: 0, room: room.max(1) }
+    }
+
+    fn clear(&mut self) {
+        (self.next, self.len) = (0, 0);
+    }
+
+    fn push(&mut self, ms: f32) {
+        if self.ring.is_empty() {
+            self.ring = vec![0.0; self.room];
+            self.scratch = Vec::with_capacity(self.room);
+        }
+        self.ring[self.next] = ms;
+        self.next = (self.next + 1) % self.room;
+        self.len = (self.len + 1).min(self.room);
+    }
+
+    /// The newest frames that together last `window_ms` (or all kept, if
+    /// fewer), and their statistics.
+    fn stats(&mut self, window_ms: f64) -> Option<FrameStats> {
+        self.scratch.clear();
+        let mut sum = 0.0;
+        for back in 1..=self.len {
+            if sum >= window_ms {
+                break;
+            }
+            let ms = self.ring[(self.next + self.room - back) % self.room];
+            sum += f64::from(ms);
+            self.scratch.push(ms);
+        }
+        frame_stats(&mut self.scratch)
+    }
+}
+
+/// Statistics of a window of frame times, in ms.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct FrameStats {
+    frames: usize,
+    span_ms: f64,
+    avg_ms: f64,
+    median_ms: f64,
+    p95_ms: f64,
+    p99_ms: f64,
+    longest_ms: f64,
+}
+
+/// Frames a second at `ms` a frame (0 for no time).
+fn fps(ms: f64) -> f64 {
+    if ms > 0.0 { 1e3 / ms } else { 0.0 }
+}
+
+/// The 0-based index of the nearest-rank `p`th percentile of `n` sorted
+/// values (`n` > 0).
+fn rank(n: usize, p: usize) -> usize {
+    (n * p).div_ceil(100).max(1) - 1
+}
+
+/// The statistics of `times` (reordered; no allocation): the average is
+/// the time over the frames, so its frame rate is frames over time; the
+/// median of an even count is the mean of the middle two; p95 and p99 are
+/// nearest-rank percentiles.
+fn frame_stats(times: &mut [f32]) -> Option<FrameStats> {
+    let n = times.len();
+    if n == 0 {
+        return None;
+    }
+    let span_ms: f64 = times.iter().map(|&t| f64::from(t)).sum();
+    let longest = times.iter().fold(0.0f32, |a, &b| a.max(b));
+    let order = |a: &f32, b: &f32| a.total_cmp(b);
+    // Each select leaves the smaller values before its index, so the next
+    // can look only there: p99, then p95, then the median.
+    let (k99, k95, mid) = (rank(n, 99), rank(n, 95), n / 2);
+    times.select_nth_unstable_by(k99, order);
+    let p99 = times[k99];
+    times[..=k99].select_nth_unstable_by(k95, order);
+    let p95 = times[k95];
+    times[..=k95].select_nth_unstable_by(mid, order);
+    let upper = f64::from(times[mid]);
+    let median = if n % 2 == 1 {
+        upper
+    } else {
+        let lower = times[..mid].iter().fold(f32::MIN, |a, &b| a.max(b));
+        (f64::from(lower) + upper) / 2.0
+    };
+    Some(FrameStats {
+        frames: n,
+        span_ms,
+        avg_ms: span_ms / n as f64,
+        median_ms: median,
+        p95_ms: f64::from(p95),
+        p99_ms: f64::from(p99),
+        longest_ms: f64::from(longest),
+    })
 }
 
 pub(super) fn process_memory() -> (u64, u64) {
@@ -152,6 +300,37 @@ pub(super) fn process_memory() -> (u64, u64) {
     };
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
     (c.WorkingSetSize as u64, c.PagefileUsage as u64)
+}
+
+/// This process's memory (the game and this layer together).
+#[derive(Clone, Copy, Default)]
+struct Game {
+    /// Private commit (Private Bytes).
+    commit: u64,
+    working_set: u64,
+    /// `None`: Windows older than 10 21H2 (no `PROCESS_MEMORY_COUNTERS_EX2`).
+    private_ws: Option<u64>,
+    /// Page faults since the start, soft and hard together.
+    faults: u32,
+}
+
+fn game_memory() -> Game {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX2};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: a zeroed plain struct, filled by the call for our own process.
+    let mut c: PROCESS_MEMORY_COUNTERS_EX2 = unsafe { std::mem::zeroed() };
+    c.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
+    // SAFETY: as above.
+    if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast(), c.cb) } != 0 {
+        return Game {
+            commit: c.PrivateUsage as u64,
+            working_set: c.WorkingSetSize as u64,
+            private_ws: Some(c.PrivateWorkingSetSize as u64),
+            faults: c.PageFaultCount,
+        };
+    }
+    let (working_set, commit) = process_memory();
+    Game { commit, working_set, private_ws: None, faults: 0 }
 }
 
 fn pc_memory() -> (u64, u64, u64) {
@@ -182,6 +361,7 @@ fn cpu_percent(before: (u64, u64, u64), now: (u64, u64, u64), seconds: f64, core
     (game.clamp(0.0, 100.0), pc.clamp(0.0, 100.0))
 }
 
+/// What a refresh reads from Windows and the card, once.
 #[derive(Clone, Copy, Default)]
 struct Pc {
     cpu_game: f64,
@@ -189,14 +369,70 @@ struct Pc {
     free: u64,
     total: u64,
     commit_left: u64,
+    game: Game,
+    faults_per_s: f64,
+    /// [`Host::video_memory`]: budget, used, shared budget, shared used.
+    vram: [u64; 4],
+    pressure: bool,
 }
 
-fn build_rows(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u32, u32), host: &Host) -> Vec<StatRow> {
-    let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-    let (_, private) = process_memory();
-    let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
-    let idle = (c[1] / 1e3).min(ms);
-    let fps = 1e3 / ms.max(0.001);
+fn gb(bytes: u64) -> f64 {
+    bytes as f64 / (1u64 << 30) as f64
+}
+
+/// A rate, short: 950, 12K, 1.5M.
+fn per_second(n: f64) -> String {
+    if n >= 1e6 {
+        format!("{:.1}M", n / 1e6)
+    } else if n >= 1e4 {
+        format!("{:.0}K", n / 1e3)
+    } else {
+        format!("{n:.0}")
+    }
+}
+
+/// Time and bytes per frame: "1.2 ms 34.5 MB".
+fn ms_mb(us: f64, bytes: f64) -> String {
+    format!("{:.1} ms {:.1} MB", us / 1e3, bytes / 1e6)
+}
+
+/// Two values: "59.8 / 16.7".
+fn pair(a: f64, b: f64) -> String {
+    format!("{a:.1} / {b:.1}")
+}
+
+fn metric(label: &'static str, value: String, color: Rgb) -> StatRow {
+    StatRow::Metric { label, value, color, bold: false, small: false }
+}
+
+fn small(label: &'static str, value: String) -> StatRow {
+    StatRow::Metric { label, value, color: theme::MUTED, bold: false, small: true }
+}
+
+/// The frame rows of the rolling window.
+fn window_rows(window: Option<FrameStats>) -> Vec<StatRow> {
+    let Some(w) = window else {
+        return vec![StatRow::Heading("FRAMES, ROLLING WINDOW".to_owned()), metric("AVG FPS / MS", "-".to_owned(), theme::TEXT)];
+    };
+    let low = fps(w.p99_ms);
+    let avg_fps = fps(w.avg_ms);
+    // The 1 % low under half the average: hitches, not a slow scene.
+    let low_col = if low < avg_fps * 0.5 { theme::AMBER } else { theme::TEXT };
+    let long_col = if w.longest_ms > w.median_ms * 4.0 && w.longest_ms > 50.0 { theme::AMBER } else { theme::MUTED };
+    vec![
+        StatRow::Heading(format!("FRAMES, LAST {:.0} S", (w.span_ms / 1e3).min(WINDOW_MS / 1e3))),
+        metric("AVG FPS / MS", pair(avg_fps, w.avg_ms), theme::TEXT),
+        metric("MEDIAN FPS / MS", pair(fps(w.median_ms), w.median_ms), theme::TEXT),
+        metric("P95 / P99 MS", pair(w.p95_ms, w.p99_ms), theme::TEXT),
+        metric("1% LOW FPS", format!("{low:.1}"), low_col),
+        metric("LONGEST", format!("{:.0} ms", w.longest_ms), long_col),
+    ]
+}
+
+fn build_rows(c: &[f64; COUNTERS], ms: f64, window: Option<FrameStats>, cost: f64, pc: &Pc, output: (u32, u32)) -> Vec<StatRow> {
+    let [budget, used, _, shared] = pc.vram;
+    let idle = (c[at::IDLE_US] / 1e3).min(ms);
+    let fps = fps(ms);
     let (fg_lbl, fg_val, fg_col) = match crate::streamline::framegen_reading() {
         crate::streamline::FramegenReading::Off => ("FG", "OFF".to_owned(), theme::MUTED),
         crate::streamline::FramegenReading::Dlss(None) => ("FG", "WAIT".to_owned(), theme::AMBER),
@@ -226,35 +462,50 @@ fn build_rows(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, outpu
         ("OFF".to_owned(), theme::MUTED, false)
     };
     let vram_col = if budget > 0 && (used as f64 / budget as f64) > 0.85 { theme::CORAL } else { theme::TEXT };
-    let drop_col = if c[8] >= 1.0 { theme::CORAL } else { theme::MINT };
+    let drop_col = if c[at::DROPPED] >= 1.0 { theme::CORAL } else { theme::MINT };
     let free_col = if pc.free < (3u64 << 30) { theme::AMBER } else { theme::TEXT };
+    let (pressure, pressure_col) = if pc.pressure { ("ON", theme::AMBER) } else { ("OFF", theme::MUTED) };
+    let private_ws = pc.game.private_ws.map_or_else(|| "N/A".to_owned(), |b| format!("{:.2} GB", gb(b)));
 
-    vec![
-        StatRow::Metric { label: "FPS", value: format!("{fps:.1}"), color: theme::CYAN, bold: true, small: false },
-        StatRow::Metric { label: "FRAME", value: format!("{ms:.1} ms"), color: theme::TEXT, bold: false, small: false },
-        StatRow::Metric { label: "LONGEST", value: format!("{worst:.0} ms"), color: theme::MUTED, bold: false, small: false },
+    let mut rows = vec![
+        StatRow::Metric { label: "FPS (0.5 S)", value: format!("{fps:.1}"), color: theme::CYAN, bold: true, small: false },
+        metric("FRAME (0.5 S)", format!("{ms:.1} ms"), theme::TEXT),
+    ];
+    rows.extend(window_rows(window));
+    rows.extend([
+        StatRow::Divider,
         StatRow::Metric { label: fg_lbl, value: fg_val, color: fg_col, bold: true, small: false },
-        StatRow::Metric { label: "DLSS", value: dlss_val, color: theme::CYAN, bold: false, small: false },
+        metric("DLSS", dlss_val, theme::CYAN),
         StatRow::Metric { label: "RT", value: rt_val, color: rt_col, bold: rt_bold, small: false },
-        StatRow::Divider,
-        StatRow::Metric { label: "DRAWS", value: format!("{:.0}", c[10]), color: theme::TEXT, bold: false, small: false },
-        StatRow::Metric { label: "DROPPED", value: format!("{:.0}", c[8]), color: drop_col, bold: false, small: false },
-        StatRow::Metric { label: "SUBMIT BUSY", value: format!("{:.1} ms", c[0] / 1e3), color: theme::TEXT, bold: false, small: false },
-        StatRow::Metric { label: "WAITS FOR GPU", value: format!("{:.1} ms", c[3] / 1e3), color: theme::TEXT, bold: false, small: false },
-        StatRow::Metric { label: "GPU BUSY", value: format!("{:.1} ms", ms - idle), color: theme::TEXT, bold: false, small: false },
-        StatRow::Metric { label: "COPY BACK", value: format!("{:.1} ms", c[6] / 1e3), color: theme::MUTED, bold: false, small: false },
-        StatRow::Divider,
-        StatRow::Metric { label: "RAM", value: format!("{:.1} GB", gb(private)), color: theme::TEXT, bold: false, small: false },
-        StatRow::Metric { label: "FREE RAM", value: format!("{:.1}/{:.0}G", gb(pc.free), gb(pc.total)), color: free_col, bold: false, small: false },
-        StatRow::Metric { label: "VRAM", value: format!("{:.1}/{:.1}G", gb(used), gb(budget)), color: vram_col, bold: false, small: false },
-        StatRow::Metric { label: "SHARED", value: format!("{:.1} GB", gb(shared)), color: theme::MUTED, bold: false, small: false },
-        StatRow::Metric { label: "CPU", value: format!("{:.0}% / {:.0}%", pc.cpu_game, pc.cpu_pc), color: theme::TEXT, bold: false, small: false },
-        StatRow::Metric { label: "COMMIT LEFT", value: format!("{:.1} GB", gb(pc.commit_left)), color: theme::MUTED, bold: false, small: true },
-        StatRow::Metric { label: "THIS PANEL", value: format!("{cost:.0} us"), color: theme::MUTED, bold: false, small: true },
-    ]
+        StatRow::Heading("PER FRAME, LAST 0.5 S".to_owned()),
+        metric("DRAWS", format!("{:.0}", c[at::DRAWN]), theme::TEXT),
+        metric("DROPPED", format!("{:.0}", c[at::DROPPED]), drop_col),
+        metric("SUBMIT BUSY", format!("{:.1} ms", c[at::SUBMIT_US] / 1e3), theme::TEXT),
+        metric("WAITS FOR GPU", format!("{:.1} ms", c[at::WAITS_US] / 1e3), theme::TEXT),
+        metric("GPU BUSY", format!("{:.1} ms", ms - idle), theme::TEXT),
+        metric("TITLE COPIES", ms_mb(c[at::COPY_US], c[at::COPY_BYTES]), theme::TEXT),
+        metric("TEX REFRESH", ms_mb(c[at::TEX_US], c[at::TEX_BYTES]), theme::TEXT),
+        metric("CARD COPIES", format!("{:.1} MB", c[at::CARD_BYTES] / 1e6), theme::TEXT),
+        metric("COPY BACK", ms_mb(c[at::BACK_US], c[at::BACK_BYTES]), theme::MUTED),
+        StatRow::Heading("THIS PROCESS (GAME + LAYER)".to_owned()),
+        metric("GAME COMMIT", format!("{:.2} GB", gb(pc.game.commit)), theme::TEXT),
+        metric("GAME WS", format!("{:.2} GB", gb(pc.game.working_set)), theme::TEXT),
+        metric("GAME PRIV WS", private_ws, theme::TEXT),
+        small("FAULTS/S SOFT+HARD", per_second(pc.faults_per_s)),
+        metric("GAME VRAM", format!("{:.1}/{:.1}G", gb(used), gb(budget)), vram_col),
+        metric("GAME SHARED GPU", format!("{:.1} GB", gb(shared)), theme::MUTED),
+        StatRow::Heading("WHOLE PC".to_owned()),
+        metric("PC FREE RAM", format!("{:.1}/{:.0}G", gb(pc.free), gb(pc.total)), free_col),
+        metric("PC COMMIT LEFT", format!("{:.1} GB", gb(pc.commit_left)), theme::MUTED),
+        metric("CPU GAME / PC", format!("{:.0}% / {:.0}%", pc.cpu_game, pc.cpu_pc), theme::TEXT),
+        metric("PRESSURE MODE", pressure.to_owned(), pressure_col),
+        small("THIS PANEL", format!("{cost:.0} us")),
+    ]);
+    rows
 }
 
-fn render_stats(rows: &[StatRow], history: &[Vec<f32>], pct: u32, format: DXGI_FORMAT, pitch: usize) -> Option<Vec<u8>> {
+/// The stats picture and the height drawn (the rest is not copied).
+fn render_stats(rows: &[StatRow], history: &[Vec<f32>], pct: u32, format: DXGI_FORMAT, pitch: usize) -> Option<(Vec<u8>, u32)> {
     let (w, h) = box_size(Kind::Stats, pct);
     let mut c = Canvas::new(w, h)?;
     let border = (pct / 100).max(1);
@@ -268,8 +519,6 @@ fn render_stats(rows: &[StatRow], history: &[Vec<f32>], pct: u32, format: DXGI_F
     let small_step = s(13, pct) as i32;
 
     c.clear(theme::BG);
-    c.stroke_border(border, theme::BORDER);
-    c.top_gradient_bar(bar_h, theme::PINK, theme::CYAN);
 
     let mut y = (bar_h + s(7, pct)) as i32;
     for r in rows {
@@ -285,6 +534,13 @@ fn render_stats(rows: &[StatRow], history: &[Vec<f32>], pct: u32, format: DXGI_F
                 let dy = (y + s(2, pct) as i32).max(0) as u32;
                 c.fill_rect(pad_x as u32, dy, w.saturating_sub(pad_x as u32), dy + border, theme::DIVIDER);
                 y += s(7, pct) as i32;
+            }
+            StatRow::Heading(title) => {
+                let dy = (y + s(2, pct) as i32).max(0) as u32;
+                c.fill_rect(pad_x as u32, dy, w.saturating_sub(pad_x as u32), dy + border, theme::DIVIDER);
+                y += s(6, pct) as i32;
+                c.text(pad_x, y, title, "Consolas", f_small, true, theme::PINK, shadow);
+                y += small_step;
             }
         }
     }
@@ -327,7 +583,14 @@ fn render_stats(rows: &[StatRow], history: &[Vec<f32>], pct: u32, format: DXGI_F
         gy += gh + ggap;
     }
 
-    c.pack(format, pitch)
+    // The border, around what is drawn.
+    let draw_h = (gy + s(4, pct)).min(h);
+    c.fill_rect(0, 0, w, border, theme::BORDER);
+    c.fill_rect(0, draw_h.saturating_sub(border), w, draw_h, theme::BORDER);
+    c.fill_rect(0, 0, border, draw_h, theme::BORDER);
+    c.fill_rect(w.saturating_sub(border), 0, w, draw_h, theme::BORDER);
+    c.top_gradient_bar(bar_h, theme::PINK, theme::CYAN);
+    c.pack(format, pitch).map(|pic| (pic, draw_h))
 }
 
 fn render_notice(lines: &[String], kind: Kind, pct: u32, format: DXGI_FORMAT, pitch: usize) -> Option<Vec<u8>> {
@@ -486,10 +749,12 @@ impl Buffers {
 }
 
 pub(super) struct Panel {
+    /// Shown, and the frame after it was shown has come.
+    running: bool,
     since: Instant,
     frames: u32,
     last: Instant,
-    worst: f64,
+    times: Times,
     cost: Duration,
     before: Counters,
     rows: Vec<StatRow>,
@@ -499,6 +764,7 @@ pub(super) struct Panel {
     output: (u32, u32),
     history: Vec<Vec<f32>>,
     cpu: Option<((u64, u64, u64), Instant)>,
+    faults: Option<(u32, Instant)>,
 }
 
 impl Panel {
@@ -506,10 +772,11 @@ impl Panel {
         watch_f3();
         let now = Instant::now();
         Panel {
+            running: false,
             since: now,
             frames: 0,
             last: now,
-            worst: 0.0,
+            times: Times::new(TIMES),
             cost: Duration::ZERO,
             before: Counters::default(),
             rows: Vec::new(),
@@ -519,6 +786,7 @@ impl Panel {
             output: (0, 0),
             history: vec![Vec::new(); GRAPHS],
             cpu: None,
+            faults: None,
         }
     }
 
@@ -530,17 +798,22 @@ impl Panel {
             None => (0.0, 0.0),
         };
         let (free, total, commit_left) = pc_memory();
-        let (_, private) = process_memory();
-        let [budget, used, ..] = host.video_memory().unwrap_or_default();
+        let game = game_memory();
+        let faults_per_s = match self.faults.replace((game.faults, now.1)) {
+            Some((was, at)) => f64::from(game.faults.wrapping_sub(was)) / (now.1 - at).as_secs_f64().max(1e-3),
+            None => 0.0,
+        };
+        let vram = host.video_memory().unwrap_or_default();
+        let [budget, used, ..] = vram;
         let ratio = |a: u64, b: u64| if b == 0 { 0.0 } else { a as f32 / b as f32 };
-        let samples = [(fps / 60.0) as f32, (cpu_game / 100.0) as f32, ratio(private, total), ratio(used, budget)];
+        let samples = [(fps / 60.0) as f32, (cpu_game / 100.0) as f32, ratio(game.commit, total), ratio(used, budget)];
         for (graph, sample) in self.history.iter_mut().zip(samples) {
             if graph.len() == HISTORY {
                 graph.remove(0);
             }
             graph.push(sample);
         }
-        Pc { cpu_game, cpu_pc, free, total, commit_left }
+        Pc { cpu_game, cpu_pc, free, total, commit_left, game, faults_per_s, vram, pressure: crate::residency::pressured() }
     }
 
     pub(super) fn frame(&mut self, line: bool) {
@@ -548,15 +821,20 @@ impl Panel {
             crate::resource::ask_flush(kind);
         }
         if !shown().load(Ordering::Relaxed) {
-            self.frames = 0;
+            self.running = false;
             return;
         }
         let now = Instant::now();
-        if self.frames == 0 {
-            (self.since, self.last, self.worst, self.before) = (now, now, 0.0, Counters::now());
+        if !std::mem::replace(&mut self.running, true) {
+            // Shown again: nothing of the time it was hidden is counted.
+            (self.since, self.last, self.frames, self.before) = (now, now, 0, Counters::now());
+            (self.cpu, self.faults) = (None, None);
+            self.times.clear();
+            return;
         }
+        // One interval a frame, so `frames` intervals span `since..now`.
         self.frames += 1;
-        self.worst = self.worst.max((now - self.last).as_secs_f64() * 1e3);
+        self.times.push(((now - self.last).as_secs_f64() * 1e3) as f32);
         self.last = now;
         let elapsed = now - self.since;
         if elapsed < EVERY && !(line && elapsed * 2 >= EVERY) {
@@ -564,15 +842,14 @@ impl Panel {
         }
         let Some(host) = super::host() else { return };
         let frames = f64::from(self.frames);
-        let counters = Counters::now();
-        let c = counters.since(self.before, frames);
-        self.before = counters;
+        let c = Counters::now().since(&mut self.before, frames);
         let cost = self.cost.as_secs_f64() * 1e6 / frames;
         let ms = elapsed.as_secs_f64() * 1e3 / frames;
-        let pc = self.sample(1e3 / ms.max(0.001), host);
-        self.rows = build_rows(&c, ms, self.worst, cost, pc, self.output, host);
+        let pc = self.sample(fps(ms), host);
+        let window = self.times.stats(WINDOW_MS);
+        self.rows = build_rows(&c, ms, window, cost, &pc, self.output);
         self.changed = true;
-        (self.since, self.frames, self.worst) = (now, 0, 0.0);
+        (self.since, self.frames) = (now, 0);
         self.cost = now.elapsed();
     }
 
@@ -603,13 +880,14 @@ impl Panel {
         }
         let Some(buffers) = &mut self.buffers else { return };
         if std::mem::take(&mut self.changed) {
-            if let Some(pic) = render_stats(&self.rows, &self.history, pct, format, buffers.pitch as usize) {
+            if let Some((pic, draw_h)) = render_stats(&self.rows, &self.history, pct, format, buffers.pitch as usize) {
+                buffers.draw_h = draw_h;
                 buffers.upload(pic);
             }
         }
         let margin = s(10, pct);
         let x = margin.min(width.saturating_sub(buffers.width));
-        let y = margin.min(height.saturating_sub(buffers.height));
+        let y = margin.min(height.saturating_sub(buffers.draw_h.min(buffers.height)));
         buffers.copy(&list.list, back, (x, y), (width, height));
         self.cost += began.elapsed();
     }
@@ -852,9 +1130,7 @@ impl Advisor {
         }
         let Some(host) = super::host() else { return };
         let frames = f64::from(self.frames - 1);
-        let counters = Counters::now();
-        let c = counters.since(self.before, frames);
-        self.before = counters;
+        let c = Counters::now().since(&mut self.before, frames);
         let ms = elapsed.as_secs_f64() * 1e3 / frames;
         let [budget, used, _, _] = host.video_memory().unwrap_or_default();
         let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
@@ -866,10 +1142,10 @@ impl Advisor {
         let sample = Sample {
             fps: 1e3 / ms.max(0.001),
             ms,
-            gpu_ms: ms - (c[1] / 1e3).min(ms),
-            wait_ms: c[3] / 1e3,
+            gpu_ms: ms - (c[at::IDLE_US] / 1e3).min(ms),
+            wait_ms: c[at::WAITS_US] / 1e3,
             making: crate::pipeline::making(),
-            dropped: c[8],
+            dropped: c[at::DROPPED],
             vram: gb(used),
             budget: gb(budget),
             cap: cap.unwrap_or(0.0),
@@ -922,5 +1198,169 @@ impl Advisor {
         }
         let at = (width.saturating_sub(buffers.width) / 2, s(10, pct));
         buffers.copy(&list.list, back, at, (width, height));
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-6
+    }
+
+    #[test]
+    fn frame_stats_of_one_to_a_hundred() {
+        // 1..=100 ms, shuffled: avg 50.5, median (50 + 51) / 2, p95 95, p99 99.
+        let mut times: Vec<f32> = (1..=100).map(|i| ((i * 37) % 100 + 1) as f32).collect();
+        let s = frame_stats(&mut times).unwrap();
+        assert_eq!(s.frames, 100);
+        assert!(close(s.span_ms, 5050.0));
+        assert!(close(s.avg_ms, 50.5));
+        assert!(close(s.median_ms, 50.5));
+        assert!(close(s.p95_ms, 95.0));
+        assert!(close(s.p99_ms, 99.0));
+        assert!(close(s.longest_ms, 100.0));
+    }
+
+    #[test]
+    fn frame_stats_small_and_odd() {
+        assert_eq!(frame_stats(&mut []), None);
+        let one = frame_stats(&mut [16.0]).unwrap();
+        assert!(close(one.median_ms, 16.0) && close(one.p95_ms, 16.0) && close(one.p99_ms, 16.0));
+        // Odd count: the middle value; one hitch sets p95, p99 and the longest.
+        let s = frame_stats(&mut [10.0, 30.0, 20.0, 10.0, 100.0]).unwrap();
+        assert!(close(s.median_ms, 20.0));
+        assert!(close(s.avg_ms, 34.0));
+        assert!(close(s.p95_ms, 100.0) && close(s.p99_ms, 100.0) && close(s.longest_ms, 100.0));
+        // Even count: the mean of the middle two.
+        let s = frame_stats(&mut [4.0, 1.0, 3.0, 2.0]).unwrap();
+        assert!(close(s.median_ms, 2.5));
+    }
+
+    #[test]
+    fn steady_frames_with_rare_hitches() {
+        // 990 frames of 16 ms and 10 of 50 ms: the median stays 16, p99 sees
+        // the hitches (the 991st value), p95 does not.
+        let mut times = vec![16.0f32; 990];
+        times.extend([50.0f32; 10]);
+        times.rotate_left(333);
+        let s = frame_stats(&mut times).unwrap();
+        assert!(close(s.median_ms, 16.0));
+        assert!(close(s.p95_ms, 16.0));
+        assert!(close(s.p99_ms, 16.0), "nearest rank 990 of 1000 is still 16 ms");
+        let mut times = vec![16.0f32; 989];
+        times.extend([50.0f32; 11]);
+        assert!(close(frame_stats(&mut times).unwrap().p99_ms, 50.0));
+    }
+
+    #[test]
+    fn nearest_rank() {
+        assert_eq!(rank(1, 99), 0);
+        assert_eq!(rank(100, 95), 94);
+        assert_eq!(rank(100, 99), 98);
+        assert_eq!(rank(1000, 99), 989);
+        assert_eq!(rank(10, 50), 4);
+    }
+
+    #[test]
+    fn window_takes_the_newest_frames_covering_it() {
+        let mut t = Times::new(4);
+        assert_eq!(t.stats(100.0), None);
+        for ms in [1.0, 2.0, 3.0, 4.0, 5.0, 6.0] {
+            t.push(ms);
+        }
+        // Room for 4: 3, 4, 5, 6 kept. A 10 ms window takes 6 and 5 (11 ms).
+        let s = t.stats(10.0).unwrap();
+        assert_eq!(s.frames, 2);
+        assert!(close(s.span_ms, 11.0));
+        // A long window takes all four kept.
+        let s = t.stats(1e9).unwrap();
+        assert_eq!(s.frames, 4);
+        assert!(close(s.span_ms, 18.0));
+        assert!(close(s.median_ms, 4.5));
+        // The ring itself is unchanged by the sort of its copy.
+        assert!(close(t.stats(10.0).unwrap().span_ms, 11.0));
+        t.clear();
+        assert_eq!(t.stats(1e9), None);
+    }
+
+    #[test]
+    fn window_allocates_once() {
+        let mut t = Times::new(TIMES);
+        for _ in 0..3 * TIMES {
+            t.push(16.6);
+        }
+        let ring = t.ring.as_ptr();
+        let s = t.stats(WINDOW_MS).unwrap();
+        // 10 s of 16.6 ms frames: 603 of them (the last one crosses 10 s).
+        assert_eq!(s.frames, 603);
+        assert_eq!(t.scratch.capacity(), TIMES);
+        assert_eq!(t.ring.as_ptr(), ring);
+    }
+
+    #[test]
+    fn counters_count_from_the_higher_reading() {
+        let mut before = Counters::default();
+        before.0[0] = 100;
+        before.0[1] = 50;
+        let mut now = Counters::default();
+        now.0[0] = 160;
+        now.0[1] = 40; // a dip: counts nothing, and is not counted again
+        let c = now.since(&mut before, 2.0);
+        assert!(close(c[0], 30.0) && close(c[1], 0.0));
+        assert_eq!((before.0[0], before.0[1]), (160, 50));
+        now.0[1] = 70;
+        let c = now.since(&mut before, 1.0);
+        assert!(close(c[0], 0.0) && close(c[1], 20.0));
+    }
+
+    #[test]
+    fn formatting() {
+        assert_eq!(per_second(950.4), "950");
+        assert_eq!(per_second(12_345.0), "12K");
+        assert_eq!(per_second(1_500_000.0), "1.5M");
+        assert_eq!(ms_mb(1234.0, 34_500_000.0), "1.2 ms 34.5 MB");
+        assert_eq!(pair(59.84, 16.71), "59.8 / 16.7");
+        assert!(close(fps(16.0), 62.5));
+        assert!(close(fps(0.0), 0.0));
+        assert!(close(gb(3 << 30), 3.0));
+    }
+
+    #[test]
+    fn window_rows_say_their_span() {
+        let rows = window_rows(frame_stats(&mut [500.0; 6]));
+        let StatRow::Heading(title) = &rows[0] else { panic!("a heading first") };
+        assert_eq!(title, "FRAMES, LAST 3 S");
+        let rows = window_rows(frame_stats(&mut [100.0; 200]));
+        let StatRow::Heading(title) = &rows[0] else { panic!("a heading first") };
+        assert_eq!(title, "FRAMES, LAST 10 S", "never more than the window");
+        let low = rows.iter().find_map(|r| match r {
+            StatRow::Metric { label: "1% LOW FPS", value, .. } => Some(value.clone()),
+            _ => None,
+        });
+        assert_eq!(low.as_deref(), Some("10.0"));
+        assert_eq!(window_rows(None).len(), 2);
+    }
+
+    #[test]
+    fn stats_rows_fit_the_box() {
+        // Every row and the four graphs fit in the box at the smallest and
+        // a large scale: the graphs are not cut.
+        let pc = Pc::default();
+        let rows = build_rows(&[0.0; COUNTERS], 16.6, frame_stats(&mut [16.6; 600]), 10.0, &pc, (1920, 1080));
+        for pct in [95, 117, 156, 234, 275] {
+            let (_, h) = box_size(Kind::Stats, pct);
+            let mut y = s(3, pct).max(2) + s(7, pct);
+            for r in &rows {
+                y += match r {
+                    StatRow::Metric { small: true, .. } => s(13, pct),
+                    StatRow::Metric { .. } => s(15, pct),
+                    StatRow::Divider => s(7, pct),
+                    StatRow::Heading(_) => s(6, pct) + s(13, pct),
+                };
+            }
+            let graphs = s(2, pct) + s(6, pct) + GRAPHS as u32 * (s(14, pct).max(10) + s(4, pct).max(2));
+            assert!(y + graphs + s(4, pct) < h, "pct {pct}: {} of {h}", y + graphs);
+        }
     }
 }

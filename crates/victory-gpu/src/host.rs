@@ -1278,6 +1278,26 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
 /// newer sent; the next send ends that idle stretch.
 static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// What the frame-rate line emptied out of [`CARD_CLOCK_US`], [`PREPARING`]
+/// and [`COPY_BACK`] since the start, index for index, so the stats panel
+/// reads running totals across the line's once-a-second resets.
+static TAKEN_CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+static TAKEN_PREPARING: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static TAKEN_COPY_BACK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Empties `counter` for the frame-rate line, adding what it held to `taken`.
+fn take_counted(counter: &std::sync::atomic::AtomicU64, taken: &std::sync::atomic::AtomicU64) -> u64 {
+    let held = counter.swap(0, Ordering::Relaxed);
+    taken.fetch_add(held, Ordering::Relaxed);
+    held
+}
+
+/// `counter` plus what the frame-rate line took out of it: a running total
+/// since the start (for the stats panel).
+fn running_total(counter: &std::sync::atomic::AtomicU64, taken: &std::sync::atomic::AtomicU64) -> u64 {
+    taken.load(Ordering::Relaxed).wrapping_add(counter.load(Ordering::Relaxed))
+}
+
 /// Of the thread that holds the submission lock: the microseconds it has
 /// worked so far (preparing, copying back; not its waits for the card), and
 /// since when it works now ([`now_us`] plus one; 0: it does not).
@@ -1362,7 +1382,7 @@ fn card_clock_watch(clock: &'static CardClock) {
 /// frame's time.
 fn card_clock_line(frames: f64, ms: f64) {
     gaps::report();
-    let [idle, behind, stood] = [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+    let [idle, behind, stood] = [0, 1, 2].map(|i| take_counted(&CARD_CLOCK_US[i], &TAKEN_CARD_CLOCK_US[i]) as f64 / 1000.0 / frames);
     tracing::info!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
          {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest outside marked submit work; the submitting thread stood waiting for the card {stood:.1} ms",
@@ -16580,10 +16600,10 @@ impl Meter {
         });
         let [copy_ms, copy_mb, texture_ms, texture_mb] = [0, 1, 2, 3].map(|i| {
             let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
-            PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
+            take_counted(&PREPARING[i], &TAKEN_PREPARING[i]) as f64 / scale / frames
         });
         let [back_ms, back_mb] = [0, 1].map(|i| {
-            COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
+            take_counted(&COPY_BACK[i], &TAKEN_COPY_BACK[i]) as f64 / [1e3, 1e6][i] / frames
         });
         let dropped = crate::draw::take_dropped() as f64 / frames;
         let indirect = crate::list::take_indirect() as f64 / frames;
