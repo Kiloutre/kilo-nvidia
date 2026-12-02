@@ -74,6 +74,53 @@ mod heapsites;
 #[cfg(windows)]
 #[cfg_attr(feature = "diagnostics", allow(dead_code))]
 mod heapdirect;
+
+/// For the offline commands (`victory translate`): our heap measured as in a run. Applies
+/// `VICTORY_MI_PURGE_MS` and starts the `VICTORY_HEAP_SITES=1` reports (every 10 s), as the
+/// host's making does. Nothing happens with neither switch.
+#[cfg(windows)]
+pub fn heap_probe_start() {
+    mipurge::apply();
+    heapsites::start();
+}
+
+/// One line now at target `victory_gpu::heap_sites`: mimalloc's committed, peak and reserved
+/// bytes, the exact live bytes with `VICTORY_HEAP_COUNT=1`, and, with `VICTORY_HEAP_SITES=1`, a
+/// sites report. With `collect`, mimalloc first collects (forced: this thread's heap, abandoned
+/// pages, and the arenas' expired purges), so that the line after it tells what was kept only
+/// for want of a collect.
+#[cfg(windows)]
+pub fn heap_probe_log(label: &str, collect: bool) {
+    if collect {
+        mipurge::collect_forced();
+    }
+    let mb = |b: u64| b as f64 / (1u64 << 20) as f64;
+    let mi = mipurge::stats().unwrap_or_default();
+    let live = heapcount::live().map(|l| l[..heapcount::CLASSES].iter().fold(0u64, |s, &v| s.wrapping_add(v)));
+    tracing::info!(
+        target: "victory_gpu::heap_sites",
+        "heap probe ({label}): mimalloc committed {:.1} MB (peak {:.1}), reserved {:.1} MB, purged since the start {:.1} MB; \
+         exact live bytes (VICTORY_HEAP_COUNT) {}",
+        mb(mi.committed),
+        mb(mi.committed_peak),
+        mb(mi.reserved),
+        mb(mi.purged),
+        live.map_or_else(|| "not counted".to_owned(), |b| format!("{:.1} MB", mb(b))),
+    );
+    heapsites::log(0);
+}
+
+/// mimalloc collects the calling thread's heap: `force` as in [`heap_probe_log`]; otherwise the
+/// normal collect a thread does now and then (its pages with nothing used freed, unless retired
+/// lately; the arenas' due purges done).
+#[cfg(windows)]
+pub fn heap_collect_own(force: bool) {
+    if force {
+        mipurge::collect_forced();
+    } else {
+        mipurge::collect();
+    }
+}
 #[cfg(windows)]
 pub mod titlepages;
 #[cfg(all(windows, feature = "diagnostics"))]

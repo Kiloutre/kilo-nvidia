@@ -182,6 +182,7 @@ def short_path(p: str | None) -> str:
 # Frames inside the allocator, the standard library and generic containers: not an owner.
 NOT_OWNER = re.compile(
     r"^(alloc::|core::|std::|hashbrown::|__rust|__rdl|__rg|victory_gpu::heapcount|victory_gpu::heapsites|"
+    r"victory_gpu::_::__rust|victory_gpu::heapdirect|"
     r"mimalloc|_mi_|mi_|<alloc::|<core::|<std::|<hashbrown::|<victory_gpu::heapcount|smallvec::|<smallvec::)"
 )
 

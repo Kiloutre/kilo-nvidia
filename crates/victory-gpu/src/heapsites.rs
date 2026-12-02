@@ -617,7 +617,7 @@ pub(crate) fn start() {
     }
 }
 
-fn log(n: u64) {
+pub(crate) fn log(n: u64) {
     let Some(r) = gather() else {
         return;
     };

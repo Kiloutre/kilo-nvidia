@@ -295,6 +295,10 @@ pub fn run(
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     let seen = Mutex::new(HashSet::new());
     let total = Mutex::new(Tally::default());
+    let probe = heap_probe();
+    if probe {
+        heap_probe_log("before translating", false);
+    }
     for root in &paths {
         for entry in walkdir::WalkDir::new(root)
             .into_iter()
@@ -311,8 +315,13 @@ pub fn run(
             };
             let jobs = sources(&data);
             let next = AtomicUsize::new(0);
+            let workers = threads.min(jobs.len());
+            // With the heap probe: once every worker is done, one of them says our heap while
+            // all are still alive (their thread heaps as a run's pipeline workers keep them),
+            // then again after a forced collect; the others wait for that.
+            let (done, said) = (std::sync::Barrier::new(workers), std::sync::Barrier::new(workers));
             std::thread::scope(|s| {
-                for _ in 0..threads.min(jobs.len()) {
+                for _ in 0..workers {
                     s.spawn(|| {
                         let mut t = Tally {
                             list,
@@ -332,10 +341,41 @@ pub fn run(
                             translate(job, entry.path(), &seen, &mut t, &mut checks);
                         }
                         lock(&total).merge(t);
+                        drop(checks);
+                        if probe {
+                            // 1. Just done; 2. the purge delay later, after a normal collect on
+                            // one thread (what idle workers' own heaps keep, as in a run once
+                            // loading is over); 3. after each worker's normal collect of its own
+                            // heap (`VICTORY_WORKER_COLLECT`'s step) and the delay again.
+                            if done.wait().is_leader() {
+                                heap_probe_log("translated, the workers alive", false);
+                                std::thread::sleep(std::time::Duration::from_millis(2500));
+                                heap_collect_own(false);
+                                heap_probe_log("the workers alive and idle 2.5 s, a normal collect on one", false);
+                            }
+                            said.wait();
+                            heap_collect_own(false);
+                            if done.wait().is_leader() {
+                                std::thread::sleep(std::time::Duration::from_millis(1500));
+                                heap_collect_own(false);
+                                heap_probe_log("each idle worker collected its own heap (normal), 1.5 s later", false);
+                            }
+                            said.wait();
+                            // 4. Each worker's forced collect (retired pages too, purges now).
+                            heap_collect_own(true);
+                            if done.wait().is_leader() {
+                                heap_probe_log("each idle worker collected its own heap (forced)", false);
+                            }
+                            said.wait();
+                        }
                     });
                 }
             });
         }
+    }
+    if probe {
+        heap_probe_log("after the workers ended", false);
+        heap_probe_log("after the workers ended, after a forced collect", true);
     }
     let t = total.into_inner().unwrap_or_else(|e| e.into_inner());
     println!(
@@ -431,6 +471,34 @@ pub fn run(
 }
 
 /// Skip known texture, media, and metadata packs that cannot contain shader containers.
+/// The heap probe of the offline batch: with `VICTORY_HEAP_SITES=1` or `VICTORY_HEAP_COUNT=1`
+/// (exported before the start), our heap is said before translating, once every worker of a
+/// file is done (alive, then after a forced collect), and after they ended; `VICTORY_MI_PURGE_MS`
+/// applies as in a run. It measures what translation leaves in mimalloc's arenas.
+fn heap_probe() -> bool {
+    let on = |name| std::env::var_os(name).is_some_and(|v| v == "1");
+    if !cfg!(windows) || !(on("VICTORY_HEAP_SITES") || on("VICTORY_HEAP_COUNT")) {
+        return false;
+    }
+    #[cfg(windows)]
+    victory_gpu::heap_probe_start();
+    true
+}
+
+fn heap_probe_log(label: &str, collect: bool) {
+    #[cfg(windows)]
+    victory_gpu::heap_probe_log(label, collect);
+    #[cfg(not(windows))]
+    let _ = (label, collect);
+}
+
+fn heap_collect_own(force: bool) {
+    #[cfg(windows)]
+    victory_gpu::heap_collect_own(force);
+    #[cfg(not(windows))]
+    let _ = force;
+}
+
 fn may_hold_shaders(path: &std::path::Path) -> bool {
     match path.extension().and_then(|e| e.to_str()) {
         None => true,

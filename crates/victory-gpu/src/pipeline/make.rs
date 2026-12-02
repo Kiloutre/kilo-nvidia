@@ -1711,11 +1711,25 @@ fn asked_workers() -> usize {
 
 fn next(screens_only: bool, asked_only: bool) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    // `VICTORY_WORKER_COLLECT`: once per call that finds no work, before the first wait, this
+    // worker's own mimalloc heap is collected, outside the lock (`crate::mipurge::worker_idle`).
+    let mut collected = crate::mipurge::worker_collect() == 0;
     loop {
         let quiet = quiet_slow_limit() > slow_limit();
         let cap = if quiet { queue.slow_cap() } else { slow_limit() };
         if let Some(p) = queue.pop_in(screens_only, asked_only, cap) {
             return p;
+        }
+        if !collected {
+            drop(queue);
+            let again = crate::mipurge::worker_idle();
+            queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            match again {
+                None => collected = true,
+                // Collected less than a second ago: wait that long for work, then collect.
+                Some(wait) => queue = AVAILABLE.wait_timeout(queue, wait).unwrap_or_else(|e| e.into_inner()).0,
+            }
+            continue;
         }
         if quiet {
             // (Woken again after QUIET: the slow list's limit can have risen.)

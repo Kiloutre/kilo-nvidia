@@ -67,6 +67,82 @@ pub(crate) fn apply() {
 /// Microseconds the sweeps' collects took, and how many, since the last stats line.
 static COLLECTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// `VICTORY_WORKER_COLLECT` (read once; launch-time; off by default): a pipeline worker that
+/// finds no work collects its own mimalloc heap before it waits, at most once a second.
+/// `2` (the one to use): forced: every page of its own with nothing used goes back to the arenas,
+/// retired and full-queue pages too, and the arenas' scheduled purges are done at once. `1`: a
+/// normal collect (pages lately retired and the full queue left alone). Anything else: off.
+///
+/// Why: a worker translates shaders (the translator's decision-diagram tables reach tens of MB a
+/// shader: `structure::Bools`) and then idles for minutes once loading is over. mimalloc frees a
+/// thread's empty pages only when that thread collects, which an idle thread never does, so what
+/// its last shaders used stays committed. Native probe (`victory translate`, 15,000 real
+/// containers from the 11-29 core dump, 8 workers, `VICTORY_HEAP_COUNT=1`; 143 MB live after):
+/// mimalloc committed 380 MB once done, 365 MB 2.5 s later after a normal collect on another
+/// thread, 335 MB after each worker's normal collect, **169 MB after each worker's forced one**.
+pub(crate) fn worker_collect() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_worker_collect(std::env::var("VICTORY_WORKER_COLLECT").ok().as_deref());
+        if mode > 0 {
+            tracing::info!(mode, gap_ms = WORKER_GAP.as_millis() as u64,
+                "pipeline workers collect their own heap when they find no work (VICTORY_WORKER_COLLECT; 1 normal, 2 forced)");
+        }
+        mode
+    })
+}
+
+fn parse_worker_collect(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    }
+}
+
+/// The least time between two collects of one worker: a forced collect also purges the
+/// arenas, and a worker finds the queue empty many times a second while loading.
+pub(crate) const WORKER_GAP: std::time::Duration = std::time::Duration::from_millis(1000);
+
+/// Microseconds the idle workers' collects took, and how many, since the last stats line.
+static WORKER_COLLECTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+std::thread_local! {
+    /// When this worker last collected its heap.
+    static LAST_COLLECT: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// A pipeline worker found no work ([`worker_collect`]). Called without any lock held.
+/// `None`: done (collected now, or the switch is off). `Some(wait)`: its last collect was less
+/// than [`WORKER_GAP`] ago; the caller waits at most `wait` for work and, still finding none,
+/// calls again, so the collect after the last job of a burst is never skipped.
+pub(crate) fn worker_idle() -> Option<std::time::Duration> {
+    worker_idle_with(worker_collect())
+}
+
+fn worker_idle_with(mode: u8) -> Option<std::time::Duration> {
+    if mode == 0 {
+        return None;
+    }
+    let now = std::time::Instant::now();
+    if let Some(last) = LAST_COLLECT.get() {
+        let since = now.duration_since(last);
+        if since < WORKER_GAP {
+            return Some(WORKER_GAP - since);
+        }
+    }
+    if mode == 2 {
+        collect_forced();
+    } else {
+        collect();
+    }
+    let done = std::time::Instant::now();
+    LAST_COLLECT.set(Some(done));
+    WORKER_COLLECTS[0].fetch_add(done.duration_since(now).as_micros() as u64, Ordering::Relaxed);
+    WORKER_COLLECTS[1].fetch_add(1, Ordering::Relaxed);
+    None
+}
+
 /// At the sweep, on the submitting thread: its heap collected (with the switch), and every
 /// tenth call mimalloc's committed bytes said.
 pub(crate) fn tick() {
@@ -84,6 +160,7 @@ pub(crate) fn tick() {
         return;
     };
     let (us, n) = (COLLECTS[0].swap(0, Ordering::Relaxed), COLLECTS[1].swap(0, Ordering::Relaxed));
+    let (wus, wn) = (WORKER_COLLECTS[0].swap(0, Ordering::Relaxed), WORKER_COLLECTS[1].swap(0, Ordering::Relaxed));
     tracing::info!(
         committed_mib = s.committed >> 20,
         committed_peak_mib = s.committed_peak >> 20,
@@ -92,7 +169,11 @@ pub(crate) fn tick() {
         purges = s.purge_calls,
         purge_ms = purge_ms().map_or(-1, i64::from),
         collect_us_avg = if n == 0 { 0 } else { us / n },
-        "mimalloc: committed by the allocator (VICTORY_MI_PURGE_MS)"
+        worker_collect = worker_collect(),
+        worker_collects = wn,
+        worker_collect_us_avg = if wn == 0 { 0 } else { wus / wn },
+        worker_collect_us_total = wus,
+        "mimalloc: committed by the allocator (VICTORY_MI_PURGE_MS; idle pipeline workers' collects: VICTORY_WORKER_COLLECT)"
     );
 }
 
@@ -101,6 +182,14 @@ pub(crate) fn tick() {
 pub(crate) fn collect() {
     // SAFETY: no arguments to get wrong; mimalloc's collect is thread-safe.
     unsafe { mi_collect(false) };
+}
+
+/// A forced collect of the calling thread's heap: its free lists, the pages other threads freed
+/// into, abandoned pages it can take, and every purge scheduled in the arenas, due or not
+/// (the offline probe, `crate::heap_probe_log`).
+pub(crate) fn collect_forced() {
+    // SAFETY: as in `collect`.
+    unsafe { mi_collect(true) };
 }
 
 /// mimalloc's own memory accounting (bytes; `purged` in all since the start).
@@ -153,6 +242,122 @@ fn field(json: &str, stat: &str, key: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_worker_switch_is_one_two_or_off() {
+        assert_eq!(parse_worker_collect(None), 0);
+        assert_eq!(parse_worker_collect(Some("")), 0);
+        assert_eq!(parse_worker_collect(Some("0")), 0);
+        assert_eq!(parse_worker_collect(Some("3")), 0);
+        assert_eq!(parse_worker_collect(Some(" 1 ")), 1);
+        assert_eq!(parse_worker_collect(Some("2")), 2);
+    }
+
+    /// The fixture of `VICTORY_WORKER_COLLECT=2`: four threads make and free what translating
+    /// workers do (tables that grow by doubling, many small blocks, some freed by another
+    /// worker), then idle, alive. Other threads' collects leave pages committed; each worker's
+    /// own forced collect ([`worker_idle`] in mode 2) gives them back. Prints mimalloc's committed
+    /// bytes at each step. (The real workload: `victory translate` with `VICTORY_HEAP_COUNT=1`,
+    /// whose probe lines say the same steps; see [`worker_collect`].)
+    #[test]
+    fn idle_workers_own_forced_collects_give_back_what_they_freed() {
+        use std::sync::{Arc, Barrier, Mutex, mpsc};
+        const WORKERS: usize = 4;
+        let mb = |b: u64| b as f64 / (1u64 << 20) as f64;
+        let committed = || {
+            collect();
+            stats().expect("mimalloc stats").committed
+        };
+        let base = committed();
+        let shared: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+        let done = Arc::new(Barrier::new(WORKERS + 1));
+        let mut steps = Vec::new();
+        let mut workers = Vec::new();
+        for w in 0..WORKERS as u64 {
+            let (to_worker, from_main) = mpsc::channel::<u8>();
+            steps.push(to_worker);
+            let (shared, done) = (shared.clone(), done.clone());
+            workers.push(std::thread::spawn(move || {
+                for round in 0..4u64 {
+                    let mut nodes: Vec<(u32, u32, u32)> = Vec::new();
+                    let mut unique: std::collections::HashMap<u64, u32> = Default::default();
+                    let mut small: Vec<Vec<u8>> = Vec::new();
+                    for i in 0..(400_000 + 50_000 * (round + w)) {
+                        nodes.push((i as u32, (i ^ round) as u32, 7));
+                        unique.insert(i.wrapping_mul(0x9e37_79b9_7f4a_7c15), i as u32);
+                        if i % 4 == 0 {
+                            let block = vec![i as u8; 32 + (i as usize % 13) * 96];
+                            if i % 12 == 0 {
+                                // Freed by whichever worker takes it.
+                                let mut pool = shared.lock().unwrap();
+                                pool.push(block);
+                                if pool.len() > 2_000 {
+                                    pool.drain(..1_000);
+                                }
+                            } else {
+                                small.push(block);
+                            }
+                        }
+                    }
+                    // Freed out of order, as an IR's blocks are.
+                    small.sort_by_key(|b| b.len());
+                    std::hint::black_box((&nodes, &unique, &small));
+                }
+                done.wait();
+                while let Ok(step) = from_main.recv() {
+                    match step {
+                        1 => collect(),
+                        2 => {
+                            LAST_COLLECT.set(None);
+                            assert_eq!(worker_idle_with(2), None);
+                        }
+                        _ => break,
+                    }
+                    done.wait();
+                }
+            }));
+        }
+        done.wait();
+        shared.lock().unwrap().clear();
+        let wait = || std::thread::sleep(std::time::Duration::from_millis(1300));
+        let step = |n: u8| {
+            for s in &steps {
+                s.send(n).unwrap();
+            }
+            done.wait();
+            wait();
+            committed()
+        };
+        wait();
+        let idle = committed();
+        let normal = step(1);
+        let forced = step(2);
+        for s in &steps {
+            s.send(0).unwrap();
+        }
+        for w in workers {
+            w.join().unwrap();
+        }
+        println!(
+            "worker collect fixture: mimalloc committed before {:.1} MB; {WORKERS} workers idle, alive, \
+             after another thread's collects {:.1} MB; after their own normal collects {:.1} MB; \
+             after their own forced collects {:.1} MB",
+            mb(base),
+            mb(idle),
+            mb(normal),
+            mb(forced)
+        );
+        assert!(forced <= idle, "forced collects gave nothing back: {} -> {}", mb(idle), mb(forced));
+        if idle > base + (32 << 20) {
+            assert!(
+                forced < base + (idle - base) / 2,
+                "the forced collects gave back at least half: {} -> {} -> {}",
+                mb(base),
+                mb(idle),
+                mb(forced)
+            );
+        }
+    }
 
     #[test]
     fn the_switch_is_milliseconds_or_off() {
