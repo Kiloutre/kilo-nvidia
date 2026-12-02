@@ -8,7 +8,9 @@
 //! GPUs without full-VRAM Resizable BAR. Slot eviction cannot tell otherwise
 //! whether a texture picked by index is used (`crate::resource::slot_evict`).
 //! The marks alone only count how many such textures it could let go; with
-//! `VICTORY_SAMPLED_EVICT=1` it lets them go ([`evict_on`]).
+//! `VICTORY_SAMPLED_EVICT=1` it lets them go ([`evict_on`]); with
+//! `VICTORY_SAMPLED_SHRINK=1` it makes them small instead, and a mark of a
+//! slot that showed one grows it again ([`shrunk`], [`take_grow_due`]).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use victory_shader::emit::SAMPLED_MARKS;
@@ -160,6 +162,57 @@ static PENDING_AGAIN_ANY: AtomicBool = AtomicBool::new(false);
 /// Slots of [`EVICTED`] noted, and queued again when a shader read them.
 pub(crate) static AGAIN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// When slot eviction last looked at the cold textures ([`COLD`]; ms, 0: never).
+pub(crate) static COLD_AT_MS: AtomicU64 = AtomicU64::new(0);
+
+/// With `VICTORY_SAMPLED_SHRINK=1`: title textures made small for being cold
+/// (`crate::resource::shrink_cold`), by the indices of the slots picked by
+/// index that showed them. A shader's mark of one of those indices queues
+/// them to grow again ([`take_grow_due`]). An index's entry goes with its
+/// first mark; a texture grown another way leaves a stale entry, whose mark
+/// then finds it not small and does nothing.
+static SHRUNK: std::sync::Mutex<std::collections::BTreeMap<u32, Vec<usize>>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static SHRUNK_ANY: AtomicBool = AtomicBool::new(false);
+
+/// Textures of [`SHRUNK`] a shader marked, waiting for the texture pass.
+static GROW_DUE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+static GROW_DUE_ANY: AtomicBool = AtomicBool::new(false);
+
+/// Title texture `at` was made small for being cold; `indices` are the slots
+/// picked by index that showed it.
+pub(crate) fn shrunk(at: usize, indices: &[u32]) {
+    if indices.is_empty() {
+        return;
+    }
+    let mut s = SHRUNK.lock().unwrap_or_else(|e| e.into_inner());
+    for &index in indices {
+        let ats = s.entry(index).or_default();
+        if !ats.contains(&at) {
+            ats.push(at);
+        }
+    }
+    SHRUNK_ANY.store(true, Relaxed);
+}
+
+/// The textures made small for being cold that a shader marked since the
+/// last call (each at most once per mark).
+pub(crate) fn take_grow_due() -> Vec<usize> {
+    if !GROW_DUE_ANY.swap(false, Relaxed) {
+        return Vec::new();
+    }
+    std::mem::take(&mut *GROW_DUE.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Of `marked` slot indices, the textures [`SHRUNK`] has under them, which
+/// leave it: those to grow again.
+fn shrunk_marked(shrunk: &mut std::collections::BTreeMap<u32, Vec<usize>>, marked: &[u32]) -> Vec<usize> {
+    let mut out: Vec<usize> = marked.iter().filter_map(|index| shrunk.remove(index)).flatten().collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// Slot `index` of heap `heap`, picked by index, was put back to null by
 /// slot eviction: the next mark of it queues it again.
 pub(crate) fn evicted(heap: usize, index: u32) {
@@ -260,7 +313,7 @@ pub(crate) fn sent(fence: u64, frame: u64) {
 /// Scans the cached system-RAM readback buffer, records `frame` for every
 /// marked slot, and queues any evicted slots into [`PENDING_AGAIN`].
 fn consume_readback(m: &Marks, frame: u64) {
-    let watched = EVICTED_ANY.load(Relaxed);
+    let watched = EVICTED_ANY.load(Relaxed) || SHRUNK_ANY.load(Relaxed);
     let mut again = Vec::new();
     // SAFETY: `readback_ptr` points to `SAMPLED_MARKS` dwords in cached RAM,
     // and the GPU copy fence has already completed.
@@ -272,7 +325,21 @@ fn consume_readback(m: &Marks, frame: u64) {
             again.push(slot);
         }
     });
-    if !again.is_empty() {
+    if !again.is_empty() && SHRUNK_ANY.load(Relaxed) {
+        let grow = {
+            let mut shrunk = SHRUNK.lock().unwrap_or_else(|e| e.into_inner());
+            let grow = shrunk_marked(&mut shrunk, &again);
+            if shrunk.is_empty() {
+                SHRUNK_ANY.store(false, Relaxed);
+            }
+            grow
+        };
+        if !grow.is_empty() {
+            GROW_DUE.lock().unwrap_or_else(|e| e.into_inner()).extend(grow);
+            GROW_DUE_ANY.store(true, Relaxed);
+        }
+    }
+    if !again.is_empty() && EVICTED_ANY.load(Relaxed) {
         let back: Vec<(u32, Vec<usize>)> = {
             let mut e = EVICTED.lock().unwrap_or_else(|e| e.into_inner());
             let found = again.iter().filter_map(|&i| Some((i, e.remove(&i)?))).collect();
@@ -312,6 +379,16 @@ fn consume_readback(m: &Marks, frame: u64) {
                 String::new()
             }
         );
+        if crate::resource::sampled_shrink() {
+            let [shrunk, bytes, mark, look, off, gone, kept] = crate::resource::SHRINK.each_ref().map(|c| c.load(Relaxed));
+            tracing::info!(
+                "textures made small for being cold (VICTORY_SAMPLED_SHRINK=1), since the start: {shrunk} from {} MB of copies, \
+                 {} small now; grown again {mark} on a shader's mark, {look} on a look, {off} with the switch off; {gone} gone another way, \
+                 {kept} looked at and kept",
+                bytes >> 20,
+                crate::resource::shrunk_now(),
+            );
+        }
     }
 }
 
@@ -382,6 +459,21 @@ fn seen_since(stamp: u32, cutoff: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_mark_grows_the_textures_shrunk_under_its_index_once() {
+        let mut shrunk = std::collections::BTreeMap::new();
+        shrunk.insert(7u32, vec![0x1000usize, 0x2000]);
+        shrunk.insert(9u32, vec![0x2000usize]);
+        shrunk.insert(11u32, vec![0x3000usize]);
+        // Marks of 9 and 7 (and of 5, no one's): both textures, once each.
+        assert_eq!(super::shrunk_marked(&mut shrunk, &[9, 7, 5]), vec![0x1000, 0x2000]);
+        // Their entries went; 11's stays.
+        assert_eq!(shrunk.keys().copied().collect::<Vec<_>>(), vec![11]);
+        // A second mark of 7 finds nothing.
+        assert!(super::shrunk_marked(&mut shrunk, &[7]).is_empty());
+        assert_eq!(super::shrunk_marked(&mut shrunk, &[11]), vec![0x3000]);
+        assert!(shrunk.is_empty());
+    }
     #[test]
     fn the_used_words_cover_the_heap_in_whole_parts() {
         use super::{PARTS, SAMPLED_MARKS, used_words_for};

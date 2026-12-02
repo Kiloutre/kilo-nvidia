@@ -27,7 +27,10 @@
 //! texture table on a thread of its own (`resource::census_copies`: about a millisecond per 20,000
 //! textures under the table's lock), a third line. A fourth, every ten seconds from the same walk
 //! as the second, puts the title buffers' card sides against the title bytes they hold: each is
-//! rounded up to 64 KiB, so thousands of buffers of a few KiB take 64 KiB of the card each.
+//! rounded up to 64 KiB, so thousands of buffers of a few KiB take 64 KiB of the card each. A
+//! fifth, every ten seconds, gives what slot eviction's last look found of textures bindless slots
+//! keep on the card, and the bytes of those no shader sampled (`Bindless`), with or without
+//! `victory_gpu::sampled` in the log's targets.
 //!
 //! Off, it costs one load of a `OnceLock` where a host texture is made or let go.
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -281,6 +284,68 @@ pub(crate) fn buffer_line(b: &BufferSlack) -> String {
     )
 }
 
+/// What slot eviction's last look found of textures that bindless slots keep on the card (results
+/// of job `vramcensus` §3 #12), and what `VICTORY_SAMPLED_SHRINK=1` did with them. The same numbers
+/// as `victory_gpu::sampled`'s line, which the S14 smoke run's `VICTORY_LOG` left out: here they
+/// come with the census whatever the log's targets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Bindless {
+    /// How long ago the last look was (ms; `None`: none yet: slot eviction looks only while the
+    /// card is over its line), and whether eviction was evicting then.
+    pub age_ms: Option<u64>,
+    pub evicting: bool,
+    /// Idle-looking texture copies it looked at; kept as a draw's table showed one of their slots;
+    /// shown by a slot it may not take (picked by index, dynamic, or shown by no table lately).
+    pub idle: u64,
+    pub drawn: u64,
+    pub pinned: u64,
+    /// Of the pinned: those no shader marked within the idle time (with `VICTORY_SAMPLED_MARKS=1`;
+    /// else 0), and their copies' bytes.
+    pub cold: u64,
+    pub cold_bytes: u64,
+    /// `VICTORY_SAMPLED_SHRINK=1`: whether it is on; textures small now; since the start, made
+    /// small and the bytes of the copies they had; grown again on a shader's mark, on a later look,
+    /// with the switch turned off.
+    pub shrink_on: bool,
+    pub small_now: u64,
+    pub shrunk: u64,
+    pub shrunk_bytes: u64,
+    pub grown: [u64; 3],
+}
+
+/// The bindless line: [`Bindless`].
+pub(crate) fn bindless_line(b: &Bindless) -> String {
+    let look = match b.age_ms {
+        None => "slot eviction has not looked yet (it looks only while the card is over its line)".to_string(),
+        Some(ms) => format!(
+            "slot eviction's last look {} s ago ({}): {} idle-looking texture copies, {} kept as a table showed them, \
+             {} shown by a slot it may not take; of those, {} marked by no shader within the idle time: {} MB",
+            ms / 1000,
+            if b.evicting { "evicting" } else { "not evicting" },
+            b.idle,
+            b.drawn,
+            b.pinned,
+            b.cold,
+            mb(b.cold_bytes),
+        ),
+    };
+    let shrink = if b.shrink_on || b.shrunk > 0 {
+        format!(
+            "; made small for that (VICTORY_SAMPLED_SHRINK={}): {} now; since the start {} from {} MB of copies, grown again {} on a shader's mark, {} on a look, {} with the switch off",
+            u8::from(b.shrink_on),
+            b.small_now,
+            b.shrunk,
+            mb(b.shrunk_bytes),
+            b.grown[0],
+            b.grown[1],
+            b.grown[2],
+        )
+    } else {
+        String::new()
+    };
+    format!("VRAM census, bindless textures (MB): {look}{shrink}")
+}
+
 /// Host copies of title textures whose title memory another copy's overlaps: for each run of
 /// overlapping title ranges, every copy but the largest (aliased targets the console reuses, and
 /// views of one texture's memory with another description).
@@ -489,6 +554,30 @@ fn parts() -> Vec<(Owner, u64)> {
         .collect()
 }
 
+/// [`Bindless`] now (`now`: ms), from slot eviction's and the shrink's counters.
+#[cfg(windows)]
+fn bindless(now: u64) -> Bindless {
+    use std::sync::atomic::Ordering::Relaxed;
+    let at = crate::sampled::COLD_AT_MS.load(Relaxed);
+    let [evicting, drawn, _, idle] = crate::resource::SLOT_STATE.each_ref().map(|c| c.load(Relaxed));
+    let [pinned, cold, cold_bytes] = crate::sampled::COLD.each_ref().map(|c| c.load(Relaxed));
+    let shrink = crate::resource::SHRINK.each_ref().map(|c| c.load(Relaxed));
+    Bindless {
+        age_ms: (at != 0).then(|| now.saturating_sub(at)),
+        evicting: evicting != 0,
+        idle,
+        drawn,
+        pinned,
+        cold,
+        cold_bytes,
+        shrink_on: crate::resource::sampled_shrink(),
+        small_now: crate::resource::shrunk_now() as u64,
+        shrunk: shrink[0],
+        shrunk_bytes: shrink[1],
+        grown: [shrink[2], shrink[3], shrink[4]],
+    }
+}
+
 /// The census line, if it is on and ten seconds have passed since the last; called with the
 /// host's five-second lines.
 #[cfg(windows)]
@@ -519,6 +608,7 @@ pub(crate) fn tick() {
     tracing::info!("{}", line(&parts, budget, used, shared_used, &largest(all, 20)));
     tracing::info!("{}", waste_line(&windows));
     tracing::info!("{}", buffer_line(&buffers));
+    tracing::info!("{}", bindless_line(&bindless(now)));
     // Host texture copies over shared title memory: a walk of every title texture, so once a
     // minute (every sixth line), on a thread of its own.
     static LINES: AtomicU64 = AtomicU64::new(0);
@@ -704,5 +794,48 @@ mod tests {
         if std::env::var_os("VICTORY_VRAM_CENSUS").is_none() {
             assert!(!on());
         }
+    }
+
+    #[test]
+    fn the_bindless_line_says_what_slot_eviction_saw_and_what_was_shrunk() {
+        // No look yet, the switch off: only that.
+        let none = bindless_line(&Bindless::default());
+        assert_eq!(
+            none,
+            "VRAM census, bindless textures (MB): slot eviction has not looked yet (it looks only while the card is over its line)"
+        );
+        // The smoke run's gameplay look (median), with a cold part.
+        let mut b = Bindless {
+            age_ms: Some(4_600),
+            evicting: true,
+            idle: 35_430,
+            drawn: 2_100,
+            pinned: 32_814,
+            cold: 20_000,
+            cold_bytes: 1_500 * MIB + MIB / 2,
+            ..Bindless::default()
+        };
+        let off = bindless_line(&b);
+        assert_eq!(
+            off,
+            "VRAM census, bindless textures (MB): slot eviction's last look 4 s ago (evicting): 35430 idle-looking texture copies, \
+             2100 kept as a table showed them, 32814 shown by a slot it may not take; of those, 20000 marked by no shader within \
+             the idle time: 1501 MB"
+        );
+        // On: the shrink's counts follow.
+        b.shrink_on = true;
+        b.small_now = 900;
+        b.shrunk = 1_000;
+        b.shrunk_bytes = 700 * MIB;
+        b.grown = [80, 15, 5];
+        let on = bindless_line(&b);
+        assert!(on.starts_with(&off));
+        assert!(on.ends_with(
+            "; made small for that (VICTORY_SAMPLED_SHRINK=1): 900 now; since the start 1000 from 700 MB of copies, \
+             grown again 80 on a shader's mark, 15 on a look, 5 with the switch off"
+        ));
+        // Turned off live with textures shrunk before: still said, with =0.
+        b.shrink_on = false;
+        assert!(bindless_line(&b).contains("(VICTORY_SAMPLED_SHRINK=0): 900 now"));
     }
 }

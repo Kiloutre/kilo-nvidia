@@ -2159,14 +2159,22 @@ pub(crate) struct EvictionSlot {
 /// the marks. With `VICTORY_SAMPLED_EVICT=1` it does, for those whose
 /// other slots are all a draw's to make again: their slots picked by index
 /// come with the others, flagged as indexed, and are queued again
-/// once a shader reads them (`crate::sampled::evicted`).
+/// once a shader reads them (`crate::sampled::evicted`). The fifth, with
+/// `VICTORY_SAMPLED_SHRINK=1` only (else empty): of the fourth, those
+/// `VICTORY_SAMPLED_EVICT=1` would take (every other slot of theirs a
+/// draw's to make again), by title texture, with the indices of their slots
+/// picked by index: `crate::resource::shrink_cold` makes them small instead
+/// of null, and a shader's mark of one of those indices grows them again;
+/// and the title textures of `raws` a shader marked or a table showed since
+/// `cutoff` (known so, not merely not known cold), for those made small so
+/// to grow again.
 #[cfg(windows)]
 #[allow(clippy::type_complexity)]
 pub(crate) fn evictable_slots(
     raws: &std::collections::HashMap<usize, usize>,
     frame: u64,
     cutoff: u64,
-) -> (std::collections::HashMap<usize, Vec<EvictionSlot>>, u64, u64, Vec<usize>) {
+) -> (std::collections::HashMap<usize, Vec<EvictionSlot>>, u64, u64, Vec<usize>, (Vec<(usize, Vec<u32>)>, Vec<usize>)) {
     let set: std::collections::HashSet<usize> = raws.keys().copied().collect();
     let mut by_texture: std::collections::HashMap<usize, Vec<EvictionSlot>> = std::collections::HashMap::new();
     let mut blocked = std::collections::HashSet::new();
@@ -2174,6 +2182,9 @@ pub(crate) fn evictable_slots(
     let mut other = std::collections::HashSet::new();
     let mut seen = std::collections::HashSet::new();
     let mut sampled = std::collections::HashSet::new();
+    // Marked since `cutoff` for certain (`VICTORY_SAMPLED_SHRINK=1` only).
+    let shrink = crate::resource::sampled_shrink();
+    let mut marked = std::collections::HashSet::new();
     {
         // (The heaps stay while the lock is held: `mirror`.)
         let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
@@ -2186,8 +2197,12 @@ pub(crate) fn evictable_slots(
                 if lately {
                     seen.insert(raw);
                 }
-                if crate::sampled::sampled_since(index, cutoff).unwrap_or(true) {
+                let since = crate::sampled::sampled_since(index, cutoff);
+                if since.unwrap_or(true) {
                     sampled.insert(raw);
+                }
+                if shrink && since == Some(true) {
+                    marked.insert(raw);
                 }
                 if ok || indexed {
                     by_texture.entry(raw).or_default().push(EvictionSlot { heap: at, heap_id: host.id(), index, indexed, key });
@@ -2207,6 +2222,26 @@ pub(crate) fn evictable_slots(
         .filter(|raw| !sampled.contains(raw) && !seen.contains(raw))
         .filter_map(|raw| raws.get(raw).copied())
         .collect();
+    let shrinkable: Vec<(usize, Vec<u32>)> = if shrink {
+        blocked
+            .iter()
+            .filter(|raw| !other.contains(raw) && !sampled.contains(raw) && !seen.contains(raw))
+            .filter_map(|raw| {
+                let mut indices: Vec<u32> =
+                    by_texture.get(raw)?.iter().filter(|slot| slot.indexed).map(|slot| slot.index).collect();
+                indices.sort_unstable();
+                indices.dedup();
+                Some((*raws.get(raw)?, indices)).filter(|(_, indices)| !indices.is_empty())
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let warm: Vec<usize> = if shrink {
+        marked.iter().chain(seen.iter()).filter_map(|raw| raws.get(raw).copied()).collect()
+    } else {
+        Vec::new()
+    };
     let trusted = crate::sampled::evict_on();
     by_texture.retain(|raw, _| {
         !seen.contains(raw) && (!blocked.contains(raw) || trusted && !other.contains(raw) && !sampled.contains(raw))
@@ -2216,6 +2251,7 @@ pub(crate) fn evictable_slots(
         kept,
         blocked.len() as u64,
         cold,
+        (shrinkable, warm),
     )
 }
 
