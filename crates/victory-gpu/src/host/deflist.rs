@@ -311,7 +311,10 @@ impl<B: Buffer> Kept<B> {
 
     #[cold]
     fn outgrow(&mut self, spares: &Mutex<Spares<B>>, policy: &Policy) {
-        if self.now.bytes() * 2 <= policy.small {
+        // Room to grow within `small`; or already past it, grown by a splice
+        // or an extend: set aside, it would be the list's own over the
+        // reset. It grows as it is, and goes to the pool at the reset.
+        if self.now.bytes() * 2 <= policy.small || self.now.bytes() > policy.small {
             return;
         }
         let taken = {
@@ -531,6 +534,25 @@ mod tests {
         // The next heavy recording takes it.
         record(&mut kept, &spares, &policy, 5_000);
         assert_eq!(spares.lock().unwrap().counts().taken, 1);
+    }
+
+    #[test]
+    fn a_buffer_grown_without_the_pool_is_not_kept_when_pushes_follow() {
+        // A splice grows the list's own buffer past `small` (to exactly its
+        // length, so it is full), then the recording goes on. The buffer
+        // must not become the list's own, kept over the reset.
+        let spares = Mutex::new(Spares::new());
+        let policy = steps_policy();
+        let mut kept = Kept::<Steps>::default();
+        kept.now.extend((0..5_000).map(|i| [i; 7]));
+        assert!(kept.now.full());
+        record(&mut kept, &spares, &policy, 100);
+        assert_eq!(kept.now.len(), 5_100);
+        assert!(kept.now[..5_000].iter().enumerate().all(|(i, s)| s[0] == i as u64));
+        kept.reset(&spares, &policy);
+        assert!(kept.bytes() <= policy.small, "kept {} over the reset", kept.bytes());
+        let c = spares.lock().unwrap().counts();
+        assert_eq!((c.pooled, c.given), (1, 1), "{c:?}");
     }
 
     #[test]
