@@ -21081,11 +21081,11 @@ mod refresh_tests {
     /// levels 0, 1 and 2, with a title thread writing growing 8-byte numbers
     /// into the copies' title memory (write-watched, and a view the guards
     /// guard) all along. The steps: refreshes of 48 copies; title copies into
-    /// a quarter of them with their refreshes behind; and at the end of the
-    /// steps, refreshes of four 1 MiB copies each followed by a shader write
-    /// into all of it, which the test fills with a new number before the
-    /// submission (so only a refresh before the shader write leaves the copy
-    /// holding it). Checked right after the last refreshes, before anything
+    /// memory no copy holds; refreshes of four 1 MiB copies each followed by
+    /// a shader write into all of it, which the test fills with a new number
+    /// before the submission; and title copies into a quarter of the 48 with
+    /// their refreshes behind. (Only a refresh before the shader write
+    /// leaves a 1 MiB copy holding its new number.) Checked right after the last refreshes, before anything
     /// else waits: every word of every copy holds at least what title memory
     /// held when the submission began, the copied ranges exactly the bytes
     /// copied, the shader-written ranges what the test filled them with; and
@@ -21093,14 +21093,14 @@ mod refresh_tests {
     /// Half the rounds ask as a submission does (`ask_once`), half not.
     #[test]
     fn refresh_async_keeps_copies_exact_under_racing_writes() {
-        use super::{JOIN_LAST, Step};
+        use super::{JOIN_LAST, JOIN_WHY, REFRESH_ASYNC, Step};
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
         const COPIES: usize = 48;
         const EACH: usize = 2 * PAGE;
         const WRITTEN: usize = 4;
         const BIG: usize = 16 * PAGE;
         const COPIED: usize = 4096;
-        const ROUNDS: usize = 18;
+        const ROUNDS: usize = 24;
         let Some(host) = super::host() else {
             eprintln!("no D3D12 device: skipped");
             return;
@@ -21112,6 +21112,7 @@ mod refresh_tests {
         let views = title(COPIES / 2 * EACH, true);
         let big = title(WRITTEN * BIG, false);
         let source = memory(COPIES * COPIED) as usize;
+        let elsewhere = memory(4 * COPIED) as usize;
         let start_of = |i: usize| if i < COPIES / 2 { watched + i * EACH } else { views + (i - COPIES / 2) * EACH };
         let copies: Vec<(Arc<Shadow>, usize, *mut u8)> = (0..COPIES)
             .map(|i| {
@@ -21184,14 +21185,20 @@ mod refresh_tests {
                     deferred.copies.push(Step::Refresh(s.clone(), *start, EACH));
                     deferred.copies.push(Step::Refresh(s.clone(), start + from, EACH - from));
                 }
-                for &i in &targets {
-                    let dst = start_of(i) + PAGE;
-                    deferred.copies.push(Step::Copy(dst, source + i * COPIED, COPIED));
-                    deferred.copies.push(Step::Refresh(copies[i].0.clone(), start_of(i), EACH));
+                // Title copies into memory no copy holds: at level 2 (the
+                // asking standing) they do not wait, and the shader writes
+                // below are where the wait comes.
+                for k in 0..4 {
+                    deferred.copies.push(Step::Copy(elsewhere + k * COPIED, source + k * COPIED, COPIED));
                 }
                 for (s, start, _) in &shaded {
                     deferred.copies.push(Step::Refresh(s.clone(), *start, BIG));
                     deferred.copies.push(Step::GpuWrite(s.clone(), *start, BIG));
+                }
+                for &i in &targets {
+                    let dst = start_of(i) + PAGE;
+                    deferred.copies.push(Step::Copy(dst, source + i * COPIED, COPIED));
+                    deferred.copies.push(Step::Refresh(copies[i].0.clone(), start_of(i), EACH));
                 }
             }
             // What title memory holds as the submission begins.
@@ -21263,7 +21270,11 @@ mod refresh_tests {
             }
             batch.give_back();
         }
+        let n: Vec<u64> = REFRESH_ASYNC.iter().map(|n| n.load(Relaxed)).collect();
+        let whys: Vec<String> = JOIN_WHY.iter().enumerate().map(|(i, why)| format!("{why} {}", n[6 + i])).collect();
+        println!("[async oracle] handed over {}, waited at: {}", n[0], whys.join(", "));
         assert!(caught.is_empty(), "{} wrong copies, first: {}", caught.len(), caught.iter().take(8).cloned().collect::<Vec<_>>().join("; "));
+        assert!(n[0] > 0, "nothing was handed to the kept threads");
     }
 
     /// `VICTORY_REFRESH_ASYNC` native replay: the submitting thread's time
@@ -21286,7 +21297,7 @@ mod refresh_tests {
     #[ignore = "benchmark; run in its own process"]
     fn refresh_async_bench() {
         use super::{JOIN_LAST, REFRESH_ASYNC, SPLIT, Step};
-        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
         use std::time::{Duration, Instant};
         let env = |name: &str, default: usize| std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default);
         let Some(host) = super::host() else {
