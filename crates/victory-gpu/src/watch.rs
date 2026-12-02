@@ -2791,6 +2791,51 @@ fn reserved_placeholder_any(first: usize, last: usize) -> bool {
     held.range(start..end).next().is_some()
 }
 
+/// For the line that names a copy of memory not write-watched: what the
+/// kernel, Windows and the notes say of `[start, end)` now. Nothing is reset.
+pub(crate) fn why_unwatched(start: usize, end: usize) -> String {
+    use windows_sys::Win32::System::Memory::{GetWriteWatch, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let kernel = |a: usize, b: usize| {
+        let mut room = vec![0usize; (b - a) * (PAGE / KERNEL_PAGE)];
+        let (mut count, mut granularity) = (room.len(), 0);
+        // SAFETY: the answer buffer holds `count` entries; no reset flag.
+        let failed =
+            unsafe { GetWriteWatch(0, (a * PAGE) as *const _, (b - a) * PAGE, room.as_mut_ptr().cast(), &mut count, &mut granularity) };
+        if failed == 0 { "watched" } else { "refused" }
+    };
+    // (The answer takes 8 bytes a 4 KiB page.)
+    let whole = if (last - first) * PAGE <= 64 << 20 { kernel(first, last) } else { "not asked (over 64 MiB)" };
+    let query = |at: usize| {
+        // SAFETY: plain data the query fills in.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        if unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) } == 0 {
+            return "unknown".to_owned();
+        }
+        format!(
+            "allocation {:#x}, region {:#x}+{:#x}, kind {:#x}, state {:#x}, protect {:#x} (allocated {:#x})",
+            info.AllocationBase as usize,
+            info.BaseAddress as usize,
+            info.RegionSize,
+            info.Type,
+            info.State,
+            info.Protect,
+            info.AllocationProtect
+        )
+    };
+    format!(
+        "the kernel now, of all its 64 KiB pages: {whole}, the first: {}, the last: {}; noted: read-only by us {}, in our books as views {:?},          a placeholder {} (any of these: the kernel was not asked); first byte: {}; last byte: {}",
+        kernel(first, first + 1),
+        kernel(last - 1, last),
+        PROTECTED.any(first, last),
+        crate::inplace::cover(first * PAGE, (last - first) * PAGE),
+        reserved_placeholder_any(first, last),
+        query(start),
+        query(end - 1)
+    )
+}
+
 /// Whether `[first, last)` (in 64 KiB pages) is known not to be Windows
 /// write-watched memory (already guarded, mapped view memory, or reserved
 /// placeholder), so `GetWriteWatch` would always refuse it.

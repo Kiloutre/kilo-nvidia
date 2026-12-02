@@ -81,6 +81,12 @@ pub(crate) struct Shadow {
     memo: Box<[(AtomicUsize, AtomicUsize, AtomicU64)]>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
+    /// Of a copy of memory that is not, with `VICTORY_UNWATCHED_RETRY=1`: the
+    /// frame from which it is asked again (0: not set yet), how often it was,
+    /// and whether it was said ([`Shadow::say_not_watched`]).
+    ask_due: AtomicU64,
+    ask_tries: std::sync::atomic::AtomicU32,
+    said_unwatched: std::sync::atomic::AtomicBool,
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
     pending: Mutex<Vec<(usize, usize)>>,
@@ -8205,6 +8211,9 @@ impl Shadow {
                 .map(|_| (AtomicUsize::new(0), AtomicUsize::new(0), AtomicU64::new(0)))
                 .collect(),
             watched: AtomicU8::new(0),
+            ask_due: AtomicU64::new(0),
+            ask_tries: Default::default(),
+            said_unwatched: Default::default(),
             pending: Mutex::default(),
             has_pending: std::sync::atomic::AtomicBool::new(false),
             flights: Mutex::default(),
@@ -9568,8 +9577,17 @@ impl Shadow {
                 return copied;
             }
             self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+            self.say_not_watched(from, to, prev);
             #[cfg(feature = "diagnostics")]
             say_not_watched(from, to);
+        }
+        let retry = unwatched_retry();
+        if prev == NOT_WATCHED
+            && retry
+            && self.may_ask_again(crate::frame::current())
+            && let Some(copied) = self.ask_again(from, to)
+        {
+            return copied;
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
@@ -9577,8 +9595,10 @@ impl Shadow {
         let started = std::time::Instant::now();
         {
             // Without a mirror, under the lock [`Shadow::mirror_now`] takes (`copy_stale`
-            // holds it for its copies).
-            let _lock = self.mirrorless().then(|| self.copy_lock.lock().unwrap_or_else(|e| e.into_inner()));
+            // holds it for its copies). With the memory asked again ([`Shadow::ask_again`])
+            // under it too: bytes read before a write must not land over those a refresh
+            // that found it watched copied after the write.
+            let _lock = (retry || self.mirrorless()).then(|| self.copy_lock.lock().unwrap_or_else(|e| e.into_inner()));
             self.copy(from, to);
         }
         #[cfg(feature = "diagnostics")]
@@ -9586,6 +9606,118 @@ impl Shadow {
         to - from
     }
 
+}
+
+/// Whether memory a copy found not write-watched is asked again at a later
+/// refresh (`VICTORY_UNWATCHED_RETRY=1`, live; off by default: the copy is
+/// taken whole at every refresh for good, as before).
+fn unwatched_retry() -> bool {
+    crate::asked_for!("VICTORY_UNWATCHED_RETRY")
+}
+
+/// At most this many lines of copies found not watched a second, and in all.
+const UNWATCHED_SAID_A_SECOND: u64 = 4;
+const UNWATCHED_SAID: u64 = 64;
+
+/// Whether another line about a copy not watched may be said (the bounds above).
+fn unwatched_may_say() -> bool {
+    // The second since the first line, times 256, plus the lines said in it.
+    static SECOND: AtomicU64 = AtomicU64::new(0);
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    static BEGAN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let now = BEGAN.get_or_init(std::time::Instant::now).elapsed().as_secs() + 1;
+    let taken = SECOND.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| match (v >> 8 == now, v & 255) {
+        (false, _) => Some(now << 8 | 1),
+        (true, n) if n < UNWATCHED_SAID_A_SECOND => Some(v + 1),
+        _ => None,
+    });
+    taken.is_ok() && SAID.fetch_add(1, Ordering::Relaxed) < UNWATCHED_SAID
+}
+
+impl Shadow {
+    /// Says, once for each copy, that its title memory was found not
+    /// write-watched in `[from, to)` (`was`: what `watched` said before), and
+    /// what the kernel, Windows and the guards say of the memory now.
+    fn say_not_watched(&self, from: usize, to: usize, was: u8) {
+        if self.said_unwatched.swap(true, Ordering::Relaxed) || !unwatched_may_say() {
+            return;
+        }
+        tracing::info!(
+            start = format_args!("{:#x}", self.start),
+            len = self.len,
+            range = format_args!("{from:#x}+{:#x}", to - from),
+            was,
+            window = self.window,
+            card = self.card.is_some(),
+            mirrorless = self.mirrorless(),
+            frame = crate::frame::current(),
+            "a copy's title memory is not write-watched: copied whole at every refresh; {}",
+            crate::watch::why_unwatched(from, to)
+        );
+    }
+
+    /// Whether this copy of memory not watched is asked again at this refresh
+    /// (and notes that it was): one copy a frame, this one 64 frames after the
+    /// first refresh that could, and then after ever longer, up to 4096. A
+    /// refusal the thread keeps ([`crate::watch::writes`]) stands 64 frames.
+    fn may_ask_again(&self, frame: u64) -> bool {
+        const FIRST: u64 = 64;
+        static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+        let due = self.ask_due.load(Ordering::Relaxed);
+        if due == 0 {
+            self.ask_due.store(frame + FIRST, Ordering::Relaxed);
+            return false;
+        }
+        if frame < due || LAST.swap(frame, Ordering::Relaxed) == frame {
+            return false;
+        }
+        let tries = self.ask_tries.fetch_add(1, Ordering::Relaxed) + 1;
+        self.ask_due.store(frame + (FIRST << tries.min(6)), Ordering::Relaxed);
+        true
+    }
+
+    /// [`Shadow::update_free`] of `[from, to)` of memory found not watched,
+    /// asked again. The bytes copied if it is watched now; `None` (and
+    /// nothing done) if it still is not.
+    ///
+    /// All that was noted of the copy as taken is forgotten first: what was
+    /// not asked about since says nothing, so this refresh copies its whole
+    /// range, after the asking, as a first one does.
+    fn ask_again(&self, from: usize, to: usize) -> Option<usize> {
+        let answer = crate::watch::writes(from, to, true);
+        let tries = self.ask_tries.load(Ordering::Relaxed);
+        if (answer.is_some() || tries == 1) && unwatched_may_say() {
+            tracing::info!(
+                start = format_args!("{:#x}", self.start),
+                range = format_args!("{from:#x}+{:#x}", to - from),
+                watched_now = answer.is_some(),
+                tries,
+                frame = crate::frame::current(),
+                "a copy's title memory was asked again (VICTORY_UNWATCHED_RETRY=1)"
+            );
+        }
+        let (now, written) = answer?;
+        {
+            let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
+            for at in &self.copied {
+                at.store(0, Ordering::Release);
+            }
+            let seq = self.ranged_seq.load(Ordering::Relaxed);
+            self.ranged_seq.store(seq + 1, Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Release);
+            for slot in self.ranged.iter().chain(&self.memo) {
+                slot.0.store(0, Ordering::Relaxed);
+                slot.1.store(0, Ordering::Relaxed);
+                slot.2.store(0, Ordering::Relaxed);
+            }
+            self.ranged_seq.store(seq + 2, Ordering::Release);
+        }
+        let guarded = crate::watch::guarded(from, to);
+        self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Release);
+        let copied = self.copy_stale(from, to, now, &written);
+        self.refresh_check(from, to);
+        Some(copied)
+    }
 }
 
 /// Diagnostics: what Windows says of memory a copy found not write-watched
@@ -15081,6 +15213,148 @@ mod overlapping_tests {
         for_each_overlapping(u64::MAX - 1, 4096, |_| seen += 1);
         assert_eq!(seen, 0);
         assert!(peek_overlapping(u64::MAX - 1, 4096).is_empty());
+    }
+}
+
+/// Memory found not write-watched and asked again (`VICTORY_UNWATCHED_RETRY`).
+#[cfg(test)]
+mod unwatched_tests {
+    use super::{NOT_WATCHED, PAGE, Shadow};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+    const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    /// Title memory at `at` (0: anywhere), write-watched or not.
+    fn title(at: usize, len: usize, watched: bool) -> usize {
+        let kind = MEM_RESERVE | MEM_COMMIT | if watched { MEM_WRITE_WATCH } else { 0 };
+        // SAFETY: a fresh allocation, freed by the tests.
+        unsafe { VirtualAlloc(at as *const _, len, kind, PAGE_READWRITE) as usize }
+    }
+
+    fn free(at: usize) {
+        // SAFETY: an allocation of ours.
+        assert_ne!(unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) }, 0);
+    }
+
+    fn fill(at: usize, len: usize, byte: u8) {
+        // SAFETY: committed pages of ours.
+        unsafe { std::ptr::write_bytes(at as *mut u8, byte, len) };
+    }
+
+    fn bytes(at: usize, len: usize) -> Vec<u8> {
+        // SAFETY: committed pages of ours.
+        unsafe { std::slice::from_raw_parts(at as *const u8, len) }.to_vec()
+    }
+
+    /// Memory that is watched when asked again: the copy is taken whole once,
+    /// then by the pages written; nothing of what was noted before counts
+    /// (the memory behind it may be other memory). Memory that still is not
+    /// watched leaves the copy as it was.
+    #[test]
+    fn a_copy_asked_again_is_watched_and_holds_title_memory() {
+        let _one = crate::watch::one_view_test();
+        const LEN: usize = 4 * PAGE;
+        let t = title(0, LEN, true);
+        assert_ne!(t, 0);
+        fill(t, LEN, 7);
+        let mut room = vec![0u8; LEN];
+        let data = room.as_mut_ptr();
+        let copy = Shadow::unbacked(t as u64, data, LEN as u64, false);
+        let held = || bytes(data as usize, LEN);
+        copy.update(t, LEN);
+        assert!(held() == bytes(t, LEN));
+        // Not watched from here on; the memory goes, and other memory (all
+        // zero, and never written) comes to its address.
+        copy.watched.store(NOT_WATCHED, Ordering::Relaxed);
+        free(t);
+        if title(t, LEN, true) != t {
+            return; // something else took the address
+        }
+        assert_eq!(copy.ask_again(t, LEN), Some(LEN), "taken whole");
+        assert!(!copy.unwatched());
+        assert!(held() == bytes(t, LEN), "the bytes of the memory that was there");
+        assert_eq!(copy.update(t, LEN), 0, "nothing was written since");
+        fill(t + 2 * PAGE + 5, 9, 3);
+        let copied = copy.update(t, LEN);
+        assert!(copied > 0 && copied <= PAGE, "{copied} bytes copied for one page written");
+        assert!(held() == bytes(t, LEN));
+        // Memory that is not watched: as it was.
+        let plain = title(0, LEN, false);
+        assert_ne!(plain, 0);
+        fill(plain, LEN, 5);
+        let mut room = vec![0u8; LEN];
+        let data = room.as_mut_ptr();
+        let copy = Shadow::unbacked(plain as u64, data, LEN as u64, false);
+        assert_eq!(copy.update(plain, LEN), LEN);
+        assert!(copy.unwatched());
+        assert_eq!(copy.ask_again(plain, LEN), None);
+        assert!(copy.unwatched());
+        assert_eq!(copy.update(plain, LEN), LEN);
+        assert!(bytes(data as usize, LEN) == bytes(plain, LEN));
+        free(plain);
+        free(t);
+    }
+
+    /// Bounds of the asking: not at the first refresh, one copy a frame, and
+    /// ever longer between.
+    #[test]
+    fn a_copy_is_asked_again_rarely() {
+        let mut room = vec![0u8; PAGE];
+        let copy = Shadow::unbacked(1 << 40, room.as_mut_ptr(), PAGE as u64, false);
+        let other = Shadow::unbacked((1 << 40) + PAGE as u64, room.as_mut_ptr(), PAGE as u64, false);
+        let base = 1u64 << 50;
+        assert!(!copy.may_ask_again(base) && !other.may_ask_again(base));
+        let asked: Vec<u64> = (base..base + 20_000).filter(|&f| copy.may_ask_again(f)).collect();
+        assert_eq!(asked[0], base + 64);
+        assert!(asked.windows(2).all(|w| w[1] - w[0] >= 64 && w[1] - w[0] <= 4096 + 1), "{asked:?}");
+        assert!(asked.len() < 12, "{asked:?}");
+        // One copy a frame.
+        let f = base + 100_000;
+        assert!(copy.may_ask_again(f) ^ other.may_ask_again(f));
+    }
+
+    /// A refresh that still copies the memory whole, on another thread, beside
+    /// the one that finds it watched, while the title writes: every write is
+    /// in the copy after the next refresh.
+    #[test]
+    fn a_whole_copy_beside_the_asking_loses_no_write() {
+        let _one = crate::watch::one_view_test();
+        crate::live::menu_set("VICTORY_UNWATCHED_RETRY", "1");
+        const LEN: usize = 64 * PAGE;
+        let t = title(0, LEN, true);
+        assert_ne!(t, 0);
+        let mut room = vec![0u8; LEN];
+        let data = room.as_mut_ptr();
+        let copy = Shadow::unbacked(t as u64, data, LEN as u64, false);
+        for round in 0..200u32 {
+            copy.watched.store(NOT_WATCHED, Ordering::Relaxed);
+            let go = std::sync::Barrier::new(3);
+            let stop = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    go.wait();
+                    let mut at = round as usize;
+                    while !stop.load(Ordering::Relaxed) {
+                        at = (at * 7 + 13) % (LEN / 64);
+                        // SAFETY: committed pages of ours; the title writes as it likes.
+                        unsafe { ((t + at * 64) as *mut u8).write_volatile((round as usize + at) as u8) };
+                    }
+                });
+                s.spawn(|| {
+                    go.wait();
+                    copy.update(t, LEN);
+                });
+                go.wait();
+                assert!(copy.ask_again(t, LEN).is_some());
+                stop.store(true, Ordering::Relaxed);
+            });
+            copy.update(t, LEN);
+            assert!(bytes(data as usize, LEN) == bytes(t, LEN), "round {round}");
+        }
+        crate::live::menu_set("VICTORY_UNWATCHED_RETRY", "");
+        free(t);
     }
 }
 
