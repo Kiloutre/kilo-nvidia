@@ -15297,6 +15297,55 @@ mod unwatched_tests {
         free(t);
     }
 
+    /// The same of a copy in the card's memory with no CPU mirror, whose sends
+    /// read title memory ([`Shadow::card_read`]): asked again, all of it goes
+    /// up once, then only the pages written.
+    #[test]
+    fn a_copy_with_no_mirror_asked_again_sends_what_was_written() {
+        let _one = crate::watch::one_view_test();
+        const LEN: usize = 4 * PAGE;
+        // What is dirty goes up to `card`: the bytes sent.
+        fn send(copy: &Shadow, card: &mut [u8]) -> usize {
+            let mut bytes = 0;
+            for (a, b) in copy.take_dirty() {
+                // SAFETY: `card` has the copy's length.
+                unsafe { copy.card_read(a, card.as_mut_ptr().add(a), b - a) };
+                bytes += b - a;
+            }
+            bytes
+        }
+        let t = title(0, LEN, true);
+        assert_ne!(t, 0);
+        fill(t, LEN, 7);
+        let copy = Shadow::unbacked_lazy(t as u64, LEN as u64);
+        let mut card = vec![0u8; LEN];
+        copy.update(t, LEN);
+        assert_eq!(send(&copy, &mut card), LEN);
+        assert!(card == bytes(t, LEN));
+        // Not watched: all of it at every refresh, written or not.
+        copy.watched.store(NOT_WATCHED, Ordering::Relaxed);
+        copy.update(t, LEN);
+        assert_eq!(send(&copy, &mut card), LEN);
+        // Other memory, all zero and never written, comes to its address.
+        free(t);
+        if title(t, LEN, true) != t {
+            return; // something else took the address
+        }
+        assert_eq!(copy.ask_again(t, LEN), Some(LEN), "taken whole");
+        assert!(!copy.unwatched());
+        assert_eq!(send(&copy, &mut card), LEN);
+        assert!(card == bytes(t, LEN), "the bytes of the memory that was there");
+        assert_eq!(copy.update(t, LEN), 0, "nothing was written since");
+        assert_eq!(send(&copy, &mut card), 0);
+        fill(t + 2 * PAGE + 5, 9, 3);
+        copy.update(t, LEN);
+        let sent = send(&copy, &mut card);
+        assert!(sent > 0 && sent <= PAGE, "{sent} bytes sent for one page written");
+        assert!(card == bytes(t, LEN));
+        assert!(copy.mirrorless(), "no mirror was made");
+        free(t);
+    }
+
     /// Bounds of the asking: not at the first refresh, one copy a frame, and
     /// ever longer between.
     #[test]
