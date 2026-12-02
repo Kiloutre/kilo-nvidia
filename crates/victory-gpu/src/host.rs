@@ -4675,18 +4675,56 @@ struct CardRange {
 }
 
 impl CardPlan {
-    /// [`lazy`] is told which of its pieces the compare found written.
+    /// The pieces (copy, piece) any compare of this plan found differing,
+    /// sorted. A piece in two declared ranges of a copy, apart, is compared
+    /// twice in one pass; a compare that stores the hash it finds (mode 2:
+    /// flown and [`lazy`] ranges) may make the other find it unchanged, in
+    /// either order. What a piece's compares found is what any of them found,
+    /// as both landings take it ([`card_back_pieces`], the relay's).
+    fn flagged_any(&self, differs: &[u32]) -> Vec<(usize, u32)> {
+        let mut out = Vec::new();
+        for r in self.ranges.iter().filter(|r| r.compared) {
+            let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
+            for p in 0..r.span.pieces {
+                if differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)) {
+                    out.push((copy, r.span.first + p));
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// [`lazy`] is told which of its pieces the compare found written: a
+    /// piece by what any of its compares found ([`Self::flagged_any`]), and
+    /// once per plan however many ranges hold it (else a piece in two ranges
+    /// would cool twice as fast, or be found and cooled at once).
     fn lazy_found(&self, differs: &[u32]) {
+        if !self.ranges.iter().any(|r| r.lazy && r.compared) {
+            return;
+        }
+        let flagged = self.flagged_any(differs);
+        let mut told: std::collections::HashSet<(usize, u32)> = std::collections::HashSet::new();
         for r in self.ranges.iter().filter(|r| r.lazy && r.compared) {
-            lazy::found(&r.shadow, &r.span, |p| differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)));
+            let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
+            lazy::found(&r.shadow, &r.span, |p| {
+                let key = (copy, r.span.first + p);
+                told.insert(key).then(|| flagged.binary_search(&key).is_ok())
+            });
         }
     }
 
     /// `crate::picked` is told where what it looked at changed, by the
-    /// compare's results.
+    /// compare's results (any of a piece's compares: [`Self::flagged_any`]).
     fn picked_found(&self, differs: &[u32]) {
+        if !self.ranges.iter().any(|r| r.picked) {
+            return;
+        }
+        let flagged = self.flagged_any(differs);
         for r in self.ranges.iter().filter(|r| r.picked) {
-            let changed = (0..r.span.pieces).find(|p| differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)));
+            let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
+            let changed = (0..r.span.pieces).find(|p| flagged.binary_search(&(copy, r.span.first + p)).is_ok());
             if let Some(p) = changed {
                 crate::picked::found(&r.shadow, r.shadow.card_piece(&r.span, p).0);
             }
@@ -4700,10 +4738,12 @@ impl CardPlan {
             return;
         }
         static WARNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let flagged = self.flagged_any(differs);
         for r in self.ranges.iter().filter(|r| !r.picked && r.compared) {
             let (base, shadow_len) = r.shadow.span();
+            let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
             for p in 0..r.span.pieces {
-                if !differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)) {
+                if flagged.binary_search(&(copy, r.span.first + p)).is_err() {
                     continue;
                 }
                 let (lo, hi) = r.shadow.card_piece(&r.span, p);

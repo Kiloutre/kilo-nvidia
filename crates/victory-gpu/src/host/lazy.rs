@@ -260,8 +260,10 @@ pub(super) fn sweep(shadow: &Shadow) -> Vec<CardSpan> {
     runs_of(shadow, &pieces)
 }
 
-/// A compared piece of the copy was found written (`flagged`) or not.
-pub(super) fn found(shadow: &Shadow, span: &CardSpan, flagged: impl Fn(u32) -> bool) {
+/// A compared piece of the copy was found written or not.
+/// `flagged(i)`: whether piece `i` of `span` was found written, or `None` to
+/// leave it as it is (already told in this plan, by another range).
+pub(super) fn found(shadow: &Shadow, span: &CardSpan, mut flagged: impl FnMut(u32) -> Option<bool>) {
     let life = hot_life();
     let mut hits = 0;
     with(shadow, |state| {
@@ -270,11 +272,13 @@ pub(super) fn found(shadow: &Shadow, span: &CardSpan, flagged: impl Fn(u32) -> b
             let Some(hot) = state.hot.get_mut(p) else {
                 continue;
             };
-            if flagged(i) {
-                *hot = life;
-                hits += 1;
-            } else {
-                *hot = hot.saturating_sub(1);
+            match flagged(i) {
+                Some(true) => {
+                    *hot = life;
+                    hits += 1;
+                }
+                Some(false) => *hot = hot.saturating_sub(1),
+                None => {}
             }
         }
     });
