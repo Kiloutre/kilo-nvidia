@@ -2672,6 +2672,13 @@ fn published(start: usize, end: usize) -> bool {
     published_after_tell(start, end)
 }
 
+/// Whether `[start, end)` is answered from its bits alone, as
+/// [`nothing_new_single`] takes it: [`published`] or [`own`]ed. For the
+/// count of refreshes by kind.
+pub(crate) fn known_clean(start: usize, end: usize) -> bool {
+    published(start, end) || owned(start / PAGE, end.div_ceil(PAGE))
+}
+
 #[inline]
 fn published_after_tell(start: usize, end: usize) -> bool {
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));

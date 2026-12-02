@@ -8754,6 +8754,38 @@ impl Shadow {
         same
     }
 
+    /// What kind of refresh one of `[address, address + len)` is, for the
+    /// frame line of refreshes by kind (`host::REFRESH_KINDS`), read before
+    /// it: 0 placed or empty, 1 watched by the kernel, 2 guarded with shaders
+    /// writing beside it, 3 guarded with a block not published (or put in
+    /// beside the guards), 4 guarded and published, 5 not watched (or not
+    /// asked about yet).
+    pub(crate) fn refresh_kind(&self, address: usize, len: usize) -> usize {
+        if self.place.is_some() {
+            return 0;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return 0;
+        }
+        match self.watched.load(Ordering::Relaxed) {
+            1 => 1,
+            GUARDED => {
+                if self.has_pending.load(Ordering::Acquire)
+                    && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
+                {
+                    2
+                } else if crate::watch::known_clean(from, to) {
+                    4
+                } else {
+                    3
+                }
+            }
+            _ => 5,
+        }
+    }
+
     /// What [`Shadow::nothing_new`] of `[from, to)` reads under this copy's
     /// locks: the answer, or the range cut to the buffer with its pages'
     /// notes from `copied`, for [`nothing_new_all`] to answer

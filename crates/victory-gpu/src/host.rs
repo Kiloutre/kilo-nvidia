@@ -14022,6 +14022,7 @@ fn submit_split_line(frames: f64) {
         ms[15],
     );
     refresh_async_line(frames);
+    refresh_kinds_line(frames);
     let g = crate::watch::guard_parts();
     if g[0] > 0 {
         tracing::info!(
@@ -14322,6 +14323,54 @@ const JOIN_LAST: usize = 6;
 const JOIN_END: usize = 7;
 
 /// [`REFRESH_ASYNC`] for the frame-rate line.
+/// Since the last frame line, in every build, of the refreshes of copies
+/// ([`Batch::update`], on any thread) by [`crate::shadow::Shadow::refresh_kind`]:
+/// for each of the 6 kinds, 0 refreshes, 1 bytes copied, 2 refreshes that
+/// copied nothing, 3 nanoseconds those took. It says where the bytes a
+/// frame refreshes come from, and how much time refreshes that find
+/// nothing spend after the lock-free answer said "ask".
+static REFRESH_KINDS: [std::sync::atomic::AtomicU64; 24] = [const { std::sync::atomic::AtomicU64::new(0) }; 24];
+
+/// Counts a refresh of `kind` that copied `copied` bytes in `ns`
+/// nanoseconds in [`REFRESH_KINDS`]; returns `ns`.
+fn refresh_counted(kind: usize, copied: usize, ns: u64) -> u64 {
+    let k = &REFRESH_KINDS[kind * 4..kind * 4 + 4];
+    k[0].fetch_add(1, Ordering::Relaxed);
+    k[1].fetch_add(copied as u64, Ordering::Relaxed);
+    if copied == 0 {
+        k[2].fetch_add(1, Ordering::Relaxed);
+        k[3].fetch_add(ns, Ordering::Relaxed);
+    }
+    ns
+}
+
+/// The frame line of [`REFRESH_KINDS`].
+fn refresh_kinds_line(frames: f64) {
+    let k: [u64; 24] = std::array::from_fn(|i| REFRESH_KINDS[i].swap(0, Ordering::Relaxed));
+    if k.chunks(4).all(|c| c[0] == 0) {
+        return;
+    }
+    let part = |i: usize| {
+        let c = &k[i * 4..i * 4 + 4];
+        format!(
+            "{:.0} ({:.1} MB; {:.0} copied nothing, {:.2} ms)",
+            c[0] as f64 / frames,
+            c[1] as f64 / 1e6 / frames,
+            c[2] as f64 / frames,
+            c[3] as f64 / 1e6 / frames
+        )
+    };
+    tracing::info!(
+        "refreshes of copies by kind per frame: watched by the kernel {}; guarded, shaders writing beside {}; guarded,          a block unpublished {}; guarded, published {}; not watched (or not asked yet) {}; placed or empty {}",
+        part(1),
+        part(2),
+        part(3),
+        part(4),
+        part(5),
+        part(0),
+    );
+}
+
 fn refresh_async_line(frames: f64) {
     let n: Vec<u64> = REFRESH_ASYNC.iter().map(|n| n.swap(0, Ordering::Relaxed)).collect();
     if n[0] == 0 {
@@ -14856,10 +14905,11 @@ impl Batch {
 
     /// Brings `[from, to)` of a copy up to date, timed.
     fn update(shadow: &crate::shadow::Shadow, from: usize, to: usize) {
+        let kind = shadow.refresh_kind(from, to - from);
         let started = std::time::Instant::now();
         let _one = crate::timeline::span("a copy's refresh");
         let copied = shadow.update(from, to - from);
-        let us = started.elapsed().as_micros() as u64;
+        let us = refresh_counted(kind, copied, started.elapsed().as_nanos() as u64) / 1000;
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
@@ -15166,10 +15216,11 @@ impl Batch {
     /// [`Batch::update`] on a kept thread ([`refresh_async`]): its time is
     /// the kept threads', not the submission's preparing.
     fn update_beside(shadow: &crate::shadow::Shadow, from: usize, to: usize) {
+        let kind = shadow.refresh_kind(from, to - from);
         let started = std::time::Instant::now();
         let _one = crate::timeline::span("a copy's refresh");
         let copied = shadow.update(from, to - from);
-        let us = started.elapsed().as_micros() as u64;
+        let us = refresh_counted(kind, copied, started.elapsed().as_nanos() as u64) / 1000;
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);
         REFRESH_ASYNC[4].fetch_add(us, Ordering::Relaxed);
@@ -21350,6 +21401,13 @@ mod refresh_tests {
         if store_beside {
             assert!(beside > 0, "no title store was done beside the guards: {:?}", crate::titlewrite::DONE);
         }
+        // The refreshes by kind (the frame line's counts, taken here).
+        let k: Vec<u64> = crate::host::REFRESH_KINDS.iter().map(|n| n.swap(0, Relaxed)).collect();
+        let kinds = ["placed/empty", "kernel", "guarded+shaders", "guarded unpublished", "guarded published", "not watched"];
+        let split: Vec<String> =
+            kinds.iter().enumerate().map(|(i, name)| format!("{name} {} ({} B, {} nothing)", k[i * 4], k[i * 4 + 1], k[i * 4 + 2])).collect();
+        println!("[async oracle] refreshes by kind: {}", split.join("; "));
+        assert!(k[3 * 4] + k[4 * 4] + k[2 * 4] > 0, "no guarded refresh was counted: {k:?}");
     }
 
     /// `VICTORY_REFRESH_ASYNC` native replay: the submitting thread's time
