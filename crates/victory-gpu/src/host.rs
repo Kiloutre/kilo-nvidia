@@ -21111,6 +21111,19 @@ mod refresh_tests {
     /// Half the rounds ask as a submission does (`ask_once`), half not.
     #[test]
     fn refresh_async_keeps_copies_exact_under_racing_writes() {
+        racing_writes_oracle(false);
+    }
+
+    /// The same, with the racing title thread's faulting stores done beside
+    /// the guards (`VICTORY_STORE_BESIDE=1` for that thread): its writes
+    /// leave the blocks read-only and are told as written
+    /// (`watch::put_beside`) instead of opening them.
+    #[test]
+    fn refresh_async_keeps_copies_exact_under_racing_writes_store_beside() {
+        racing_writes_oracle(true);
+    }
+
+    fn racing_writes_oracle(store_beside: bool) {
         use super::{JOIN_LAST, JOIN_WHY, REFRESH_ASYNC, Step};
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
         const COPIES: usize = 48;
@@ -21163,6 +21176,7 @@ mod refresh_tests {
         let writer = {
             let (stop, version, racy) = (stop.clone(), version.clone(), racy.clone());
             std::thread::spawn(move || {
+                crate::titlewrite::ON_IN_TEST.set(store_beside);
                 let mut random = Random(0x0dd_ba11_c0ffee);
                 while !stop.load(Relaxed) {
                     let at = racy[random.below(racy.len())] + random.below(PAGE / 8) * 8;
@@ -21176,6 +21190,7 @@ mod refresh_tests {
             // SAFETY: memory of the test's, 8-byte aligned.
             unsafe { (at as *const u64).read_volatile() }
         };
+        let beside_before = crate::titlewrite::DONE[3].load(Relaxed);
         let mut caught = Vec::new();
         for round in 0..ROUNDS {
             let level = (round % 3) as u8;
@@ -21328,9 +21343,13 @@ mod refresh_tests {
         }
         let n: Vec<u64> = REFRESH_ASYNC.iter().map(|n| n.load(Relaxed)).collect();
         let whys: Vec<String> = JOIN_WHY.iter().enumerate().map(|(i, why)| format!("{why} {}", n[6 + i])).collect();
-        println!("[async oracle] handed over {}, waited at: {}", n[0], whys.join(", "));
+        let beside = crate::titlewrite::DONE[3].load(Relaxed) - beside_before;
+        println!("[async oracle] store beside {store_beside}: handed over {}, waited at: {}; title stores done beside the guards {beside}", n[0], whys.join(", "));
         assert!(caught.is_empty(), "{} wrong copies, first: {}", caught.len(), caught.iter().take(8).cloned().collect::<Vec<_>>().join("; "));
         assert!(n[0] > 0, "nothing was handed to the kept threads");
+        if store_beside {
+            assert!(beside > 0, "no title store was done beside the guards: {:?}", crate::titlewrite::DONE);
+        }
     }
 
     /// `VICTORY_REFRESH_ASYNC` native replay: the submitting thread's time
