@@ -983,6 +983,67 @@ fn plan_dirty_ranges<'a>(
 
 /// Takes what `dirty` sends up out of the CPU sides; of the copies `skip`
 /// marks (sent already, [`super::bulk`]), nothing.
+/// Whether the take copies its long runs with loads hinted non-temporal and streaming stores
+/// ([`take_copy`]): set once a submission by [`Host::card_before`] from
+/// `VICTORY_CARD_COPY_ASYNC=4` (level 2, and this). The bytes are the same either way; only how
+/// much of the caches the take sweeps changes. (The take is bound by memory bandwidth, and the
+/// runtime calls beside it ran about twice slower: the hint is to leave the caches to them.)
+pub(super) static TAKE_NTA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// One long run of the take: `copy_nonoverlapping`, or with `nta` ([`TAKE_NTA`]) a copy whose
+/// source lines are prefetched non-temporally and whose stores stream, fenced before it returns.
+///
+/// # Safety
+/// As `copy_nonoverlapping`.
+#[inline]
+unsafe fn take_copy(from: *const u8, to: *mut u8, len: usize, nta: bool) {
+    #[cfg(target_arch = "x86_64")]
+    if nta && len >= 4096 && std::arch::is_x86_feature_detected!("avx") {
+        // SAFETY: AVX is there; the caller's ranges.
+        unsafe { nta_copy(from, to, len) };
+        return;
+    }
+    let _ = nta;
+    // SAFETY: the caller's.
+    unsafe { std::ptr::copy_nonoverlapping(from, to, len) };
+}
+
+/// [`take_copy`]'s non-temporal copy.
+///
+/// # Safety
+/// AVX must be available. The ranges are valid for `len` and do not overlap.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn nta_copy(src: *const u8, dst: *mut u8, len: usize) {
+    use std::arch::x86_64::{__m256i, _MM_HINT_NTA, _mm_prefetch, _mm_sfence, _mm256_loadu_si256, _mm256_stream_si256};
+    /// How far ahead the source is prefetched.
+    const AHEAD: usize = 1024;
+    let head = dst.align_offset(32).min(len);
+    // SAFETY: inside both ranges; only whole aligned 32-byte pieces of the destination get
+    // streaming stores, the edges ordinary ones. A prefetch never faults, so one past the
+    // source's end (a wrapping address) is harmless.
+    unsafe {
+        std::ptr::copy_nonoverlapping(src, dst, head);
+        let mut at = head;
+        while len - at >= 128 {
+            _mm_prefetch::<_MM_HINT_NTA>(src.wrapping_add(at + AHEAD).cast());
+            _mm_prefetch::<_MM_HINT_NTA>(src.wrapping_add(at + AHEAD + 64).cast());
+            let v0 = _mm256_loadu_si256(src.add(at).cast::<__m256i>());
+            let v1 = _mm256_loadu_si256(src.add(at + 32).cast::<__m256i>());
+            let v2 = _mm256_loadu_si256(src.add(at + 64).cast::<__m256i>());
+            let v3 = _mm256_loadu_si256(src.add(at + 96).cast::<__m256i>());
+            _mm256_stream_si256(dst.add(at).cast::<__m256i>(), v0);
+            _mm256_stream_si256(dst.add(at + 32).cast::<__m256i>(), v1);
+            _mm256_stream_si256(dst.add(at + 64).cast::<__m256i>(), v2);
+            _mm256_stream_si256(dst.add(at + 96).cast::<__m256i>(), v3);
+            at += 128;
+        }
+        std::ptr::copy_nonoverlapping(src.add(at), dst.add(at), len - at);
+        // The weakly ordered stores published before the run is reported copied.
+        _mm_sfence();
+    }
+}
+
 pub(super) fn take(
     host: &Host,
     dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)],
@@ -990,6 +1051,7 @@ pub(super) fn take(
 ) -> Option<Own> {
     let began = std::time::Instant::now();
     pass(host)?;
+    let nta = TAKE_NTA.load(Ordering::Relaxed);
     let mut scratch = TakeScratchGuard::take();
     let mut plan = PlanBuffers::take();
     let skipped = |i: usize| skip.is_some_and(|s| s.get(i) == Some(&true));
@@ -1099,7 +1161,7 @@ pub(super) fn take(
                 for &(from, to, len) in &copy_pieces[lo..hi] {
                     // SAFETY: disjoint non-overlapping destination slices in
                     // `memory.data` and read-only CPU-side source mappings.
-                    unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, len) };
+                    unsafe { take_copy(from as *const u8, to as *mut u8, len, nta) };
                 }
             }
         };
@@ -1121,7 +1183,7 @@ pub(super) fn take(
         } else {
             for &(from, to, len) in &scratch.0.moves {
                 // SAFETY: inside the CPU-side mapping and `memory.data`.
-                unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, len) };
+                unsafe { take_copy(from as *const u8, to as *mut u8, len, nta) };
             }
         }
     }

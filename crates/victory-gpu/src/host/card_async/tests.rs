@@ -473,20 +473,23 @@ fn handed_over_compares_find_the_same_pieces_and_the_mutants_are_caught() {
     const ROUNDS: usize = 16;
     const SEED: u64 = 0x5eed_0c01;
     let mut runs = Vec::new();
-    for level in [0u8, 1, 2, 3] {
+    // (4: level 2 with the take's non-temporal copies, as `Host::card_before` makes it.)
+    for level in [0u8, 1, 2, 3, 4] {
         let set = make_set(host, &SIZES);
-        runs.push(compare_rounds(host, &set, &SIZES, SEED, ROUNDS, level, 5));
+        send::TAKE_NTA.store(level == 4, Ordering::Relaxed);
+        runs.push(compare_rounds(host, &set, &SIZES, SEED, ROUNDS, if level == 4 { 2 } else { level }, 5));
     }
+    send::TAKE_NTA.store(false, Ordering::Relaxed);
     let flagged: usize = runs[0].iter().flat_map(|r| &r.1).filter(|&&d| d & 1 == 1).count();
     let unflagged: usize = runs[0].iter().flat_map(|r| &r.1).filter(|&&d| d & 1 == 0).count();
     assert!(runs[0].iter().all(|r| !r.1.contains(&UNWRITTEN)), "level 0: a compared piece was not written");
     assert!(flagged > 0 && unflagged > 0, "the rounds flag some pieces and not others ({flagged} and {unflagged})");
-    for level in [1usize, 2, 3] {
+    for level in [1usize, 2, 3, 4] {
         let wrong = rounds_differing(&runs[0], &runs[level]);
         assert!(wrong.is_empty(), "level {level}: rounds {wrong:?} differ from level 0");
     }
     eprintln!(
-        "compare oracle: {ROUNDS} rounds x {} copies, levels 0, 1, 2 and 3 byte-exact (card sides, hashes, {} results: {flagged} \
+        "compare oracle: {ROUNDS} rounds x {} copies, levels 0, 1, 2, 3 and 4 byte-exact (card sides, hashes, {} results: {flagged} \
          pieces flagged)",
         SIZES.len(),
         flagged + unflagged
@@ -761,13 +764,22 @@ fn bench_card_copies_and_compares_game_shaped() {
         0
     };
     let mut report = Vec::new();
-    for (mode, level, compares) in [
-        ("level 0, sends alone (no compare)", 0u8, false),
-        ("level 0 (off)", 0, true),
-        ("level 1 (sends beside)", 1, true),
-        ("level 2 (sends and compare beside)", 2, true),
-        ("level 3 (the recording beside, the take here)", 3, true),
-    ] {
+    for (mode, level, compares, nta) in [
+        ("level 0, sends alone (no compare)", 0u8, false, false),
+        ("level 0 (off)", 0, true, false),
+        ("level 1 (sends beside)", 1, true, false),
+        ("level 2 (sends and compare beside)", 2, true, false),
+        ("level 3 (the recording beside, the take here)", 3, true, false),
+        ("level 0 with the non-temporal take (not a switch value)", 0, true, true),
+        ("level 4 (2 with the non-temporal take)", 2, true, true),
+    ]
+    .into_iter()
+    .enumerate()
+    // (`CARD_COPY_BENCH_MODES=1,3,6`: only those rows, for runs interleaved from outside.)
+    .filter(|(i, _)| std::env::var("CARD_COPY_BENCH_MODES").map_or(true, |m| m.split(',').any(|k| k.trim() == i.to_string())))
+    .map(|(_, mode)| mode)
+    {
+        send::TAKE_NTA.store(nta, Ordering::Relaxed);
         for s in STATS.iter().chain([&send::STATS[3]]).chain(PARTS.iter()) {
             s.store(0, Ordering::Relaxed);
         }

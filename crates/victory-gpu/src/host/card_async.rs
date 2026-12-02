@@ -1,5 +1,5 @@
 //! Copies in the card's memory brought up to date beside the submitting thread
-//! (`VICTORY_CARD_COPY_ASYNC=1`, `2` or `3`, [`level`]; live, read once per submission; off by
+//! (`VICTORY_CARD_COPY_ASYNC=1`, `2`, `3` or `4`, [`level`]; live, read once per submission; off by
 //! default).
 //!
 //! What the submitting thread did for them, about 9.5 ms of a 55 ms submission in game (all on
@@ -58,8 +58,9 @@ use std::sync::Arc;
 
 /// `VICTORY_CARD_COPY_ASYNC`: 0 (off, the default), 1 (the sends beside the submitting thread),
 /// 2 (and the compare of a submission sent ahead, [`Compare`]), 3 (as 2, but the bytes taken on
-/// the submitting thread, in the hand-over: only the recording goes beside). Read once per
-/// submission by [`Host::card_before`].
+/// the submitting thread, in the hand-over: only the recording goes beside), 4 (as 2, the take's
+/// long runs copied with non-temporal hints, `send::TAKE_NTA`, to leave the caches to the
+/// runtime calls beside it). Read once per submission by [`Host::card_before`].
 ///
 /// Why 3: the take is bound by the bandwidth into the send memory. Beside the submitting thread
 /// it slowed that thread's own calls to the runtime about twice (the lists' sending, in the
@@ -71,6 +72,7 @@ pub(super) fn level() -> u8 {
             Some(v) if v == "1" => 1,
             Some(v) if v == "2" => 2,
             Some(v) if v == "3" => 3,
+            Some(v) if v == "4" => 4,
             _ => 0,
         }
     })

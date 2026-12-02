@@ -8637,6 +8637,9 @@ impl Host {
         // thread, on the queue where they would have been.)
         let level = card_async::level();
         let deferred = level >= 1 && card_async::usable(self, true);
+        // (4: as 2, the take's long runs copied without sweeping the caches.)
+        send::TAKE_NTA.store(deferred && level == 4, std::sync::atomic::Ordering::Relaxed);
+        let level = if level == 4 { 2 } else { level };
         // Taken and recorded here, under the order of the queue, with nothing
         // published ahead: large sends may go up through bounded slots now.
         let mut take = self.card_take_prepared(card_declared, looked, order.as_deref_mut(), true, deferred)?;
