@@ -1655,6 +1655,8 @@ const INTEGRATION_CANDIDATES: &[(&str, &str)] = &[
     ("VICTORY_DROP_DXIL", "1"),
     // landing5 (read live; its RAM is judged at launch): a submitted list keeps no host list until its reset
     ("VICTORY_LIST_LAZY", "1"),
+    // coverslot (live): a refresh within one its list noted already is left out of the list
+    ("VICTORY_COVERED_REFRESH", "0"),
 ];
 
 /// [`INTEGRATION_CANDIDATES`] as `NAME=value` (`NAME=[default]` when unset), from `value` (an
@@ -5097,6 +5099,8 @@ struct Deferred {
     /// address, bytes): refreshing them again would find the same bytes.
     /// (Its set kept over a reset as `copies`' steps, [`deflist`].)
     refreshed: deflist::Kept<Ranges>,
+    /// What of them covers later ones, with `VICTORY_COVERED_REFRESH=1`.
+    covered: covered::Noted,
     /// The bytes of `copies` and `refreshed` at the last reset, in
     /// [`deflist::KEPT`].
     kept_bytes: [usize; 2],
@@ -5169,6 +5173,7 @@ impl Deferred {
     /// date before them is not any more.
     fn title_written(&mut self) {
         self.refreshed.now.clear();
+        self.covered.title_written();
         self.gpu_written.clear();
         self.filled.clear();
         self.constants.clear();
@@ -5191,6 +5196,7 @@ impl Deferred {
         self.kept.clear();
         self.bound.clear();
         self.refreshed.now.clear();
+        self.covered.clear();
         self.gpu_written.clear();
         self.filled.clear();
         self.constants.clear();
@@ -8304,6 +8310,7 @@ pub(crate) mod place;
 mod pacing;
 mod recycle;
 mod refresh_steps;
+mod covered;
 
 /// A buffer of at least `size` bytes for one recording of a list: taken
 /// again from [`recycle`] (`VICTORY_BUFFER_POOL=1`) or made by `make`. Its
@@ -13287,7 +13294,8 @@ impl HostList {
 
     /// Brings `[address, address + len)` of a buffer's host copy up to date
     /// when the list is submitted (once per range until a title copy
-    /// intervenes), keeping the copy alive until the list is reset.
+    /// intervenes; with `VICTORY_COVERED_REFRESH=1` nor a range within one,
+    /// [`covered`]), keeping the copy alive until the list is reset.
     pub(crate) fn defer_refresh(
         &self,
         shadow: &std::sync::Arc<crate::shadow::Shadow>,
@@ -13299,7 +13307,7 @@ impl HostList {
         if let Some(policies) = deflist_pool() {
             deferred.refreshed.before_add(&RANGE_SPARES, &policies.ranges);
         }
-        if deferred.refreshed.now.insert(key) {
+        if deferred.refreshed.now.insert(key) && !deferred.covered.leaves_out(key.0, address, address + len, covered::on) {
             deferred
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len));
@@ -13323,6 +13331,7 @@ impl HostList {
         }
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.gpu_written.insert(key) || !declare_once() {
+            deferred.covered.shaders_write(key.0);
             deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
         }
     }
@@ -13917,7 +13926,8 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
         if refresh_steps::on() {
-            refresh_steps::list(self.deferred().copies.iter());
+            let deferred = self.deferred();
+            refresh_steps::list(deferred.copies.iter(), deferred.covered.left_out);
         }
         for (i, step) in self.deferred().copies.iter().enumerate() {
             // The refreshes in front, on the kept threads, waited for first
@@ -21380,6 +21390,317 @@ mod refresh_tests {
         assert_eq!(unsafe { (copies[6].3.add(160) as *const u32).read() }, 0xEEFF_0011);
 
         crate::watch::ask_once_end();
+    }
+
+    /// `VICTORY_COVERED_REFRESH`: a submission of lists recorded in random orders (refreshes,
+    /// shader writes, title copies, fills, work that writes title memory) with the switch on
+    /// refreshes what it does with it off. The steps are the same but for the refreshes within
+    /// one noted since the last title write and shader write of the copy; what is asked about
+    /// and refreshed in front is the same; and so are the copies' and the fills' bytes, title
+    /// memory having been written since the copies took it.
+    #[test]
+    fn covered_refreshes_change_nothing_of_a_submission() {
+        use super::{JOIN_LAST, Step, Touch, front_spans_into};
+        let Some(host) = super::host() else {
+            eprintln!("no D3D12 device: skipped");
+            return;
+        };
+        const COPIES: usize = 4;
+        const EACH: usize = 2 * PAGE;
+        const LISTS: usize = 3;
+        const FILLS: usize = 4096;
+        #[derive(Clone, Copy, Debug)]
+        enum Op {
+            Refresh(usize, usize, usize),
+            Write(usize, usize, usize),
+            /// Into a copy's title memory, from the source.
+            Copy(usize, usize, usize),
+            Fill(usize, usize),
+            Run(usize, usize, u64),
+        }
+        let _view = crate::watch::one_view_test();
+        let _one = one_submission();
+        let mut random = Random(0x0c0f_fee5_1075_1234);
+        // Each arm's title memory, source, copies' and fills' memory.
+        let arms: Vec<(usize, usize, usize, usize)> = (0..2)
+            .map(|_| {
+                (title(COPIES * EACH, false), memory(EACH) as usize, memory(COPIES * EACH) as usize, memory(FILLS * 64) as usize)
+            })
+            .collect();
+        let (mut wrong, mut left, mut taken) = (Vec::new(), 0, 0);
+        for round in 0..90usize {
+            let copies: Vec<Vec<Arc<Shadow>>> = arms
+                .iter()
+                .map(|a| {
+                    (0..COPIES)
+                        .map(|i| {
+                            let s = Shadow::unbacked((a.0 + i * EACH) as u64, (a.2 + i * EACH) as *mut u8, EACH as u64, false);
+                            s.update(a.0 + i * EACH, EACH);
+                            s
+                        })
+                        .collect()
+                })
+                .collect();
+            for word in 0..COPIES * EACH / 8 {
+                let v = (round as u64 + 1) << 32 | word as u64;
+                for a in &arms {
+                    // SAFETY: the test's own title memory and source.
+                    unsafe {
+                        ((a.0 + word * 8) as *mut u64).write_volatile(v);
+                        if word < EACH / 8 {
+                            ((a.1 + word * 8) as *mut u64).write_volatile(!v);
+                        }
+                    }
+                }
+            }
+            let mut fill = 0;
+            let ops: Vec<Vec<Op>> = (0..LISTS)
+                .map(|_| {
+                    (0..random.below(160))
+                        .map(|_| {
+                            let c = random.below(COPIES);
+                            match random.below(48) {
+                                0 => Op::Copy(c, random.below(EACH / 64 - 64) * 64, 64 * (1 + random.below(64))),
+                                1 => Op::Run(c, random.below(EACH / 8), random.below(1 << 30) as u64),
+                                2 => Op::Write(c, random.below(EACH / 256 - 16) * 256, 256 * (1 + random.below(16))),
+                                3..8 => {
+                                    fill += 1;
+                                    Op::Fill(fill - 1, random.below(COPIES * EACH / 64) * 64)
+                                }
+                                _ => {
+                                    let from = random.below(EACH / 16) * 16;
+                                    let most = if random.below(6) == 0 { EACH / 16 } else { 64 };
+                                    let len = 16 * (1 + random.below(most));
+                                    Op::Refresh(c, from, len.min(EACH - from))
+                                }
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            let mut given = Vec::new();
+            for (arm, a) in arms.iter().enumerate() {
+                let of = &copies[arm];
+                let lists: Vec<_> = ops
+                    .iter()
+                    .map(|ops| {
+                        let list = host.new_list().expect("a host list");
+                        list.deferred().covered.set(arm == 1);
+                        for &op in ops {
+                            match op {
+                                Op::Refresh(c, from, len) => list.defer_refresh(&of[c], a.0 + c * EACH + from, len),
+                                Op::Write(c, from, len) => list.defer_gpu_write(&of[c], a.0 + c * EACH + from, len),
+                                Op::Copy(c, to, len) => list.defer_copy((a.0 + c * EACH + to) as *mut u8, (a.1 + to) as *const u8, len),
+                                Op::Fill(n, from) => list.defer_fill((a.3 + n * 64) as *mut u8, (a.0 + from) as *const u8, 64),
+                                Op::Run(c, word, v) => {
+                                    let at = a.0 + c * EACH + word * 8;
+                                    // SAFETY: the test's own title memory.
+                                    list.defer(move || unsafe { (at as *mut u64).write_volatile(v) });
+                                }
+                            }
+                        }
+                        list
+                    })
+                    .collect();
+                let which = |s: &Arc<Shadow>| of.iter().position(|c| Arc::ptr_eq(c, s)).expect("a copy of the arm");
+                // Kind, copy, from, to (as offsets into the arm's title memory).
+                let steps: Vec<Vec<(u8, usize, usize, usize)>> = lists
+                    .iter()
+                    .map(|list| {
+                        list.deferred()
+                            .copies
+                            .iter()
+                            .map(|step| match step {
+                                Step::Refresh(s, at, len) => (0, which(s), at - a.0, at - a.0 + len),
+                                Step::GpuWrite(s, at, len) => (1, which(s), at - a.0, at - a.0 + len),
+                                &Step::Copy(dst, src, len) => (2, 0, dst - a.0, (src - a.1) << 20 | len),
+                                &Step::Fill(dst, src, len, _) => (3, 0, dst - a.3, (src - a.0) << 20 | len),
+                                Step::Run(_) => (4, 0, 0, 0),
+                                _ => panic!("another step"),
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let runs: Vec<&super::HostList> = lists.iter().collect();
+                // The walks' answers.
+                let mut walked = Batch::default();
+                walked.copy_spans(&runs);
+                walked.ranges.extend(walked.spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
+                // (As [`Batch::refresh_front`] goes over the steps, a part beginning at list 1.)
+                for (n, list) in runs.iter().enumerate() {
+                    if n == 1 {
+                        walked.touches.push(Touch::Part);
+                    }
+                    for step in &list.deferred().copies {
+                        match step {
+                            Step::Refresh(s, at, len) => walked.touches.push(Touch::Refresh(Arc::as_ptr(s) as usize, *at, at + len)),
+                            Step::GpuWrite(s, ..) => walked.touches.push(Touch::Write(Arc::as_ptr(s) as usize)),
+                            _ => {}
+                        }
+                    }
+                }
+                let spans: Vec<_> = walked.spans.iter().map(|s| (which(&s.0), s.1 - a.0, s.2 - a.0)).collect();
+                let ranges: Vec<_> = walked.ranges.iter().map(|r| (r.0 - a.0, r.1 - a.0)).collect();
+                let Batch { touches, front_at, front_spans, front_given, .. } = &mut walked;
+                front_spans_into(touches.drain(..), front_at, front_spans, front_given);
+                let front: Vec<_> = front_spans
+                    .iter()
+                    .map(|s| (of.iter().position(|c| Arc::as_ptr(c) as usize == s.0), s.1 - a.0, s.2 - a.0))
+                    .collect();
+                // The submission.
+                if round % 2 == 0 {
+                    let asked: Vec<_> = walked.ranges.clone();
+                    crate::watch::ask_once(&asked);
+                }
+                let mut batch = Batch::default();
+                batch.beside_level = (round % 3) as u8;
+                batch.refresh_front(&runs, &[1]);
+                for (n, list) in runs.iter().enumerate() {
+                    list.run_deferred(&mut batch, &[], n, |_| false);
+                }
+                batch.fill();
+                batch.join_front(JOIN_LAST);
+                batch.flush();
+                if round % 2 == 0 {
+                    crate::watch::ask_once_end();
+                }
+                batch.give_back();
+                // SAFETY: the arm's memory.
+                let bytes = |at: usize, len: usize| unsafe { std::slice::from_raw_parts(at as *const u8, len).to_vec() };
+                given.push((steps, (spans, ranges, front), bytes(a.2, COPIES * EACH), bytes(a.3, FILLS * 64), bytes(a.0, COPIES * EACH)));
+            }
+            let (off, on) = (&given[0], &given[1]);
+            // The steps left by the plain rule.
+            let mut plain = Vec::new();
+            for steps in &off.0 {
+                let mut noted: Vec<Vec<(usize, usize)>> = vec![Vec::new(); COPIES];
+                let mut kept = Vec::new();
+                for &step in steps {
+                    match step {
+                        (0, c, from, to) => {
+                            let within = noted[c].iter().any(|r| r.0 <= from && to <= r.1);
+                            noted[c].push((from, to));
+                            if within {
+                                left += 1;
+                                continue;
+                            }
+                            taken += 1;
+                        }
+                        (1, c, ..) => noted[c].clear(),
+                        (2 | 4, ..) => noted.iter_mut().for_each(Vec::clear),
+                        _ => {}
+                    }
+                    kept.push(step);
+                }
+                plain.push(kept);
+            }
+            for (what, same) in [
+                ("steps", on.0 == plain),
+                ("spans, asking and front", on.1 == off.1),
+                ("copies' bytes", on.2 == off.2),
+                ("fills' bytes", on.3 == off.3),
+                ("title memory", on.4 == off.4),
+            ] {
+                if !same {
+                    wrong.push(format!("round {round}: {what}"));
+                }
+            }
+        }
+        println!("[covered oracle] {left} refreshes left out, {taken} kept");
+        assert!(wrong.is_empty(), "{} differ: {}", wrong.len(), wrong.iter().take(12).cloned().collect::<Vec<_>>().join("; "));
+        assert!(left > 2000 && taken > 1000, "{left} {taken}");
+    }
+
+    /// `VICTORY_COVERED_REFRESH` off and on, ABBA: a frame of `BENCH_LISTS` (252) lists in 28
+    /// submissions, 142 refreshes a list of some 20 of 60 copies, of which some 63% lie within
+    /// one noted before (as counted in the world). Prints the recording (all lists, one thread),
+    /// and the submissions' walks and steps (nothing new is found). `--ignored --nocapture
+    /// covered_refresh_bench`.
+    #[test]
+    #[ignore = "benchmark; run in its own process"]
+    fn covered_refresh_bench() {
+        use std::time::Instant;
+        let Some(host) = super::host() else {
+            eprintln!("no D3D12 device: skipped");
+            return;
+        };
+        let _view = crate::watch::one_view_test();
+        let _one = one_submission();
+        const SUBMISSIONS: usize = 28;
+        const COPIES: usize = 60;
+        const REFRESHES: usize = 142;
+        let lists = 252 / SUBMISSIONS;
+        let source = title(COPIES * PAGE, false);
+        let data = memory(COPIES * PAGE);
+        let copies: Vec<Arc<Shadow>> = (0..COPIES)
+            // SAFETY: inside the test's own memory.
+            .map(|i| Shadow::unbacked((source + i * PAGE) as u64, unsafe { data.add(i * PAGE) }, PAGE as u64, false))
+            .collect();
+        for (i, copy) in copies.iter().enumerate() {
+            copy.update(source + i * PAGE, PAGE);
+        }
+        let mut random = Random(0x5eed_1234_abcd_0042);
+        let frame: Vec<Vec<super::HostList>> =
+            (0..SUBMISSIONS).map(|_| (0..lists).map(|_| host.new_list().expect("a host list")).collect()).collect();
+        let ranges: Vec<Vec<(usize, usize, usize)>> = (0..SUBMISSIONS * lists)
+            .map(|_| {
+                let first = random.below(COPIES);
+                // A long range of each copy first, then short ones, most of them in it.
+                let mut seen = [false; COPIES];
+                (0..REFRESHES)
+                    .map(|_| {
+                        let copy = (first + random.below(20)) % COPIES;
+                        let len = if std::mem::replace(&mut seen[copy], true) { 64 + 16 * random.below(16) } else { 48 << 10 };
+                        (copy, source + copy * PAGE + random.below((PAGE - len) / 16) * 16, len)
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut times: [[Vec<f64>; 2]; 2] = Default::default();
+        let mut steps = [0usize; 2];
+        for round in 0..400 {
+            let on = [false, true, true, false][round % 4];
+            let began = Instant::now();
+            for (list, ranges) in frame.iter().flatten().zip(&ranges) {
+                {
+                    let mut deferred = list.deferred();
+                    deferred.clear();
+                    deferred.covered.set(on);
+                }
+                for &(copy, at, len) in ranges {
+                    list.defer_refresh(&copies[copy], at, len);
+                }
+            }
+            let recorded = began.elapsed().as_secs_f64() * 1e3;
+            steps[usize::from(on)] = frame.iter().flatten().map(|l| l.deferred().copies.iter().count()).sum();
+            let began = Instant::now();
+            for lists in &frame {
+                let runs: Vec<&super::HostList> = lists.iter().collect();
+                let mut batch = Batch::reused();
+                batch.copy_spans(&runs);
+                batch.refresh_front(&runs, &[]);
+                for (n, list) in runs.iter().enumerate() {
+                    list.run_deferred(&mut batch, &[], n, |_| false);
+                }
+                batch.fill();
+                batch.flush();
+                batch.give_back();
+            }
+            if round >= 20 {
+                times[usize::from(on)][0].push(recorded);
+                times[usize::from(on)][1].push(began.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+        let [off, on] = times.map(|t| {
+            t.map(|mut t| {
+                t.sort_by(f64::total_cmp);
+                t[t.len() / 2]
+            })
+        });
+        println!(
+            "[covered bench] steps {} off, {} on; recording {:.3} ms off, {:.3} on; submissions' walks and steps {:.3} ms off, {:.3} on (medians, a frame)",
+            steps[0], steps[1], off[0], on[0], off[1], on[1]
+        );
     }
 
     /// Synthetic `Batch::refresh_front_spans` microbenchmark: 30 submissions

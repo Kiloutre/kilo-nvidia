@@ -31,14 +31,17 @@ pub(super) enum What {
 // copies of lists, per epoch; steps of any kind; lists.
 static COUNT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+// Refreshes the lists left out as they recorded (`VICTORY_COVERED_REFRESH=1`).
+static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+
 #[cfg(windows)]
 pub(super) fn on() -> bool {
     crate::asked_for!("VICTORY_REFRESH_STEPS")
 }
 
-/// One list's steps, in order.
+/// One list's steps, in order, and the refreshes it left out ([`super::covered`]).
 #[cfg(windows)]
-pub(super) fn list<'a>(steps: impl Iterator<Item = &'a super::Step>) {
+pub(super) fn list<'a>(steps: impl Iterator<Item = &'a super::Step>, left_out: u64) {
     use super::Step;
     let what = steps.map(|step| match step {
         Step::Refresh(copy, at, len) => What::Refresh(std::sync::Arc::as_ptr(copy) as usize, *at, *at + *len),
@@ -49,6 +52,7 @@ pub(super) fn list<'a>(steps: impl Iterator<Item = &'a super::Step>) {
     for (n, v) in COUNT.iter().zip(counted(what)) {
         n.fetch_add(v, Relaxed);
     }
+    LEFT_OUT.fetch_add(left_out, Relaxed);
 }
 
 /// [`COUNT`] of one list.
@@ -96,11 +100,12 @@ pub(super) fn counted(steps: impl Iterator<Item = What>) -> [u64; 6] {
 #[cfg(windows)]
 pub(super) fn line(frames: f64) {
     let n: [f64; 6] = std::array::from_fn(|i| COUNT[i].swap(0, Relaxed) as f64 / frames);
+    let left_out = LEFT_OUT.swap(0, Relaxed) as f64 / frames;
     if n[5] > 0.0 {
         tracing::info!(
             target: "victory_gpu::host",
             "refresh steps per frame (VICTORY_REFRESH_STEPS): {:.0} of {:.0} steps of {:.1} lists; {:.0} within a range the list had noted \
-             ({:.0} of them behind a shader write of the copy), {:.0} copies of lists",
+             ({:.0} of them behind a shader write of the copy), {:.0} copies of lists; {left_out:.0} left out as recorded (VICTORY_COVERED_REFRESH)",
             n[0],
             n[4],
             n[5],
