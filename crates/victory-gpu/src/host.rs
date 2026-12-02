@@ -606,6 +606,20 @@ fn prioritise(device: &ID3D12Device, object: &impl Interface) {
 /// lives in these heaps. Failures change nothing and are not errors.
 pub(crate) fn prioritise_target_heap(device: &ID3D12Device, heap: &ID3D12Heap) {
     static GIVEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    prioritise_heap(device, heap, &GIVEN, "aliased render targets' heaps: high residency priority");
+}
+
+/// [`prioritise_target_heap`] for the heaps of `VICTORY_SPARSE_CARD_WINDOWS`'s pool
+/// (`sparse::Pool::grow_card`): a window's whole card side is a UAV buffer on the card and gets a
+/// high priority from [`prioritise`]; its tiles in the pool's heaps get the same.
+pub(crate) fn prioritise_card_window_heap(device: &ID3D12Device, heap: &ID3D12Heap) {
+    static GIVEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    prioritise_heap(device, heap, &GIVEN, "sparse card windows' heaps: high residency priority");
+}
+
+/// A high residency priority for `heap` with [`residency_priority_on`]; `said` logged the first
+/// time `given` counts one.
+fn prioritise_heap(device: &ID3D12Device, heap: &ID3D12Heap, given: &std::sync::atomic::AtomicU64, said: &str) {
     if !residency_priority_on() {
         return;
     }
@@ -616,9 +630,9 @@ pub(crate) fn prioritise_target_heap(device: &ID3D12Device, heap: &ID3D12Heap) {
     let priority = D3D12_RESIDENCY_PRIORITY_HIGH;
     // SAFETY: one live object and one priority.
     if unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), &priority) }.is_ok()
-        && GIVEN.fetch_add(1, Ordering::Relaxed) == 0
+        && given.fetch_add(1, Ordering::Relaxed) == 0
     {
-        tracing::info!("aliased render targets' heaps: high residency priority");
+        tracing::info!("{said}");
     }
 }
 

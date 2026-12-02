@@ -357,6 +357,7 @@ impl Pool {
             )?;
         }
         let heap = heap.ok_or_else(windows::core::Error::empty)?;
+        crate::host::prioritise_card_window_heap(device, &heap);
         self.place(PoolHeap { heap, _alias: None, cpu: 0, used: 0, tiles: CARD_HEAP_TILES, given: Some(vec![0; CARD_HEAP_TILES.div_ceil(64) as usize].into()) });
         CARD_POOL_STATS[0].fetch_add(bytes, Ordering::Relaxed);
         Ok(())
