@@ -8076,11 +8076,17 @@ mod beside_parts_tests {
                     // store of `false` before the store that faults.)
                     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
                     // SAFETY: the view; the fault's handler opens the block
-                    // (stores are not put beside the guard for this one).
+                    // (stores are not put beside the guard for this one,
+                    // unless another test has `VICTORY_STORE_BESIDE=1` in the
+                    // live settings: then it is one more part put).
                     unsafe { ((one + b * BLOCK + BLOCK - 8) as *mut u8).write_volatile(round as u8 ^ 0x3c) };
                     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
                     crate::titlewrite::ON_IN_TEST.set(true);
-                    whole[b] = true;
+                    if writable(one + b * BLOCK) {
+                        whole[b] = true;
+                    } else {
+                        parts[b] |= 1 << (PARTS - 1);
+                    }
                 }
                 if round % 11 == 6 {
                     // Put into, then opened under the guards' lock (as for a
