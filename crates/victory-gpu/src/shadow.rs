@@ -4433,6 +4433,23 @@ pub(crate) fn copy_beside(copies: Vec<(usize, usize, usize)>) -> Beside {
     Beside(Some(queued(copy_jobs(copies, false), 0)))
 }
 
+/// `jobs` begun on the kept threads, none of them kept for this thread: it
+/// goes on with other work, and they are done by the time the result is
+/// dropped (this thread then takes what nobody took yet). For a submission's
+/// refreshes in front of its steps (`VICTORY_REFRESH_ASYNC`). With no kept
+/// threads they all wait for the drop.
+pub(crate) fn run_beside(jobs: Vec<Box<dyn FnOnce() + Send>>) -> Beside {
+    if jobs.is_empty() {
+        return Beside(None);
+    }
+    Beside(Some(queued(jobs, 0)))
+}
+
+/// The kept threads there are (0: none, all work is done by the caller).
+pub(crate) fn kept_threads() -> usize {
+    wide_threads()
+}
+
 /// [`wide`], for the host's own work on host copies (a submission's
 /// refreshes, the merge of what shaders wrote to card copies).
 pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {

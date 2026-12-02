@@ -10782,6 +10782,8 @@ impl Host {
         let ahead = Split::begin();
         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let mut batch = Batch::reused();
+        // (Read once for the submission.)
+        batch.beside_level = refresh_async();
         // `VICTORY_ASK_FIRST`: the submission's one asking begun now, on a
         // thread of its own, beside the planning and the look at flights
         // below; it is waited for where it was made before.
@@ -10995,6 +10997,8 @@ impl Host {
         for (run_idx, list) in runs.iter().enumerate() {
             let prelude_uploads = list.has_prelude_uploads.load(Ordering::Relaxed);
             if prelude_uploads {
+                // (Its uploads read what the textures' refreshes found.)
+                batch.join_front(JOIN_PRELUDE);
                 batch.flush_copy();
             }
             list.run_deferred(&mut batch, &air, run_idx, |i| {
@@ -11022,6 +11026,9 @@ impl Host {
         }
         batch.fill();
         next("submit: the last refreshes");
+        // The refreshes handed to the kept threads are done before the last
+        // ones, the snapshots and the copies in the card's memory read them.
+        batch.join_front(JOIN_LAST);
         batch.flush();
         crate::watch::ask_once_end();
         split.part(2);
@@ -13621,6 +13628,13 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
         for (i, step) in self.deferred().copies.iter().enumerate() {
+            // The refreshes in front, on the kept threads, waited for first
+            // where this step needs them done (`VICTORY_REFRESH_ASYNC`).
+            if batch.beside.is_some()
+                && let Some(why) = batch.front_blocks(step, matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i))
+            {
+                batch.join_front(why);
+            }
             if let &Step::Copy(dst, src, len) = step {
                 if taken(i) {
                     batch.flush_copy();
@@ -14007,6 +14021,7 @@ fn submit_split_line(frames: f64) {
         ms[14],
         ms[15],
     );
+    refresh_async_line(frames);
     let [begun, made_again, more] = [0, 1, 2].map(|i| ASKED_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if begun > 0.0 {
         tracing::info!(
@@ -14213,6 +14228,103 @@ struct Batch {
     gpu_writes_seen: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
     declared: Vec<Declared>,
     declared_at: ByCopy<usize>,
+    /// [`refresh_async`] as read once for this submission (0: off).
+    beside_level: u8,
+    /// The refreshes in front of the steps, going on on the kept threads
+    /// while this one goes through the steps ([`Batch::join_front`]).
+    beside: Option<FrontBeside>,
+}
+
+/// The refreshes in front of a submission's steps, handed to the kept threads
+/// ([`refresh_async`]): what they read and write, for the steps that must
+/// wait for them.
+struct FrontBeside {
+    /// Done when dropped.
+    work: crate::shadow::Beside,
+    /// When they were handed over.
+    began: std::time::Instant,
+    /// The copies they write (by address).
+    copies: ByCopy<()>,
+    /// The title memory they read, `[from, to)`, sorted and merged.
+    ranges: Vec<(usize, usize)>,
+    /// Whether textures' staging buffers are among them.
+    textures: bool,
+    /// Whether the write watch was asked ahead for them ([`crate::watch::ask_ahead`]).
+    asked_ahead: bool,
+}
+
+impl FrontBeside {
+    /// Whether title memory `[from, to)` is read by them.
+    fn reads(&self, from: usize, to: usize) -> bool {
+        // The first range that ends past `from`.
+        let i = self.ranges.partition_point(|&(_, end)| end <= from);
+        self.ranges.get(i).is_some_and(|&(start, _)| start < to)
+    }
+}
+
+/// `VICTORY_REFRESH_ASYNC` (live, read once per submission; 0, the default:
+/// off). The refreshes in front of a submission's steps ([`refresh_front`],
+/// or [`ahead_of_writes`]) are handed to the kept threads, and the
+/// submitting thread goes on through the steps meanwhile; it waits for them
+/// ([`Batch::join_front`]) at the first step that writes title memory, runs
+/// code of ours, declares what shaders write, or reads a texture's refresh,
+/// and at the latest before the last refreshes, the snapshots, the copies in
+/// the card's memory and the sending. 1: at the first such step. 2: a copy
+/// of the title's that writes no memory they read (and no textures are among
+/// them, and the submission's one asking stands) does not wait, nor do
+/// shader writes into a copy they do not write.
+///
+/// Why: the front refresh is the submitting thread's largest part (16.9 ms a
+/// frame of a 54 ms frame, 7.0 on a core: bench shift 6), and ~64% of a
+/// refresh's time is spent off a core, waiting on the guards' lock behind
+/// other refreshing threads. Off the submitting thread, that wait overlaps
+/// the steps, the preludes and the fills.
+fn refresh_async() -> u8 {
+    static LEVEL: OnceLock<u8> = OnceLock::new();
+    crate::live_once!("VICTORY_REFRESH_ASYNC", LEVEL, |live| {
+        crate::live::var(&live, "VICTORY_REFRESH_ASYNC").ok().and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(0).min(2)
+    })
+}
+
+/// Since the last frame-rate line, of [`refresh_async`]: refreshes handed
+/// over; nanoseconds the submitting thread spent handing them over (sift and
+/// asking included), waiting for them, and doing other work meanwhile
+/// (handed over to the wait); the kept threads' microseconds in them; and
+/// where the wait came, by [`JOIN_WHY`].
+static REFRESH_ASYNC: [std::sync::atomic::AtomicU64; 6 + JOIN_WHY.len()] = [const { std::sync::atomic::AtomicU64::new(0) }; 6 + JOIN_WHY.len()];
+
+/// Where [`Batch::join_front`] waited (index into the last part of
+/// [`REFRESH_ASYNC`]).
+const JOIN_WHY: [&str; 8] = ["a title copy", "a placed copy", "a step of ours", "a shader write", "a plane", "prelude uploads", "the last refreshes", "the end"];
+const JOIN_COPY: usize = 0;
+const JOIN_PLACED: usize = 1;
+const JOIN_RUN: usize = 2;
+const JOIN_WRITE: usize = 3;
+const JOIN_PLANE: usize = 4;
+const JOIN_PRELUDE: usize = 5;
+const JOIN_LAST: usize = 6;
+const JOIN_END: usize = 7;
+
+/// [`REFRESH_ASYNC`] for the frame-rate line.
+fn refresh_async_line(frames: f64) {
+    let n: Vec<u64> = REFRESH_ASYNC.iter().map(|n| n.swap(0, Ordering::Relaxed)).collect();
+    if n[0] == 0 {
+        return;
+    }
+    let ms = |i: usize| n[i] as f64 / 1e6 / frames;
+    let whys: Vec<String> =
+        JOIN_WHY.iter().enumerate().filter(|&(i, _)| n[6 + i] > 0).map(|(i, why)| format!("{why} {:.1}", n[6 + i] as f64 / frames)).collect();
+    tracing::info!(
+        "refreshes handed to the kept threads per frame (VICTORY_REFRESH_ASYNC={}): {:.1} handed over, the submitting thread {:.2} ms \
+         handing over, {:.2} ms waiting for them, {:.2} ms at other work meanwhile; the kept threads {:.2} ms in them; waited at: {}",
+        refresh_async(),
+        n[0] as f64 / frames,
+        ms(1),
+        ms(2),
+        ms(3),
+        n[4] as f64 / 1e3 / frames,
+        whys.join(", "),
+    );
 }
 
 thread_local! {
@@ -14587,6 +14699,8 @@ impl Batch {
 
     /// Emptied (the room kept) for the thread's next submission.
     fn give_back(mut self) {
+        self.join_front(JOIN_END);
+        self.beside_level = 0;
         self.flush_copy();
         self.refreshes.clear();
         self.index.clear();
@@ -14786,6 +14900,10 @@ impl Batch {
             &mut self.front_spans,
             &mut self.front_given,
         );
+        if self.beside_level > 0 {
+            self.refresh_front_beside(due);
+            return;
+        }
         self.refresh_front_spans(&mut due, |staging| staging.memory().1, &|staging| staging.refresh());
     }
 
@@ -14802,70 +14920,9 @@ impl Batch {
         let _flush = crate::timeline::span("refreshes of copies");
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
-        // Filter out spans known to copy nothing BEFORE `ask_ahead` and
-        // `wide_each_scoped` so clean buffers never inflate `GetWriteWatch`
-        // ranges, thread dispatch counts, `Arc<Shadow>` clones, or cross-core
-        // atomic contention on `FLUSHES[2]`.
-        let batch = crate::shadow::new_batch();
         let kept = crate::watch::is_kept();
         let mut lap = std::time::Instant::now();
-        // Very many are sifted on all threads with `VICTORY_FRONT_SIFT`.
-        const FEW: usize = 256;
-        let parallel_sift = front_sift() && !batch && self.front_spans.len() > FEW;
-        if !batch && !self.front_spans.is_empty() {
-            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
-        }
-        let mut all = 0usize;
-        if !batch && !parallel_sift {
-            // Fast path: resolve `(key, from, to)` -> `(span_idx, from, to)`,
-            // record `self.ahead`, and filter lock-free in a single pass with
-            // zero `Arc<Shadow>` clones and zero scratch `Vec` allocations.
-            let ahead_snap = &self.ahead_snap;
-            for (key, from, to) in self.front_spans.drain(..) {
-                let Some(&span_idx) = self.spans_at.get(&key) else {
-                    continue;
-                };
-                let Some((shadow, _, _)) = self.spans.get(span_idx) else {
-                    continue;
-                };
-                all += 1;
-                self.ahead.insert(key, (from, to));
-                if !shadow.nothing_new_with(ahead_snap, from, to - from) {
-                    self.front_dirty.push((span_idx, from, to));
-                }
-            }
-            let skipped = (all - self.front_dirty.len()) as u64;
-            if skipped != 0 {
-                FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
-            }
-        } else {
-            for (key, from, to) in self.front_spans.drain(..) {
-                let Some(&span_idx) = self.spans_at.get(&key) else {
-                    continue;
-                };
-                if span_idx >= self.spans.len() {
-                    continue;
-                }
-                all += 1;
-                self.ahead.insert(key, (from, to));
-                self.front_dirty.push((span_idx, from, to));
-            }
-            if parallel_sift {
-                sift_indexed(&mut self.front_dirty, &self.spans, &self.ahead_snap);
-            } else {
-                let mut same = crate::shadow::nothing_new_all(
-                    self.front_dirty.iter().map(|&(idx, from, to)| (&*self.spans[idx].0, from, to)),
-                )
-                .into_iter();
-                self.front_dirty.retain(|_| !same.next().unwrap_or(false));
-                let skipped = (all - self.front_dirty.len()) as u64;
-                if skipped != 0 {
-                    FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
-                }
-            }
-        }
-        FLUSHES[0].fetch_add(1, Ordering::Relaxed);
-        FLUSHES[1].fetch_add(all as u64, Ordering::Relaxed);
+        self.sift_front();
         if self.front_dirty.is_empty() && due.is_empty() {
             SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
             return;
@@ -14923,6 +14980,236 @@ impl Batch {
         SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
+    /// Of `self.front_spans`, into `self.front_dirty` as `(span_idx, from,
+    /// to)`, those not known to copy nothing; each is noted in `self.ahead`
+    /// ([`Batch::refresh_front_spans`], [`Batch::refresh_front_beside`]).
+    fn sift_front(&mut self) {
+        // Filter out spans known to copy nothing BEFORE `ask_ahead` and
+        // `wide_each_scoped` so clean buffers never inflate `GetWriteWatch`
+        // ranges, thread dispatch counts, `Arc<Shadow>` clones, or cross-core
+        // atomic contention on `FLUSHES[2]`.
+        let batch = crate::shadow::new_batch();
+        // Very many are sifted on all threads with `VICTORY_FRONT_SIFT`.
+        const FEW: usize = 256;
+        let parallel_sift = front_sift() && !batch && self.front_spans.len() > FEW;
+        if !batch && !self.front_spans.is_empty() {
+            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+        }
+        let mut all = 0usize;
+        if !batch && !parallel_sift {
+            // Fast path: resolve `(key, from, to)` -> `(span_idx, from, to)`,
+            // record `self.ahead`, and filter lock-free in a single pass with
+            // zero `Arc<Shadow>` clones and zero scratch `Vec` allocations.
+            let ahead_snap = &self.ahead_snap;
+            for (key, from, to) in self.front_spans.drain(..) {
+                let Some(&span_idx) = self.spans_at.get(&key) else {
+                    continue;
+                };
+                let Some((shadow, _, _)) = self.spans.get(span_idx) else {
+                    continue;
+                };
+                all += 1;
+                self.ahead.insert(key, (from, to));
+                if !shadow.nothing_new_with(ahead_snap, from, to - from) {
+                    self.front_dirty.push((span_idx, from, to));
+                }
+            }
+            let skipped = (all - self.front_dirty.len()) as u64;
+            if skipped != 0 {
+                FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+            }
+        } else {
+            for (key, from, to) in self.front_spans.drain(..) {
+                let Some(&span_idx) = self.spans_at.get(&key) else {
+                    continue;
+                };
+                if span_idx >= self.spans.len() {
+                    continue;
+                }
+                all += 1;
+                self.ahead.insert(key, (from, to));
+                self.front_dirty.push((span_idx, from, to));
+            }
+            if parallel_sift {
+                sift_indexed(&mut self.front_dirty, &self.spans, &self.ahead_snap);
+            } else {
+                let mut same = crate::shadow::nothing_new_all(
+                    self.front_dirty.iter().map(|&(idx, from, to)| (&*self.spans[idx].0, from, to)),
+                )
+                .into_iter();
+                self.front_dirty.retain(|_| !same.next().unwrap_or(false));
+                let skipped = (all - self.front_dirty.len()) as u64;
+                if skipped != 0 {
+                    FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+                }
+            }
+        }
+        FLUSHES[0].fetch_add(1, Ordering::Relaxed);
+        FLUSHES[1].fetch_add(all as u64, Ordering::Relaxed);
+    }
+
+    /// [`Batch::refresh_front_spans`] with the copies handed to the kept
+    /// threads ([`refresh_async`]): sifted and asked about here, as there,
+    /// then left to them; [`Batch::join_front`] waits for them.
+    fn refresh_front_beside(&mut self, due: Vec<std::sync::Arc<crate::texture::Staging>>) {
+        self.front_dirty.clear();
+        self.front = true;
+        let started = std::time::Instant::now();
+        let kept = crate::watch::is_kept();
+        let mut lap = std::time::Instant::now();
+        self.sift_front();
+        if self.front_dirty.is_empty() && due.is_empty() {
+            SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            return;
+        }
+        FRONT[0].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        lap = std::time::Instant::now();
+        let ahead = !kept && self.front_dirty.len() > 1;
+        let mut asked = false;
+        if ahead {
+            let ranges: Vec<(usize, usize)> = self
+                .front_dirty
+                .iter()
+                .filter(|&&(idx, _, _)| self.spans[idx].0.asked_ahead())
+                .map(|&(_, from, to)| (from, to))
+                .collect();
+            FRONT[3].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+            if !ranges.is_empty() {
+                crate::watch::ask_ahead(&ranges);
+                asked = true;
+            }
+        }
+        FRONT[1].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        FLUSHES[3].fetch_add(self.front_dirty.len() as u64, Ordering::Relaxed);
+        let copies: Vec<_> = self.front_dirty.iter().map(|&(idx, from, to)| (self.spans[idx].0.clone(), from, to)).collect();
+        self.begin_beside(copies, due, asked, started);
+    }
+
+    /// `copies` and `textures` refreshed on the kept threads from now on
+    /// ([`refresh_async`]), the write watch asked ahead for them if `asked`;
+    /// `started`: when the submitting thread began with them.
+    fn begin_beside(
+        &mut self,
+        copies: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+        mut textures: Vec<std::sync::Arc<crate::texture::Staging>>,
+        asked: bool,
+        started: std::time::Instant,
+    ) {
+        // (One at a time: a submission's are joined before the next begin.)
+        self.join_front(JOIN_END);
+        let mut read = ByCopy::default();
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(copies.len());
+        for (shadow, from, to) in &copies {
+            read.insert(std::sync::Arc::as_ptr(shadow) as usize, ());
+            ranges.push((*from, *to));
+        }
+        ranges.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+        for (from, to) in ranges {
+            match merged.last_mut() {
+                Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                _ => merged.push((from, to)),
+            }
+        }
+        if textures.len() > 1 && !copies.is_empty() && crate::asked_for!("VICTORY_LARGE_TEXTURE_FIRST") {
+            largest_first(&mut textures, |staging| staging.memory().1);
+        }
+        let with_textures = !textures.is_empty();
+        // Some four pieces a thread: each piece's end takes a lock.
+        let threads = crate::shadow::kept_threads().max(1);
+        let per = copies.len().div_ceil(threads * 4).max(crate::shadow::wide_chunk()).max(1);
+        let mut jobs: Vec<Box<dyn FnOnce() + Send>> = Vec::with_capacity(textures.len() + copies.len().div_ceil(per));
+        // The textures first: they are the longer pieces.
+        for staging in textures {
+            jobs.push(Box::new(move || staging.refresh()));
+        }
+        let mut copies = copies.into_iter().peekable();
+        while copies.peek().is_some() {
+            let piece: Vec<_> = copies.by_ref().take(per).collect();
+            jobs.push(Box::new(move || {
+                for (shadow, from, to) in piece {
+                    Self::update_beside(&shadow, from, to);
+                }
+            }));
+        }
+        let work = crate::shadow::run_beside(jobs);
+        let began = std::time::Instant::now();
+        REFRESH_ASYNC[0].fetch_add(1, Ordering::Relaxed);
+        REFRESH_ASYNC[1].fetch_add((began - started).as_nanos() as u64, Ordering::Relaxed);
+        SPLIT[6].fetch_add((began - started).as_nanos() as u64, Ordering::Relaxed);
+        self.beside = Some(FrontBeside {
+            work,
+            began,
+            copies: read,
+            ranges: merged,
+            textures: with_textures,
+            asked_ahead: asked,
+        });
+    }
+
+    /// [`Batch::update`] on a kept thread ([`refresh_async`]): its time is
+    /// the kept threads', not the submission's preparing.
+    fn update_beside(shadow: &crate::shadow::Shadow, from: usize, to: usize) {
+        let started = std::time::Instant::now();
+        let _one = crate::timeline::span("a copy's refresh");
+        let copied = shadow.update(from, to - from);
+        let us = started.elapsed().as_micros() as u64;
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::range(from, to - from, us, 0);
+        REFRESH_ASYNC[4].fetch_add(us, Ordering::Relaxed);
+        PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+    }
+
+    /// Waits for the refreshes handed to the kept threads, if any
+    /// ([`refresh_async`]); `why`: where ([`JOIN_WHY`]).
+    fn join_front(&mut self, why: usize) {
+        let Some(front) = self.beside.take() else {
+            return;
+        };
+        let waiting = std::time::Instant::now();
+        front.work.join();
+        if front.asked_ahead {
+            crate::watch::ask_ahead_done();
+        }
+        let waited = waiting.elapsed().as_nanos() as u64;
+        REFRESH_ASYNC[2].fetch_add(waited, Ordering::Relaxed);
+        REFRESH_ASYNC[3].fetch_add(waiting.saturating_duration_since(front.began).as_nanos() as u64, Ordering::Relaxed);
+        REFRESH_ASYNC[6 + why.min(JOIN_WHY.len() - 1)].fetch_add(1, Ordering::Relaxed);
+        SPLIT[6].fetch_add(waited, Ordering::Relaxed);
+        FRONT[2].fetch_add(waited, Ordering::Relaxed);
+    }
+
+    /// Whether step `step` of a list must wait for the refreshes on the kept
+    /// threads ([`refresh_async`]), and why ([`JOIN_WHY`]). `taken`: it is
+    /// done on the card. Steps that only read title memory, or note a
+    /// refresh, do not wait: neither writes what the refreshes read or write.
+    fn front_blocks(&self, step: &Step, taken: bool) -> Option<usize> {
+        let front = self.beside.as_ref()?;
+        let level = self.beside_level;
+        match step {
+            Step::Refresh(..) | Step::Fill(..) | Step::Texture(_) => None,
+            // (Not made on the CPU: it writes nothing here.)
+            Step::Copy(..) if taken => None,
+            &Step::Copy(dst, _, len) => {
+                // The copy writes title memory: they must have read it first,
+                // and no texture's memory is known here. Without the
+                // submission's one asking, the flush behind the copy asks the
+                // write watch anew, which they may be answered from.
+                let free = level >= 2 && !front.textures && crate::watch::is_kept() && !front.reads(dst, dst + len);
+                (!free).then_some(JOIN_COPY)
+            }
+            Step::Placed(_) => Some(JOIN_PLACED),
+            Step::Run(_) | Step::Host(..) => Some(JOIN_RUN),
+            // Its refresh comes first, and the range is taken out of later
+            // refreshes ([`crate::shadow::Shadow::writing`]).
+            Step::GpuWrite(shadow, ..) => {
+                let free = level >= 2 && !front.copies.contains_key(&(std::sync::Arc::as_ptr(shadow) as usize));
+                (!free).then_some(JOIN_WRITE)
+            }
+            Step::Plane(..) => Some(JOIN_PLANE),
+        }
+    }
+
     /// Before the steps of `runs` ([`ahead_of_writes`]); copies and fills
     /// that `taken` names are not done on the CPU.
     fn refresh_ahead(&mut self, runs: &[&HostList], taken: impl Fn(&HostList, usize) -> bool) {
@@ -14975,6 +15262,10 @@ impl Batch {
             let ns = started.elapsed().as_nanos() as u64;
             SPLIT[6].fetch_add(ns, Ordering::Relaxed);
             SPLIT[9].fetch_add(ns, Ordering::Relaxed);
+            return;
+        }
+        if self.beside_level > 0 {
+            self.begin_beside(due, Vec::new(), false, started);
             return;
         }
         let before = PREPARING[0].load(Ordering::Relaxed);
@@ -20783,6 +21074,411 @@ mod refresh_tests {
             best_ms,
             clean_sum_ms / measured,
         );
+    }
+
+    /// `VICTORY_REFRESH_ASYNC` oracle: a list's steps as a submission runs
+    /// them (front refresh, steps, fills, the join, the last refreshes) at
+    /// levels 0, 1 and 2, with a title thread writing growing 8-byte numbers
+    /// into the copies' title memory (write-watched, and a view the guards
+    /// guard) all along. The steps: refreshes of 48 copies; title copies into
+    /// a quarter of them with their refreshes behind; and at the end of the
+    /// steps, refreshes of four 1 MiB copies each followed by a shader write
+    /// into all of it, which the test fills with a new number before the
+    /// submission (so only a refresh before the shader write leaves the copy
+    /// holding it). Checked right after the last refreshes, before anything
+    /// else waits: every word of every copy holds at least what title memory
+    /// held when the submission began, the copied ranges exactly the bytes
+    /// copied, the shader-written ranges what the test filled them with; and
+    /// at the end, with the writer stopped, every copy equals title memory.
+    /// Half the rounds ask as a submission does (`ask_once`), half not.
+    #[test]
+    fn refresh_async_keeps_copies_exact_under_racing_writes() {
+        use super::{JOIN_LAST, Step};
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+        const COPIES: usize = 48;
+        const EACH: usize = 2 * PAGE;
+        const WRITTEN: usize = 4;
+        const BIG: usize = 16 * PAGE;
+        const COPIED: usize = 4096;
+        const ROUNDS: usize = 18;
+        let Some(host) = super::host() else {
+            eprintln!("no D3D12 device: skipped");
+            return;
+        };
+        let _view = crate::watch::one_view_test();
+        let mut random = Random(0x5eed_a5c0_1234_9876);
+        // Half of the copies' title memory write-watched, half a view.
+        let watched = title(COPIES / 2 * EACH, false);
+        let views = title(COPIES / 2 * EACH, true);
+        let big = title(WRITTEN * BIG, false);
+        let source = memory(COPIES * COPIED) as usize;
+        let start_of = |i: usize| if i < COPIES / 2 { watched + i * EACH } else { views + (i - COPIES / 2) * EACH };
+        let copies: Vec<(Arc<Shadow>, usize, *mut u8)> = (0..COPIES)
+            .map(|i| {
+                let start = start_of(i);
+                let data = memory(EACH);
+                let s = Shadow::unbacked(start as u64, data, EACH as u64, false);
+                s.update(start, EACH);
+                s.update(start, EACH);
+                (s, start, data)
+            })
+            .collect();
+        // The racing writer: the first page of each copy's title memory.
+        let stop = Arc::new(AtomicBool::new(false));
+        let version = Arc::new(AtomicU64::new(1));
+        let racy: Vec<usize> = (0..COPIES).map(start_of).collect();
+        let writer = {
+            let (stop, version, racy) = (stop.clone(), version.clone(), racy.clone());
+            std::thread::spawn(move || {
+                let mut random = Random(0x0dd_ba11_c0ffee);
+                while !stop.load(Relaxed) {
+                    let at = racy[random.below(racy.len())] + random.below(PAGE / 8) * 8;
+                    let v = version.fetch_add(1, Relaxed);
+                    // SAFETY: title memory of the test's, 8-byte aligned.
+                    unsafe { (at as *mut u64).write_volatile(v) };
+                }
+            })
+        };
+        let read = |at: usize| -> u64 {
+            // SAFETY: memory of the test's, 8-byte aligned.
+            unsafe { (at as *const u64).read_volatile() }
+        };
+        let mut caught = Vec::new();
+        for round in 0..ROUNDS {
+            let level = (round % 3) as u8;
+            let ask = round % 2 == 0;
+            let _one = one_submission();
+            let list = host.new_list().expect("a host list");
+            // The copies shaders write: new each round (a shader write's
+            // range stays out of later refreshes).
+            let shaded: Vec<(Arc<Shadow>, usize, *mut u8)> = (0..WRITTEN)
+                .map(|w| {
+                    let start = big + w * BIG;
+                    let data = memory(BIG);
+                    let s = Shadow::unbacked(start as u64, data, BIG as u64, false);
+                    s.update(start, BIG);
+                    (s, start, data)
+                })
+                .collect();
+            // Title memory written after the copies took it, before the
+            // submission: only a refresh ahead of the shader write takes it.
+            let mark = version.fetch_add(1, Relaxed);
+            for (_, start, _) in &shaded {
+                for word in 0..BIG / 8 {
+                    // SAFETY: title memory of the test's.
+                    unsafe { ((start + word * 8) as *mut u64).write_volatile(mark) };
+                }
+            }
+            // The copies made by title copies this round, and their bytes.
+            let targets: Vec<usize> = (0..COPIES).filter(|_| random.below(4) == 0).collect();
+            for (n, &i) in targets.iter().enumerate() {
+                for word in 0..COPIED / 8 {
+                    // SAFETY: the test's own source memory.
+                    unsafe { ((source + i * COPIED + word * 8) as *mut u64).write_volatile(((round as u64) << 48) | ((n as u64) << 32) | word as u64) };
+                }
+            }
+            {
+                let mut deferred = list.deferred();
+                for (s, start, _) in &copies {
+                    let from = random.below(EACH / 2);
+                    deferred.copies.push(Step::Refresh(s.clone(), *start, EACH));
+                    deferred.copies.push(Step::Refresh(s.clone(), start + from, EACH - from));
+                }
+                for &i in &targets {
+                    let dst = start_of(i) + PAGE;
+                    deferred.copies.push(Step::Copy(dst, source + i * COPIED, COPIED));
+                    deferred.copies.push(Step::Refresh(copies[i].0.clone(), start_of(i), EACH));
+                }
+                for (s, start, _) in &shaded {
+                    deferred.copies.push(Step::Refresh(s.clone(), *start, BIG));
+                    deferred.copies.push(Step::GpuWrite(s.clone(), *start, BIG));
+                }
+            }
+            // What title memory holds as the submission begins.
+            let floor: Vec<Vec<u64>> = (0..COPIES).map(|i| (0..EACH / 8).map(|w| read(start_of(i) + w * 8)).collect()).collect();
+            if ask {
+                let ranges: Vec<(usize, usize)> =
+                    copies.iter().map(|c| (c.1, c.1 + EACH)).chain(shaded.iter().map(|c| (c.1, c.1 + BIG))).collect();
+                crate::watch::ask_once(&ranges);
+            }
+            let mut batch = Batch::default();
+            batch.beside_level = level;
+            batch.refresh_front(&[&list], &[]);
+            list.run_deferred(&mut batch, &[], 0, |_| false);
+            batch.fill();
+            batch.join_front(JOIN_LAST);
+            batch.flush();
+            // Checked before anything else waits for the kept threads.
+            for (i, (_, start, data)) in copies.iter().enumerate() {
+                for w in 0..EACH / 8 {
+                    // SAFETY: the copy's own memory.
+                    let got = unsafe { (data.add(w * 8) as *const u64).read_volatile() };
+                    let at = start + w * 8;
+                    let copied = targets.contains(&i) && (PAGE..PAGE + COPIED).contains(&(w * 8));
+                    let want = if copied { read(source + i * COPIED + (w * 8 - PAGE)) } else { floor[i][w] };
+                    if (copied && got != want) || (!copied && got < want) {
+                        caught.push(format!("round {round} level {level} ask {ask}: copy {i} word {at:#x}: {got:#x}, title held {want:#x}"));
+                        break;
+                    }
+                }
+            }
+            for (w, (_, start, data)) in shaded.iter().enumerate() {
+                for word in (0..BIG / 8).step_by(61) {
+                    // SAFETY: the copy's own memory.
+                    let got = unsafe { (data.add(word * 8) as *const u64).read_volatile() };
+                    if got != mark {
+                        caught.push(format!("round {round} level {level} ask {ask}: shader-written copy {w} word {:#x}: {got:#x}, title held {mark:#x}", start + word * 8));
+                        break;
+                    }
+                }
+            }
+            if ask {
+                crate::watch::ask_once_end();
+            }
+            batch.give_back();
+            drop(list);
+        }
+        stop.store(true, Relaxed);
+        writer.join().unwrap();
+        // Quiet: one more refresh of every copy, at the last level, leaves
+        // them equal to title memory.
+        {
+            let _one = one_submission();
+            let list = host.new_list().expect("a host list");
+            for (s, start, _) in &copies {
+                list.deferred().copies.push(Step::Refresh(s.clone(), *start, EACH));
+            }
+            let mut batch = Batch::default();
+            batch.beside_level = 2;
+            batch.refresh_front(&[&list], &[]);
+            list.run_deferred(&mut batch, &[], 0, |_| false);
+            batch.join_front(JOIN_LAST);
+            batch.flush();
+            for (i, (_, start, data)) in copies.iter().enumerate() {
+                // SAFETY: the copy's and the title's memory, the test's own.
+                let (got, want) = unsafe { (std::slice::from_raw_parts(*data, EACH), std::slice::from_raw_parts(*start as *const u8, EACH)) };
+                if got != want {
+                    caught.push(format!("quiet: copy {i} at {start:#x} differs from title memory"));
+                }
+            }
+            batch.give_back();
+        }
+        assert!(caught.is_empty(), "{} wrong copies, first: {}", caught.len(), caught.iter().take(8).cloned().collect::<Vec<_>>().join("; "));
+    }
+
+    /// `VICTORY_REFRESH_ASYNC` native replay: the submitting thread's time
+    /// over a list shaped as the game's (`BENCH_COPIES` refreshes of copies
+    /// of view memory, default 1,500 of 16 to 256 KiB, a third of them
+    /// written each round; `BENCH_FILLS` fills of 512 bytes from title
+    /// memory, default 400; `BENCH_WRITES` shader writes into copies the
+    /// front does not refresh, default 16), with what makes the game's
+    /// refreshes wait: a title thread writing the views (faults into the
+    /// guards' handler), `BENCH_CHURN` threads (default 4) mapping and
+    /// unmapping views told to the guards, and `BENCH_TITLE` threads
+    /// (default 2) refreshing other copies of the same memory, as the
+    /// title's threads and other submissions do. Arms by level, ABBA:
+    /// 0 1 2 2 1 0, twice; `BENCH_ROUNDS` submissions each (default 40).
+    /// Prints per arm the median and mean of the steps' wall time (front
+    /// refresh to the last refreshes, as the split line's "lists' steps"),
+    /// the refresh part of it (the split line's "refreshes"), and the
+    /// waits. Run alone: `--ignored --nocapture refresh_async_bench`.
+    #[test]
+    #[ignore = "benchmark; run in its own process"]
+    fn refresh_async_bench() {
+        use super::{JOIN_LAST, REFRESH_ASYNC, SPLIT, Step};
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+        use std::time::{Duration, Instant};
+        let env = |name: &str, default: usize| std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default);
+        let Some(host) = super::host() else {
+            eprintln!("no D3D12 device: skipped");
+            return;
+        };
+        let _view = crate::watch::one_view_test();
+        let (copies, rounds, fills, writes) = (env("BENCH_COPIES", 1500), env("BENCH_ROUNDS", 40), env("BENCH_FILLS", 400), env("BENCH_WRITES", 16));
+        let mut random = Random(0x5eed_1234_abcd_0042);
+        let sizes: Vec<usize> = (0..copies).map(|_| (16 << 10) << random.below(5)).collect();
+        let total: usize = sizes.iter().sum::<usize>().div_ceil(PAGE) * PAGE + PAGE;
+        let source = title(total, true);
+        let copy = memory(total);
+        let mut at = 0;
+        let ranges: Vec<(Arc<Shadow>, usize, usize)> = sizes
+            .iter()
+            .map(|&len| {
+                let start = source + at;
+                // SAFETY: inside the test's own copy.
+                let r = (Shadow::unbacked(start as u64, unsafe { copy.add(at) }, len as u64, false), start, len);
+                at += len;
+                r
+            })
+            .collect();
+        // Other copies of the same memory, refreshed by the title's threads.
+        let others: Arc<Vec<(Arc<Shadow>, usize, usize)>> = Arc::new({
+            let copy = memory(total) as usize;
+            ranges.iter().map(|(_, start, len)| (Shadow::unbacked(*start as u64, (copy + (start - source)) as *mut u8, *len as u64, false), *start, *len)).collect()
+        });
+        // Fills' title memory (write-watched) and upload memory.
+        let fill_from = title(fills.max(1) * 4096, false);
+        let fill_to = memory(fills.max(1) * 4096) as usize;
+        // Copies shaders write (not refreshed in front).
+        let shaded_title = title(writes.max(1) * PAGE, false);
+        let shaded: Vec<(Arc<Shadow>, usize)> = (0..writes)
+            .map(|w| {
+                let start = shaded_title + w * PAGE;
+                (Shadow::unbacked(start as u64, memory(PAGE), PAGE as u64, false), start)
+            })
+            .collect();
+        for (shadow, start, len) in ranges.iter().chain(others.iter()) {
+            shadow.update(*start, *len);
+        }
+        let done = Arc::new(AtomicBool::new(false));
+        let churners: Vec<_> = (0..env("BENCH_CHURN", 4))
+            .map(|_| {
+                let done = done.clone();
+                std::thread::spawn(move || {
+                    use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+                    const SPAN: usize = 64 << 10;
+                    // SAFETY: a section of this thread's own.
+                    unsafe {
+                        let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, SPAN as u32, std::ptr::null());
+                        assert!(!section.is_null());
+                        let mut n = 0usize;
+                        while !done.load(Relaxed) {
+                            let view = {
+                                let _change = crate::title_memory_remapping();
+                                let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SPAN);
+                                assert!(!view.Value.is_null());
+                                crate::title_memory_remapped(view.Value as usize, SPAN);
+                                view
+                            };
+                            (view.Value as *mut u8).add(n * 4096 % SPAN).write_volatile(n as u8);
+                            {
+                                let _change = crate::title_memory_remapping();
+                                crate::title_memory_unmapping(view.Value as usize, SPAN);
+                                UnmapViewOfFile(view);
+                            }
+                            n += 1;
+                            // Some 3-6 views a millisecond in all, as the game.
+                            std::thread::sleep(Duration::from_micros(500));
+                        }
+                    }
+                })
+            })
+            .collect();
+        let writer = {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                let mut random = Random(0x0bad_cafe_0123_4567);
+                let mut n = 1u64;
+                while !done.load(Relaxed) {
+                    for _ in 0..20 {
+                        let page = random.below(total / 4096 - 1);
+                        // SAFETY: title memory of the test's own, in a view.
+                        unsafe { ((source + page * 4096 + 8) as *mut u64).write_volatile(n) };
+                        n += 1;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            })
+        };
+        let title_threads: Vec<_> = (0..env("BENCH_TITLE", 2))
+            .map(|t| {
+                let (done, others) = (done.clone(), others.clone());
+                std::thread::spawn(move || {
+                    let mut random = Random(0x7177_1e00 + t as u64);
+                    while !done.load(Relaxed) {
+                        for _ in 0..32 {
+                            let (shadow, start, len) = &others[random.below(others.len())];
+                            shadow.update(*start, *len);
+                        }
+                        std::thread::sleep(Duration::from_micros(200));
+                    }
+                })
+            })
+            .collect();
+        let order: [u8; 12] = [0, 1, 2, 2, 1, 0, 0, 1, 2, 2, 1, 0];
+        let mut by_level: [Vec<f64>; 3] = Default::default();
+        for (arm, &level) in order.iter().enumerate() {
+            REFRESH_ASYNC.iter().for_each(|n| n.store(0, Relaxed));
+            let split_before = SPLIT[6].load(Relaxed);
+            let mut walls = Vec::with_capacity(rounds);
+            let began = Instant::now();
+            for round in 0..rounds {
+                // A third of the copies written since the last round.
+                for (_, start, len) in ranges.iter().skip(round % 3).step_by(3) {
+                    for page in (*start..*start + *len).step_by(4096) {
+                        // SAFETY: title memory of the test's own.
+                        unsafe { (page as *mut u8).write_volatile(round as u8 + 1) };
+                    }
+                }
+                for f in 0..fills {
+                    // SAFETY: title memory of the test's own.
+                    unsafe { ((fill_from + f * 4096) as *mut u64).write_volatile(round as u64) };
+                }
+                let list = host.new_list().expect("a host list");
+                {
+                    let mut deferred = list.deferred();
+                    for (shadow, start, len) in &ranges {
+                        deferred.copies.push(Step::Refresh(shadow.clone(), *start, *len));
+                    }
+                    for f in 0..fills {
+                        deferred.copies.push(Step::Fill(fill_to + f * 4096, fill_from + f * 4096, 512, None));
+                    }
+                    for (shadow, start) in &shaded {
+                        deferred.copies.push(Step::GpuWrite(shadow.clone(), *start, PAGE));
+                    }
+                }
+                let _one = one_submission();
+                let asked: Vec<(usize, usize)> = ranges.iter().map(|r| (r.1, r.1 + r.2)).collect();
+                crate::watch::ask_once(&asked);
+                let started = Instant::now();
+                let mut batch = Batch::default();
+                batch.beside_level = level;
+                batch.refresh_front(&[&list], &[]);
+                list.run_deferred(&mut batch, &[], 0, |_| false);
+                batch.fill();
+                batch.join_front(JOIN_LAST);
+                batch.flush();
+                walls.push(started.elapsed().as_secs_f64() * 1e3);
+                crate::watch::ask_once_end();
+                batch.give_back();
+            }
+            let took = began.elapsed().as_secs_f64() * 1e3 / rounds as f64;
+            let refresh = SPLIT[6].load(Relaxed).saturating_sub(split_before) as f64 / 1e6 / rounds as f64;
+            let n: Vec<f64> = REFRESH_ASYNC.iter().map(|n| n.load(Relaxed) as f64).collect();
+            let mut sorted = walls.clone();
+            sorted.sort_by(f64::total_cmp);
+            let median = sorted[sorted.len() / 2];
+            let mean = walls.iter().sum::<f64>() / walls.len() as f64;
+            by_level[usize::from(level)].push(median);
+            println!(
+                "[async bench] arm {arm} level {level}: steps median {median:.3} ms, mean {mean:.3} ms, refresh part {refresh:.3} ms; \
+                 handing over {:.3} ms, waiting {:.3} ms, meanwhile {:.3} ms, kept threads {:.3} ms a round; waits at: copy {:.0} \
+                 write {:.0} last {:.0}; round with title writes {took:.2} ms",
+                n[1] / 1e6 / rounds as f64,
+                n[2] / 1e6 / rounds as f64,
+                n[3] / 1e6 / rounds as f64,
+                n[4] / 1e3 / rounds as f64,
+                n[6],
+                n[9],
+                n[12],
+            );
+        }
+        done.store(true, Relaxed);
+        for t in churners.into_iter().chain([writer]).chain(title_threads) {
+            t.join().unwrap();
+        }
+        for (level, medians) in by_level.iter().enumerate() {
+            println!("[async bench] level {level}: arm medians {medians:.3?}");
+        }
+        // The copies hold title memory, quiet.
+        let _one = one_submission();
+        for (i, (shadow, start, len)) in ranges.iter().enumerate() {
+            shadow.update(*start, *len);
+            let last = (len - 1) / 4096 * 4096;
+            // SAFETY: the test's own memory.
+            let (held, title) = unsafe { (copy.add(start - source + last).read_volatile(), ((start + last) as *const u8).read_volatile()) };
+            assert_eq!(held, title, "copy {i}");
+        }
     }
 }
 
