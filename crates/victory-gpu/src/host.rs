@@ -5025,7 +5025,7 @@ enum Step {
 struct Deferred {
     framegen_camera: crate::streamline::fsr::camera::Recording,
     /// Destination, source, bytes.
-    copies: Vec<Step>,
+    copies: Steps,
     uploads: Vec<ID3D12Resource>,
     /// Copy sources from [`HostList::upload`]'s pool: the buffer, its size
     /// class, whether it is a shared buffer. Given back to the pool when the
@@ -5051,7 +5051,11 @@ struct Deferred {
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
-    refreshed: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    /// (Its set kept over a reset as `copies`' steps, [`deflist`].)
+    refreshed: deflist::Kept<Ranges>,
+    /// The bytes of `copies` and `refreshed` at the last reset, in
+    /// [`deflist::KEPT`].
+    kept_bytes: [usize; 2],
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
@@ -5120,7 +5124,7 @@ impl Deferred {
     /// The steps recorded last write title memory: what was brought up to
     /// date before them is not any more.
     fn title_written(&mut self) {
-        self.refreshed.clear();
+        self.refreshed.now.clear();
         self.gpu_written.clear();
         self.filled.clear();
         self.constants.clear();
@@ -5142,7 +5146,7 @@ impl Deferred {
         self.upload_bytes = 0;
         self.kept.clear();
         self.bound.clear();
-        self.refreshed.clear();
+        self.refreshed.now.clear();
         self.gpu_written.clear();
         self.filled.clear();
         self.constants.clear();
@@ -5159,6 +5163,14 @@ impl Deferred {
         self.placed_written.clear();
         self.placed_cbv = None;
         self.held.clear();
+        // The buffers of the steps and ranges: with `VICTORY_DEFLIST_POOL`
+        // a big one goes back to the pool, the list keeps a small one.
+        if let Some(policies) = deflist_pool() {
+            self.copies.0.reset(&STEP_SPARES.0, &policies.steps);
+            self.refreshed.reset(&RANGE_SPARES, &policies.ranges);
+        }
+        deflist::retally(&deflist::KEPT[0], &mut self.kept_bytes[0], self.copies.0.bytes());
+        deflist::retally(&deflist::KEPT[1], &mut self.kept_bytes[1], self.refreshed.bytes());
     }
 }
 
@@ -5171,7 +5183,107 @@ impl Drop for Deferred {
         uav_pool::retire_uavs(uavs);
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+        deflist::retally(&deflist::KEPT[0], &mut self.kept_bytes[0], 0);
+        deflist::retally(&deflist::KEPT[1], &mut self.kept_bytes[1], 0);
     }
+}
+
+/// A host list's steps (`Deferred::copies`), read and changed as a `Vec`;
+/// [`Steps::push`] moves a recording that outgrows the list's own buffer to
+/// a pooled one, with `VICTORY_DEFLIST_POOL` ([`deflist`]).
+#[derive(Default)]
+struct Steps(deflist::Kept<Vec<Step>>);
+
+impl Steps {
+    #[inline]
+    fn push(&mut self, step: Step) {
+        if self.0.now.len() == self.0.now.capacity()
+            && let Some(policies) = deflist_pool()
+        {
+            self.0.before_add(&STEP_SPARES.0, &policies.steps);
+        }
+        self.0.now.push(step);
+    }
+}
+
+impl std::ops::Deref for Steps {
+    type Target = Vec<Step>;
+    fn deref(&self) -> &Vec<Step> {
+        &self.0.now
+    }
+}
+
+impl std::ops::DerefMut for Steps {
+    fn deref_mut(&mut self) -> &mut Vec<Step> {
+        &mut self.0.now
+    }
+}
+
+impl<'a> IntoIterator for &'a Steps {
+    type Item = &'a Step;
+    type IntoIter = std::slice::Iter<'a, Step>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.now.iter()
+    }
+}
+
+/// `Deferred::refreshed`'s set.
+type Ranges = std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>;
+
+/// A pool of empty step buffers ([`deflist::Spares`]).
+struct Pooled<B>(Mutex<deflist::Spares<B>>);
+
+// SAFETY: the pool holds only emptied buffers (`Spares::give` empties them):
+// no `Step` or key is in it, only capacity of the global allocator, which any
+// thread may use and free.
+unsafe impl Sync for Pooled<Vec<Step>> {}
+
+/// Big step buffers no host list holds (`VICTORY_DEFLIST_POOL`).
+static STEP_SPARES: Pooled<Vec<Step>> = Pooled(Mutex::new(deflist::Spares::new()));
+/// Big range sets no host list holds (`VICTORY_DEFLIST_POOL`).
+static RANGE_SPARES: Mutex<deflist::Spares<Ranges>> = Mutex::new(deflist::Spares::new());
+
+/// Whether host lists keep only a small buffer of steps and of refreshed
+/// ranges over a reset, a recording that needs more taking a big one from a
+/// pool all lists share (`VICTORY_DEFLIST_POOL=1`, or the steps' pool in MiB;
+/// off by default). Read once, when a list first needs it.
+///
+/// Each list kept the capacity of the largest recording it ever served, and
+/// the idle pool hands every list to light and heavy title lists in turn:
+/// some 600 lists of up to 1.3 MB of steps and 400 KB of ranges, ~0.97 GB of
+/// our heap in shift 17 H1 (`defer_refresh`, `constants_held`).
+fn deflist_pool() -> Option<&'static deflist::Policies> {
+    static ON: OnceLock<Option<deflist::Policies>> = OnceLock::new();
+    ON.get_or_init(|| {
+        // As `crate::switch::on`: the live settings' value first.
+        let value = match crate::live::lookup("VICTORY_DEFLIST_POOL") {
+            Some(live) => live,
+            None => std::env::var("VICTORY_DEFLIST_POOL").ok(),
+        };
+        let policies = deflist::policies(value.as_deref());
+        if let Some(p) = &policies {
+            tracing::info!(
+                small_steps_kib = p.steps.small >> 10,
+                steps_pool_mib = p.steps.most >> 20,
+                ranges_pool_mib = p.ranges.most >> 20,
+                "host lists keep small deferred buffers over a reset, big ones pooled (VICTORY_DEFLIST_POOL)"
+            );
+        }
+        policies
+    })
+    .as_ref()
+}
+
+/// For the memory line: bytes of steps and ranges host lists held at their
+/// last reset, and the two pools' counts.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn deflist_counts() -> ([u64; 2], [deflist::Counts; 2]) {
+    let steps = STEP_SPARES.0.lock().unwrap_or_else(|e| e.into_inner()).counts();
+    let ranges = RANGE_SPARES.lock().unwrap_or_else(|e| e.into_inner()).counts();
+    (
+        [deflist::KEPT[0].load(Ordering::Relaxed), deflist::KEPT[1].load(Ordering::Relaxed)],
+        [steps, ranges],
+    )
 }
 
 /// Whether a queue's submissions go to the card without a wait for each
@@ -8089,6 +8201,7 @@ mod bus;
 mod bulk;
 mod card_async;
 mod card_steps;
+mod deflist;
 #[cfg(feature = "diagnostics")]
 mod fill_wait;
 #[cfg(feature = "diagnostics")]
@@ -13097,7 +13210,10 @@ impl HostList {
     ) {
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if deferred.refreshed.insert(key) {
+        if let Some(policies) = deflist_pool() {
+            deferred.refreshed.before_add(&RANGE_SPARES, &policies.ranges);
+        }
+        if deferred.refreshed.now.insert(key) {
             deferred
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len));

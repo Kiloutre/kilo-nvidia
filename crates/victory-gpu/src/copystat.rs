@@ -1412,6 +1412,29 @@ fn log_memory() {
         crate::shadow::GROWN[1].load(Relaxed),
         crate::shadow::GROWN[2].load(Relaxed),
     );
+    // Host lists' deferred buffers (`crate::host::deflist`): what lists hold
+    // over their resets, and with `VICTORY_DEFLIST_POOL` the pools.
+    let (kept, [steps, ranges]) = crate::host::deflist_counts();
+    tracing::info!(
+        "memory, host lists' deferred buffers: held by lists at their last reset: steps {:.0} MB, \
+         refreshed ranges {:.0} MB; pooled (VICTORY_DEFLIST_POOL): steps {} buffers {:.0} MB, ranges {} \
+         sets {:.0} MB; since the start, steps / ranges: {} / {} taken from the pool, {} / {} made \
+         (pool empty), {} / {} given back, {} / {} freed (pool full or too large)",
+        mb(kept[0]),
+        mb(kept[1]),
+        steps.pooled,
+        mb(steps.pooled_bytes as u64),
+        ranges.pooled,
+        mb(ranges.pooled_bytes as u64),
+        steps.taken,
+        ranges.taken,
+        steps.made,
+        ranges.made,
+        steps.given,
+        ranges.given,
+        steps.freed,
+        ranges.freed,
+    );
     if crate::shadow::grow() {
         log_heap_elsewhere();
     }
