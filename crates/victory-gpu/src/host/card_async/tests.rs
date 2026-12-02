@@ -72,6 +72,20 @@ fn send_with(
     declared: &[(usize, Vec<(usize, usize)>)],
     level: u8,
 ) -> CardPlan {
+    send_joining(host, set, dirty, declared, level, false)
+}
+
+/// [`send_with`]; `join`: as a submission sent ahead with `VICTORY_CARD_SYNC_JOIN` on (an upload
+/// list of the submitting thread's own is left in `CardPlan::joined` for the submission's call;
+/// a send handed over never is).
+fn send_joining(
+    host: &Host,
+    set: &Set,
+    dirty: &[(usize, Vec<(usize, usize)>)],
+    declared: &[(usize, Vec<(usize, usize)>)],
+    level: u8,
+    join: bool,
+) -> CardPlan {
     let dirty: Vec<(Arc<Shadow>, DirtyRanges)> =
         dirty.iter().map(|(i, ranges)| (set.shadows[*i].clone(), Arc::new(ranges.clone()))).collect();
     let declared: Vec<Declared> = declared
@@ -100,7 +114,7 @@ fn send_with(
         take_here: level >= 3,
     };
     // (A compare is of a submission sent ahead, as `Host::card_before` hands it over.)
-    host.card_record(take, None, flown).expect("a plan")
+    host.card_record(take, None, flown, join).expect("a plan")
 }
 
 /// Waits on the drawing queue (behind whatever is there) and for our queue's last list.
@@ -328,7 +342,14 @@ fn run_submission(host: &Host, set: &Set, plan: &mut CardPlan, writes: &[(usize,
         list.Close().unwrap();
         let gate: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
         host.queue.Wait(&gate, 1).unwrap();
-        let mut lists = vec![Some(list.cast::<ID3D12CommandList>().unwrap())];
+        // (Mutant 5: a send handed over whose fences were left for the submission's call.)
+        host.put_held();
+        let mut lists = Vec::new();
+        // The upload list left for this call (`VICTORY_CARD_SYNC_JOIN`), at its head.
+        if let Some(joined) = plan.joined.take() {
+            lists.push(Some(joined));
+        }
+        lists.push(Some(list.cast::<ID3D12CommandList>().unwrap()));
         if let Some(check) = plan.check.clone() {
             lists.push(Some(check));
         }
@@ -380,6 +401,29 @@ type CompareRound = (Vec<(Vec<u8>, Vec<u8>)>, Vec<u32>);
 /// declared ranges, the submission's shaders write some of those ranges on the card (behind a
 /// gate opened `gate_ms` later), and as soon as it may the title writes the CPU sides again.
 fn compare_rounds(host: &Host, set: &Set, sizes: &[usize], seed: u64, n: usize, level: u8, gate_ms: u64) -> Vec<CompareRound> {
+    compare_rounds_ahead(host, set, sizes, seed, n, level, gate_ms, None).0
+}
+
+/// The card sides and hashes as a reader put on the drawing queue between a send and its
+/// submission's call saw them, per round.
+type Ahead = Vec<Vec<(Vec<u8>, Vec<u8>)>>;
+
+/// [`compare_rounds`]; with `join` (`Some(join)`: `VICTORY_CARD_SYNC_JOIN` for the send, see
+/// [`send_joining`]) a reader of the card sides and hashes is also put on the drawing queue after
+/// the send and before its submission's call, as a relay fetch numbered after the send would be;
+/// what it saw is returned per round.
+#[allow(clippy::too_many_arguments)]
+fn compare_rounds_ahead(
+    host: &Host,
+    set: &Set,
+    sizes: &[usize],
+    seed: u64,
+    n: usize,
+    level: u8,
+    gate_ms: u64,
+    join: Option<bool>,
+) -> (Vec<CompareRound>, Ahead) {
+    let mut ahead = Vec::new();
     let mut rng = Rng(seed);
     let mut ranges: Vec<(usize, Vec<(usize, usize)>)> = sizes.iter().enumerate().map(|(i, &len)| (i, vec![(0, len)])).collect();
     write(set, &ranges, rng.next());
@@ -410,9 +454,14 @@ fn compare_rounds(host: &Host, set: &Set, sizes: &[usize], seed: u64, n: usize, 
         let next = round_ranges(&mut rng, sizes, 1 + sizes.len() / 2);
         let racing: Vec<(usize, Vec<(usize, usize)>)> = ranges.iter().cloned().chain(next.iter().cloned()).collect();
         let racing_seed = rng.next();
-        let mut plan = send_with(host, set, &ranges, &declared, level);
+        let mut plan = send_joining(host, set, &ranges, &declared, level, join == Some(true));
         assert_eq!(plan.compare.is_some(), level >= 2, "the compare is handed over from level 2");
+        assert!(plan.joined.is_none() || plan.pending.is_none(), "a send handed over is never joined");
+        assert_eq!(plan.joined.is_some(), join == Some(true) && level == 0, "joined only at level 0, with the join");
         unwrite(&plan);
+        if join.is_some() {
+            ahead.push(read_cards(host, set));
+        }
         let read = std::thread::scope(|s| {
             let pending = plan.pending.clone();
             let racer = s.spawn(|| {
@@ -452,7 +501,7 @@ fn compare_rounds(host: &Host, set: &Set, sizes: &[usize], seed: u64, n: usize, 
         }
         ranges = merged;
     }
-    out
+    (out, ahead)
 }
 
 /// The rounds of `b` that are not those of `a`, byte for byte (card sides, hashes, results).
@@ -511,6 +560,66 @@ fn handed_over_compares_find_the_same_pieces_and_the_mutants_are_caught() {
         eprintln!("mutant {mutant} ({what}): rounds {wrong:?} of {N} wrong");
         assert!(!wrong.is_empty(), "mutant {mutant} ({what}) was not caught");
     }
+}
+
+/// `VICTORY_CARD_SYNC_JOIN` (on by default) with every level of `VICTORY_CARD_COPY_ASYNC`: a send
+/// handed over is never joined to its submission's call (its list runs on the recording thread's
+/// queue, in its place on the drawing queue by the fences), one of the submitting thread's own
+/// (level 0) is. The oracle: for submissions sent ahead with the join on, the card sides, the
+/// hashes and the compare's results are byte for byte those of level 0 without it, under racing
+/// title writes and gated shader writes; and the order holds: a reader put on the drawing queue
+/// between the send and the submission's call (a relay fetch numbered after the send) sees the
+/// send done when it was handed over (as without the join), and not yet when it was joined (it
+/// sees the previous round's end). Then the mutant: a handed-over send treated as joined, its
+/// fences left for the head of the submission's call while its number is already out (5), is
+/// caught by that reader.
+#[test]
+#[ignore = "requires a D3D12 adapter; run alone (--test-threads=1)"]
+fn joined_and_handed_over_sends_byte_exact_and_ordered_and_the_mutant_is_caught() {
+    let host = host_ready();
+    const ROUNDS: usize = 12;
+    const SEED: u64 = 0x5eed_0d01;
+    let (reference, ahead_reference) =
+        compare_rounds_ahead(host, &make_set(host, &SIZES), &SIZES, SEED, ROUNDS, 0, 5, Some(false));
+    for level in [0u8, 1, 2, 3, 4] {
+        let set = make_set(host, &SIZES);
+        send::TAKE_NTA.store(level == 4, Ordering::Relaxed);
+        let (got, ahead) =
+            compare_rounds_ahead(host, &set, &SIZES, SEED, ROUNDS, if level == 4 { 2 } else { level }, 5, Some(true));
+        send::TAKE_NTA.store(false, Ordering::Relaxed);
+        let wrong = rounds_differing(&reference, &got);
+        assert!(wrong.is_empty(), "join on, level {level}: rounds {wrong:?} differ from level 0 without the join");
+        if level == 0 {
+            // Joined: a reader ahead of the submission's call sees the previous round's end.
+            let early: Vec<usize> =
+                (1..ROUNDS).filter(|&r| ahead[r].iter().zip(&reference[r - 1].0).any(|(x, y)| x.0 != y.0)).collect();
+            assert!(early.is_empty(), "join on, level 0: rounds {early:?}: a reader ahead of the joined list saw it");
+        } else {
+            let late: Vec<usize> = (0..ROUNDS).filter(|&r| ahead[r] != ahead_reference[r]).collect();
+            assert!(late.is_empty(), "join on, level {level}: rounds {late:?}: a reader behind the handed-over send missed it");
+        }
+    }
+    // (The rounds change some bytes in every round, so the two orders differ: the reader sees
+    // which one it got.)
+    let changed = (1..ROUNDS).filter(|&r| ahead_reference[r].iter().zip(&reference[r - 1].0).any(|(x, y)| x.0 != y.0)).count();
+    assert!(changed == ROUNDS - 1, "only {changed} of {} rounds changed the card sides", ROUNDS - 1);
+    eprintln!(
+        "join oracle: {ROUNDS} rounds x {} copies, join on at levels 0-4 byte-exact against level 0 without it (card sides, \
+         hashes, compare results); readers ahead of the call: joined see the old bytes, handed over the new",
+        SIZES.len()
+    );
+    const N: usize = 6;
+    let seed = SEED + 5;
+    let (_, ahead_reference) = compare_rounds_ahead(host, &make_set(host, &SIZES), &SIZES, seed, N, 0, 5, Some(false));
+    let set = make_set(host, &SIZES);
+    MUTANT.store(5, Ordering::Relaxed);
+    let (_, broken) = compare_rounds_ahead(host, &set, &SIZES, seed, N, 2, 5, Some(true));
+    MUTANT.store(0, Ordering::Relaxed);
+    host.put_held();
+    settle(host);
+    let wrong: Vec<usize> = (0..N).filter(|&r| broken[r] != ahead_reference[r]).collect();
+    eprintln!("mutant 5 (a handed-over send taken as joined: its fences at the head of the call): rounds {wrong:?} of {N} wrong");
+    assert!(!wrong.is_empty(), "mutant 5 was not caught");
 }
 
 /// The game's frame (`analysis/submit-frame-attribution-newbase-20261201.md`): 339 dirty card

@@ -4851,10 +4851,13 @@ struct CardPlan {
     /// Its send, handed over ([`card_async`]): taken yet, and its memory.
     ///
     /// When `Some`, the plan's sync list in `lists` belongs to the recording
-    /// thread's queue and is executed there: whatever joins the sync list to
+    /// thread's queue and is executed there: the join of the sync list to
     /// the submission's own `ExecuteCommandLists` (`VICTORY_CARD_SYNC_JOIN`)
-    /// must leave such a plan alone and join only when this is `None`, or the
-    /// list runs twice, on two queues.
+    /// leaves such a plan alone (`Host::card_record`'s `may_join` is false
+    /// for it, `joined` stays `None`), or the list would run twice, on two
+    /// queues. Its fences are on the drawing queue in the list's place, its
+    /// number published, as without the join (the oracle
+    /// `card_async::tests::joined_and_handed_over_sends_…`).
     pending: Option<std::sync::Arc<card_async::Pending>>,
     /// Its compare, noted for the recording thread (`VICTORY_CARD_COPY_ASYNC=2`): put on the
     /// queue behind the submission's lists ([`card_async`]) in place of `check`.
@@ -8818,6 +8821,9 @@ impl Host {
         let mut pending = None;
         if deferred && !dirty.is_empty() {
             // In the list's place on the queue, under its order: the fences ([`card_async`]).
+            // (Not joined, whatever `join` says: the list is the recording thread's.)
+            #[cfg(test)]
+            card_async::JOINING.store(join, Ordering::Relaxed);
             let (sync, handed) = self.card_hand_over(&dirty, &whole, started, take_here, &mut out_counted);
             pending = Some(handed);
             used.push((false, sync));
@@ -9045,6 +9051,7 @@ impl Host {
             pending,
             compare: None,
         };
+        debug_assert!(plan.joined.is_none() || plan.pending.is_none(), "a send handed over is never joined");
         // Each byte once, as the copy-back joins the declared ranges. Prepare
         // the merged spans outside `CARD_WORK` so the lock is held only to
         // reserve slots in `differs` and pop a pooled compare list.

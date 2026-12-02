@@ -473,9 +473,19 @@ fn guarded(what: &str, body: impl FnOnce()) {
 
 /// For the tests: a deliberately broken engine (1: the take is said done before it is made;
 /// 2: the drawing queue does not wait for the list; 3: nor for the compare; 4: the compare does
-/// not wait for the submission's lists).
+/// not wait for the submission's lists; 5: with `VICTORY_CARD_SYNC_JOIN`, a send handed over is
+/// taken as joined, its fences left for the head of the submission's call, [`HELD`]).
 #[cfg(test)]
 pub(super) static MUTANT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// For the tests: whether the send being handed over is of a submission joining its upload list
+/// ([`super::card_sync_join`]), set by `Host::card_record` (mutant 5).
+#[cfg(test)]
+pub(super) static JOINING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// For the tests: mutant 5's fences not put yet (their numbers), for `Host::put_held`.
+#[cfg(test)]
+static HELD: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
 #[cfg(test)]
 fn mutant() -> u8 {
@@ -770,16 +780,26 @@ impl Host {
         let mut next = engine.next.lock().unwrap_or_else(|e| e.into_inner());
         next.0 += 1;
         let number = next.0;
-        // SAFETY: our fences, the host's queue.
-        let put = unsafe {
-            before_send(&self.queue);
-            self.queue.Signal(&engine.a, number).and_then(|()| {
-                #[cfg(test)]
-                if mutant() == 2 {
-                    return Ok(());
-                }
-                self.queue.Wait(&engine.b, number)
-            })
+        #[cfg(test)]
+        let held = mutant() == 5 && JOINING.load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        let held = false;
+        let put = if held {
+            #[cfg(test)]
+            HELD.lock().unwrap_or_else(|e| e.into_inner()).push(number);
+            Ok(())
+        } else {
+            // SAFETY: our fences, the host's queue.
+            unsafe {
+                before_send(&self.queue);
+                self.queue.Signal(&engine.a, number).and_then(|()| {
+                    #[cfg(test)]
+                    if mutant() == 2 {
+                        return Ok(());
+                    }
+                    self.queue.Wait(&engine.b, number)
+                })
+            }
         };
         if let Err(e) = put {
             fail(format_args!("the queue could not be told to wait for copies in the card's memory ({e})"));
@@ -866,6 +886,23 @@ impl Host {
 /// fences on the queue; the take started; the passes planned; the job sent).
 #[cfg(test)]
 pub(super) static PARTS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+#[cfg(test)]
+impl Host {
+    /// Mutant 5's held fences put on the drawing queue now, as the head of a submission's call.
+    pub(super) fn put_held(&self) {
+        let Some(engine) = engine(self) else {
+            return;
+        };
+        for number in std::mem::take(&mut *HELD.lock().unwrap_or_else(|e| e.into_inner())) {
+            // SAFETY: our fences, the host's queue.
+            unsafe {
+                self.queue.Signal(&engine.a, number).unwrap();
+                self.queue.Wait(&engine.b, number).unwrap();
+            }
+        }
+    }
+}
 
 /// The fence the drawing queue waits for, and the last value handed over (tests).
 #[cfg(test)]
