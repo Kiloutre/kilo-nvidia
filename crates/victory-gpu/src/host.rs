@@ -1701,6 +1701,9 @@ fn say_separation_switches() {
 fn create() -> anyhow::Result<Host> {
     // mimalloc's purge delay, if `VICTORY_MI_PURGE_MS` sets one, before the frames allocate.
     crate::mipurge::apply();
+    // Heap sites' reports, if `VICTORY_HEAP_SITES=1` (the switch read again: a `--set` comes
+    // after the first allocations).
+    crate::heapsites::start();
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer only in builds with diagnostics.

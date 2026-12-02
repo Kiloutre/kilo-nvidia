@@ -68,6 +68,9 @@ static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[cfg(windows)]
 #[cfg_attr(feature = "diagnostics", allow(dead_code))]
 mod heapcount;
+#[cfg(windows)]
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+mod heapsites;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod memprobe;
 #[cfg(all(windows, feature = "diagnostics"))]

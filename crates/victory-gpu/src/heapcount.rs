@@ -157,18 +157,25 @@ pub(crate) fn live() -> Option<[u64; 2 * CLASSES]> {
 }
 
 /// The global allocator of release builds: mimalloc, with [`count`] beside
-/// it while the switch is on.
+/// it while the switch is on, and the allocation sites sampled while
+/// `VICTORY_HEAP_SITES=1` is (`crate::heapsites`).
 pub(crate) struct Counted;
 
-// SAFETY: every call goes to mimalloc unchanged; only counters are kept
-// beside it, and they allocate nothing.
+// SAFETY: every call goes to mimalloc unchanged; only counters and samples
+// are kept beside it, and they allocate nothing of this allocator's. A
+// recorded block is taken off before mimalloc has it back.
 unsafe impl GlobalAlloc for Counted {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
         let at = unsafe { mimalloc::MiMalloc.alloc(layout) };
-        if !at.is_null() && on() {
-            count(layout.size(), true);
+        if !at.is_null() {
+            if on() {
+                count(layout.size(), true);
+            }
+            if crate::heapsites::on() {
+                crate::heapsites::made(at, layout.size());
+            }
         }
         at
     }
@@ -177,8 +184,13 @@ unsafe impl GlobalAlloc for Counted {
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
         let at = unsafe { mimalloc::MiMalloc.alloc_zeroed(layout) };
-        if !at.is_null() && on() {
-            count(layout.size(), true);
+        if !at.is_null() {
+            if on() {
+                count(layout.size(), true);
+            }
+            if crate::heapsites::on() {
+                crate::heapsites::made(at, layout.size());
+            }
         }
         at
     }
@@ -188,17 +200,31 @@ unsafe impl GlobalAlloc for Counted {
         if on() {
             count(layout.size(), false);
         }
+        if crate::heapsites::on() {
+            crate::heapsites::released(at);
+        }
         // SAFETY: the caller's contract, passed on.
         unsafe { mimalloc::MiMalloc.dealloc(at, layout) };
     }
 
     #[inline]
     unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        // Taken off first (the block may move, and its old address be given out again); if
+        // mimalloc refuses, the old block lives on unrecorded.
+        let sites = crate::heapsites::on();
+        if sites {
+            crate::heapsites::released(at);
+        }
         // SAFETY: the caller's contract, passed on.
         let moved = unsafe { mimalloc::MiMalloc.realloc(at, layout, size) };
-        if !moved.is_null() && on() {
-            count(layout.size(), false);
-            count(size, true);
+        if !moved.is_null() {
+            if on() {
+                count(layout.size(), false);
+                count(size, true);
+            }
+            if sites {
+                crate::heapsites::made(moved, size);
+            }
         }
         moved
     }
