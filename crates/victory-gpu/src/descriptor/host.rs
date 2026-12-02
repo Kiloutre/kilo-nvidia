@@ -7629,19 +7629,24 @@ fn kin(old: &View, new: &View) -> Kin {
 /// showing the one it shows until the new one is made and its upload has run
 /// (`VICTORY_KEEP_SHOWN`): 0: never, it reads as zeros, then as the neutral
 /// texture; 1: one of the same kind in another place or size; 2: any of the
-/// same dimension; `checked` (the default): as 1, except that a texture of
-/// the same description placed elsewhere ([`Kin::Moved`]) is kept only when
-/// both memories begin and end with the same 4 KiB.
+/// same dimension (the default since landing4: unset reads as 2; `=1` and
+/// `=checked` are the earlier behaviours); `checked`: as 1, except that a
+/// texture of the same description placed elsewhere ([`Kin::Moved`]) is kept
+/// only when both memories begin and end with the same 4 KiB.
 fn keep_shown() -> u8 {
     #[cfg(any(feature = "diagnostics", feature = "ab"))]
     if let Some(on) = crate::ab::pick("VICTORY_KEEP_SHOWN") {
         return if on { 2 } else { 0 };
     }
     static KEEP: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    crate::live_once!("VICTORY_KEEP_SHOWN", KEEP, |live| crate::live::var(&live, "VICTORY_KEEP_SHOWN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1))
+    crate::live_once!("VICTORY_KEEP_SHOWN", KEEP, |live| match crate::live::var(&live, "VICTORY_KEEP_SHOWN") {
+        // Unset: 2 (landing4's default). `checked` and anything else that is not a number: 1.
+        Err(_) => 2,
+        Ok(v) => v.trim().parse().unwrap_or(1),
+    })
 }
 
-/// `VICTORY_KEEP_SHOWN=checked`, on unless the variable holds a number: as 1,
+/// `VICTORY_KEEP_SHOWN=checked` (no longer the default since landing4, which reads unset as 2): as 1,
 /// except that a slot written with a texture of the same description placed
 /// elsewhere ([`Kin::Moved`]) goes on showing the old one only where both
 /// memories begin and end with the same bytes, i.e. the title moved the
@@ -7655,7 +7660,7 @@ fn keep_shown() -> u8 {
 /// map of the same size, a different one each run.
 fn keep_checked() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    crate::live_once!("VICTORY_KEEP_SHOWN", ON, |live| crate::live::var(&live, "VICTORY_KEEP_SHOWN").map_or(true, |v| v.trim() == "checked"))
+    crate::live_once!("VICTORY_KEEP_SHOWN", ON, |live| crate::live::var(&live, "VICTORY_KEEP_SHOWN").is_ok_and(|v| v.trim() == "checked"))
 }
 
 /// Since the start, under `VICTORY_KEEP_SHOWN=checked`: `[0]` moved slots
