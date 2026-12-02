@@ -53,6 +53,10 @@ pub(crate) fn stores_on() -> bool {
     if ON_IN_TEST.get() {
         return true;
     }
+    // Unit tests keep it off unless they set it (fake addresses, guards the title never took).
+    #[cfg(test)]
+    return crate::asked_for!("VICTORY_STORE_BESIDE");
+    #[cfg(not(test))]
     crate::toggled!("VICTORY_STORE_BESIDE")
 }
 
