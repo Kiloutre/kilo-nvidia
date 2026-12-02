@@ -7788,6 +7788,16 @@ fn late_line(frames: f64) {
                     "copies in the card's memory with no CPU mirror (VICTORY_MIRROR_LAZY): without_mib of them alive;                      mirrors made late when shaders first may write a copy, in all"
                 );
             }
+            let k: Vec<u64> = crate::shadow::TAKE_KIND.iter().map(|n| n.load(Ordering::Relaxed) >> 20).collect();
+            if k.iter().any(|&n| n != 0) {
+                tracing::info!(
+                    take_mib_none = k[0],
+                    take_mib_shared = k[1],
+                    take_mib_eager = k[2],
+                    take_mib_late = k[3],
+                    "card copies' take (long runs), MiB in all by source: no CPU mirror, D3D12 buffer, mirror made with the copy, mirror made late"
+                );
+            }
             let own: Vec<u64> = crate::shadow::ONE_SIDED_OWN.iter().map(|n| n.load(Ordering::Relaxed)).collect();
             if own.iter().any(|&n| n != 0) {
                 tracing::info!(

@@ -1071,6 +1071,8 @@ pub(super) fn take(
     for (dirty_idx, ((shadow, _), copy)) in dirty.iter().zip(&plan.copies).enumerate() {
         let copy_runs = plan.copy_runs(copy);
         if !copy_runs.is_empty() {
+            let bytes: usize = copy_runs.iter().map(|&(_, _, n)| n).sum();
+            crate::shadow::TAKE_KIND[shadow.mirror_kind()].fetch_add(bytes as u64, Ordering::Relaxed);
             let from = shadow.card_data() as usize;
             if from == 0 {
                 // No CPU mirror (`VICTORY_MIRROR_LAZY`): from title memory, here, through the

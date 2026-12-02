@@ -192,6 +192,12 @@ enum CardCpu {
 /// mirrors were made late, with their bytes.
 pub(crate) static LAZY_CPU: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// Bytes the card copies' take ([`crate::host`]'s `send::take`, long runs only) read, by where
+/// they came from ([`Shadow::mirror_kind`]): no CPU mirror (title memory), a D3D12 buffer
+/// (`Shared`), a mirror made with the copy, a mirror made late ([`Shadow::mirror_now`]). In all,
+/// since launch. A measure for a copy straight from the mirror; no behaviour hangs on it.
+pub(crate) static TAKE_KIND: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
 /// `VICTORY_MIRROR_LAZY` (read once, at launch; on unless `=0`, default again since 2026-12-02: game hard faults -72 %, same private commit; the opt-in revert of 2026-12-01 read a residency shift as cost): a copy in the card's memory
 /// gets no CPU mirror until shaders may write it. Only with mirrors of our own memory
 /// ([`CardCpu::private_enabled`], which also means the submissions' own snapshots,
@@ -9755,6 +9761,20 @@ impl Shadow {
     /// either noted its ranges before (they are in the bytes taken here, or newer), or copies
     /// into the mirror after. The mirror is published only once filled, so a send that finds it
     /// reads title bytes at least as new as the ranges it took.
+    /// Where a take of this copy reads from, as an index of [`TAKE_KIND`]: 0 no CPU mirror (or
+    /// not a copy in the card's memory), 1 a D3D12 buffer, 2 a mirror made with the copy, 3 one
+    /// made late.
+    pub(crate) fn mirror_kind(&self) -> usize {
+        let Some(card) = &self.card else {
+            return 0;
+        };
+        match &card.staging {
+            CardCpu::Shared(_) => 1,
+            CardCpu::Private { .. } | CardCpu::File { .. } => 2,
+            CardCpu::Lazy { late, .. } => if late.get().is_some() { 3 } else { 0 },
+        }
+    }
+
     pub(crate) fn mirror_now(&self) {
         let Some(card) = &self.card else {
             return;
