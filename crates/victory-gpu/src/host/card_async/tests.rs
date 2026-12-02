@@ -370,8 +370,8 @@ fn run_submission(host: &Host, set: &Set, plan: &mut CardPlan, writes: &[(usize,
 /// A value the compare never writes in `differs` (it writes a piece's flag over it).
 const UNWRITTEN: u32 = 0xa5a5_a5a4;
 
-/// The compare's results of `plan`, a dword per piece compared, in the plan's order.
-fn differs_of(plan: &CardPlan) -> Vec<u32> {
+/// The compare's results of `plan` as written, a dword per piece compared, in the plan's order.
+fn raw_differs_of(plan: &CardPlan) -> Vec<u32> {
     let shared = CARD_SHARED.get().expect("the compare is made");
     let mut out = Vec::new();
     for r in plan.ranges.iter().filter(|r| r.compared) {
@@ -381,6 +381,41 @@ fn differs_of(plan: &CardPlan) -> Vec<u32> {
         }
     }
     out
+}
+
+/// [`raw_differs_of`] with each piece's flag as the landing takes it (`Host::card_back`, the
+/// relay's landing): set wherever any compare of that piece of that copy in the plan set it. A
+/// piece in two declared ranges (apart, in one piece) is compared twice in one pass, and a
+/// flown compare stores the hash it finds, so the second may find it unchanged: which of the two
+/// says so depends on the card's order, not on the level.
+fn differs_of(plan: &CardPlan) -> Vec<u32> {
+    let raw = raw_differs_of(plan);
+    let keys: Vec<(usize, u32)> = plan
+        .ranges
+        .iter()
+        .filter(|r| r.compared)
+        .flat_map(|r| (0..r.span.pieces).map(move |p| (Arc::as_ptr(&r.shadow) as usize, r.span.first + p)))
+        .collect();
+    let flagged: Vec<(usize, u32)> =
+        keys.iter().zip(&raw).filter(|(_, d)| **d != UNWRITTEN && **d & 1 == 1).map(|(k, _)| *k).collect();
+    raw.iter().zip(&keys).map(|(&d, k)| if d != UNWRITTEN && flagged.contains(k) { d | 1 } else { d }).collect()
+}
+
+/// Each round's [`raw_differs_of`] and [`shared_pieces`], for [`shared_piece_flags_probe`].
+static RAW: std::sync::Mutex<Vec<(Vec<u32>, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// How many pieces `plan` compares more than once (in two or more of its ranges).
+fn shared_pieces(plan: &CardPlan) -> usize {
+    let mut keys: Vec<(usize, u32)> = plan
+        .ranges
+        .iter()
+        .filter(|r| r.compared)
+        .flat_map(|r| (0..r.span.pieces).map(move |p| (Arc::as_ptr(&r.shadow) as usize, r.span.first + p)))
+        .collect();
+    let all = keys.len();
+    keys.sort_unstable();
+    keys.dedup();
+    all - keys.len()
 }
 
 /// Marks the plan's slots of `differs` as not written yet.
@@ -474,6 +509,7 @@ fn compare_rounds_ahead(
             });
             run_submission(host, set, &mut plan, &writes, gate_ms);
             let read = (read_cards(host, set), differs_of(&plan));
+            RAW.lock().unwrap().push((raw_differs_of(&plan), shared_pieces(&plan)));
             racer.join().unwrap();
             read
         });
@@ -1016,4 +1052,56 @@ fn bench_card_copies_and_compares_game_shaped() {
     if let Some(path) = std::env::var_os("CARD_COPY_BENCH_OUT") {
         std::fs::write(path, report.join("\n") + "\n").unwrap();
     }
+}
+
+/// The compare oracle's old flake (a round's result flag "not differing" at one level where
+/// level 0 said "differing", the piece's hash the same): pieces compared twice in a plan (two
+/// declared ranges apart in one piece) whose flown compares (mode 2) store the hash they find,
+/// so the second may find the piece unchanged, in the card's order. Runs the oracle's rounds at
+/// level 0 `VICTORY_PROBE_REPS` times (default 12) and at levels 1 and 3 as often: the flags as
+/// written may differ between runs, the flags as landed ([`differs_of`]) and the card sides and
+/// hashes never do.
+#[test]
+#[ignore = "requires a D3D12 adapter; run alone (--test-threads=1)"]
+fn shared_piece_flags_probe() {
+    let host = host_ready();
+    const ROUNDS: usize = 16;
+    const SEED: u64 = 0x5eed_0c01;
+    let reps: usize = std::env::var("VICTORY_PROBE_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(12);
+    let take = || std::mem::take(&mut *RAW.lock().unwrap());
+    take();
+    let reference = compare_rounds(host, &make_set(host, &SIZES), &SIZES, SEED, ROUNDS, 0, 5);
+    let raw_reference = take();
+    let shared: usize = raw_reference.iter().map(|r| r.1).sum();
+    let rounds_shared = raw_reference.iter().filter(|r| r.1 > 0).count();
+    eprintln!("{rounds_shared} of {ROUNDS} rounds compare a piece twice ({shared} pieces in all)");
+    assert!(shared > 0, "the rounds never compare a piece twice: the probe has no teeth");
+    let (mut raw_runs, mut landed_runs) = (0usize, 0usize);
+    let mut runs = 0usize;
+    for rep in 0..reps {
+        for level in [0u8, 1, 3] {
+            let got = compare_rounds(host, &make_set(host, &SIZES), &SIZES, SEED, ROUNDS, level, 5);
+            let raw = take();
+            runs += 1;
+            let raw_wrong: Vec<usize> =
+                raw.iter().zip(&raw_reference).enumerate().filter(|(_, (a, b))| a.0 != b.0).map(|(i, _)| i).collect();
+            let landed_wrong = rounds_differing(&reference, &got);
+            if !raw_wrong.is_empty() {
+                raw_runs += 1;
+                // Only pieces compared twice may differ as written.
+                for &r in &raw_wrong {
+                    assert!(raw_reference[r].1 > 0, "rep {rep}, level {level}: round {r} differs as written with no piece compared twice");
+                }
+                eprintln!("rep {rep}, level {level}: flags as written differ in rounds {raw_wrong:?}");
+            }
+            if !landed_wrong.is_empty() {
+                landed_runs += 1;
+                let what: Vec<String> =
+                    landed_wrong.iter().map(|&r| format!("round {r}: {}", describe_round(&reference, &got, r))).collect();
+                eprintln!("rep {rep}, level {level}: AS LANDED differ: {}", what.join(" | "));
+            }
+        }
+    }
+    eprintln!("{runs} runs: flags as written differ in {raw_runs}, as landed (and card sides, hashes) in {landed_runs}");
+    assert_eq!(landed_runs, 0, "the flags as landed, the card sides or the hashes differ");
 }

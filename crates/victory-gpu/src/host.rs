@@ -10037,11 +10037,32 @@ impl Host {
         plan.picked_found(differs);
         plan.lazy_found(differs);
         plan.check_gpu_ro(differs);
+        // A piece is fetched for every range that holds it when any of its compares found it
+        // differing, as the relay's landing does: two declared ranges of a copy, apart, in one
+        // piece are compared twice in one pass, and flown ones (mode 2) store the hash they
+        // find, so the compare that runs second may find the piece unchanged.
+        let mut flagged: Vec<(usize, u32)> = Vec::new();
+        for r in plan.ranges.iter().filter(|r| !r.picked) {
+            collect_flagged_range(
+                &mut flagged,
+                FlaggedSpan {
+                    copy: std::sync::Arc::as_ptr(&r.shadow) as usize,
+                    id: r.shadow.id(),
+                    first: r.span.first,
+                    pieces: r.span.pieces,
+                    at: r.at,
+                    compared: r.compared,
+                },
+                differs,
+                None,
+            );
+        }
+        flagged.sort_unstable();
+        flagged.dedup();
         for (i, r) in plan.ranges.iter().enumerate().filter(|(_, r)| !r.picked) {
-            for p in 0..r.span.pieces {
-                if r.compared && !torn::flagged(differs[(r.at + p) as usize]) {
-                    continue;
-                }
+            let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
+            for &(_, piece) in flagged_in_range(&flagged, copy, r.span.first, r.span.pieces) {
+                let p = piece - r.span.first;
                 let (lo, hi) = r.shadow.card_piece(&r.span, p);
                 if lo < hi && seen.insert((std::sync::Arc::as_ptr(&r.shadow) as usize, lo, hi)) {
                     pieces.push((i, lo, hi, total));
