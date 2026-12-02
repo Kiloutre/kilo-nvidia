@@ -4656,6 +4656,8 @@ struct CardPlan {
     /// queue; the submission puts it at the head of its own lists (and, with
     /// the relay, then publishes `sent_as`).
     joined: Option<ID3D12CommandList>,
+    /// Its send, handed over ([`card_async`]): taken yet, and its memory.
+    pending: Option<std::sync::Arc<card_async::Pending>>,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -5517,6 +5519,8 @@ struct CardTake<'a> {
     /// The dirty copies whose sends went up already through bounded slots
     /// ([`bulk`]), by index in `dirty`.
     streamed: Option<Vec<bool>>,
+    /// Not taken yet: taken and recorded beside the submitting thread ([`card_async`]).
+    deferred: bool,
 }
 
 /// Returns sorted, coalesced ranges for `ranges`: borrows `ranges` directly
@@ -7674,6 +7678,7 @@ pub(crate) mod awake;
 #[cfg(test)]
 mod bus;
 mod bulk;
+mod card_async;
 mod card_steps;
 #[cfg(feature = "diagnostics")]
 mod fill_wait;
@@ -8425,9 +8430,12 @@ impl Host {
             CardDeclared::Borrowed(declared)
         };
         let looked = CardLooked::Borrowed(&picked.looked);
+        // (`VICTORY_CARD_COPY_ASYNC`, read once a submission: taken and recorded beside this
+        // thread, on the queue where they would have been.)
+        let deferred = card_async::on() && card_async::usable(self, true);
         // Taken and recorded here, under the order of the queue, with nothing
         // published ahead: large sends may go up through bounded slots now.
-        let take = self.card_take_prepared(card_declared, looked, order.as_deref_mut(), true)?;
+        let take = self.card_take_prepared(card_declared, looked, order.as_deref_mut(), true, deferred)?;
         self.card_record(take, order, flown, join)
     }
 
@@ -8457,7 +8465,7 @@ impl Host {
         };
         // Recorded later by the thread that sends, behind submissions
         // published earlier: nothing may go to the queue here.
-        self.card_take_prepared(card_declared, looked, order, false)
+        self.card_take_prepared(card_declared, looked, order, false, false)
     }
 
     fn card_take_prepared<'a>(
@@ -8466,6 +8474,7 @@ impl Host {
         looked: CardLooked<'a>,
         order: Option<&mut u64>,
         stream_now: bool,
+        deferred: bool,
     ) -> Option<CardTake<'a>> {
         use std::sync::Arc;
         let sent_as = match order {
@@ -8514,7 +8523,7 @@ impl Host {
         // Large sends through bounded slots (`VICTORY_BOUNDED_BULK=1`): sent
         // now, ahead of the list below; not with the copy check, whose list
         // reads what is sent.
-        let streamed = if stream_now && send::own() && bulk::on() && !upcheck::on() {
+        let streamed = if !deferred && stream_now && send::own() && bulk::on() && !upcheck::on() {
             let excluded: Vec<usize> = declared
                 .iter()
                 .map(|d| &d.0)
@@ -8525,7 +8534,8 @@ impl Host {
         } else {
             None
         };
-        let own = if send::own() { send::take(self, &dirty, streamed.as_deref()) } else { None };
+        // (Handed over: taken by the thread that takes them, [`card_async`].)
+        let own = if send::own() && !deferred { send::take(self, &dirty, streamed.as_deref()) } else { None };
         taking.end();
         Some(CardTake {
             declared,
@@ -8535,6 +8545,7 @@ impl Host {
             whole,
             own,
             streamed,
+            deferred,
         })
     }
 
@@ -8554,6 +8565,7 @@ impl Host {
             whole,
             own,
             streamed,
+            deferred,
         } = take;
         let was_streamed = |i: usize| streamed.as_ref().is_some_and(|s| s.get(i) == Some(&true));
         let shared = CARD_SHARED.get()?;
@@ -8563,10 +8575,17 @@ impl Host {
         // Whether this plan is counted out yet (`take_card_jobs`).
         let mut out_counted = false;
         let mut fallback_uploads = Vec::new();
-        // The upload list may wait for the submission's own call.
-        let may_join = join && streamed.is_none() && !upcheck::on() && !upq::on();
+        // The upload list may wait for the submission's own call; never a list handed over
+        // ([`CardPlan::pending`]: it goes on the recording thread's queue).
+        let may_join = join && !deferred && streamed.is_none() && !upcheck::on() && !upq::on();
         let mut joined: Option<ID3D12CommandList> = None;
-        if !dirty.is_empty() {
+        let mut pending = None;
+        if deferred && !dirty.is_empty() {
+            // In the list's place on the queue, under its order: the fences ([`card_async`]).
+            let (sync, handed) = self.card_hand_over(&dirty, &whole, &mut out_counted);
+            pending = Some(handed);
+            used.push((false, sync));
+        } else if !dirty.is_empty() {
             let sync = CARD_WORK
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -8787,6 +8806,7 @@ impl Host {
             upload_slot,
             capture: None,
             joined,
+            pending,
         };
         // Each byte once, as the copy-back joins the declared ranges. Prepare
         // the merged spans outside `CARD_WORK` so the lock is held only to
@@ -9124,6 +9144,9 @@ impl Host {
         }
         if let Some(memory) = plan.sends {
             send::give_back(memory);
+        }
+        if let Some(pending) = &plan.pending {
+            pending.give_back();
         }
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(work) = work.as_mut() else {
@@ -10858,9 +10881,13 @@ impl Host {
             two_queues::place(probe, this_submission, carded, own.is_some(), runs.len(), finished);
         }
         // The sends are taken: from here on the references hold what the
-        // copies in the lists put.
-        for (shadow, at, bytes) in batch.placed.drain(..) {
-            shadow.placed_copy(at, &bytes);
+        // copies in the lists put. (Handed over, [`card_async`]: once they are taken, behind
+        // the sending of the lists.)
+        let handed = card.as_ref().and_then(|c| c.pending.clone());
+        if handed.is_none() {
+            for (shadow, at, bytes) in batch.placed.drain(..) {
+                shadow.placed_copy(at, &bytes);
+            }
         }
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
@@ -11000,6 +11027,14 @@ impl Host {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
             }
             split.part(5);
+            // Handed over ([`card_async`]): nothing writes the CPU sides before the take is done.
+            if let Some(handed) = &handed {
+                handed.wait_taken();
+                for (shadow, at, bytes) in batch.placed.drain(..) {
+                    shadow.placed_copy(at, &bytes);
+                }
+                split.part(4);
+            }
             let back = crate::picked::with(declared, &picked.written);
             let mut texture_back_ranges = Vec::new();
             for list in runs {
@@ -11037,6 +11072,13 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         let groups = [&lists[..]];
         debug_assert!(card.as_ref().is_none_or(|c| c.joined.is_none()), "an upload list is joined only to a late send");
+        // Handed over ([`card_async`]): as in the sending ahead above, here before the lists go.
+        if let Some(handed) = &handed {
+            handed.wait_taken();
+            for (shadow, at, bytes) in batch.placed.drain(..) {
+                shadow.placed_copy(at, &bytes);
+            }
+        }
         submitting(2, runs.len());
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
@@ -13704,6 +13746,7 @@ impl Split {
 /// to the first number; refreshes and copies are inside the lists' steps),
 /// and its time after each sending.
 fn submit_split_line(frames: f64) {
+    card_async::line(frames);
     let ms: [f64; 16] = std::array::from_fn(|i| SPLIT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
     let f: [f64; 4] = std::array::from_fn(|i| FLUSHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let after = AFTER_SEND.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;

@@ -150,6 +150,12 @@ fn make_pass(device: &ID3D12Device) -> Option<Pass> {
     }
 }
 
+/// Whether the changed words' pass is there, so that [`take`] does not give up for want of it
+/// (`super::card_async`, which decides before it takes).
+pub(super) fn ready(host: &Host) -> bool {
+    pass(host).is_some()
+}
+
 /// Memory a submission's sends come from, mapped.
 pub(super) struct Memory {
     buffer: ID3D12Resource,

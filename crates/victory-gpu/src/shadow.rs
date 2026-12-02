@@ -10179,6 +10179,29 @@ impl Shadow {
         shadow
     }
 
+    /// A copy in the card's memory whose card side is `card` (a real buffer of at least `len`
+    /// rounded up to 64 KiB) and whose CPU side is `data` (`len` bytes; its title memory is
+    /// taken to be at the same address): never let go (`crate::host::card_async`'s tests).
+    pub(crate) fn card_backed(card: ID3D12Resource, data: *mut u8, len: u64) -> Arc<Shadow> {
+        // SAFETY: a live buffer.
+        let gpu = unsafe { card.GetGPUVirtualAddress() };
+        let mut shadow = Shadow::new(card.clone(), data, gpu, data as u64, len);
+        shadow.card = Some(Card {
+            staging: CardCpu::Shared(card),
+            before: std::sync::OnceLock::new(),
+            before_lock: Mutex::new(()),
+            dirty: Mutex::default(),
+            sent: Mutex::default(),
+            touched: Default::default(),
+            me: std::sync::OnceLock::new(),
+            size: len.next_multiple_of(PIECE as u64),
+            arena: Arena::No,
+        });
+        let shadow = Arc::new(shadow);
+        std::mem::forget(shadow.clone());
+        shadow
+    }
+
     /// A copy in the card's memory of title memory `[start, start + len)` with no CPU mirror
     /// yet ([`mirror_lazy`]), as [`Shadow::unbacked`] makes them: never let go.
     pub(crate) fn unbacked_lazy(start: u64, len: u64) -> Arc<Shadow> {
