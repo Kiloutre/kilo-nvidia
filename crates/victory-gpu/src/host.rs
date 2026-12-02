@@ -4849,6 +4849,12 @@ struct CardPlan {
     /// the relay, then publishes `sent_as`).
     joined: Option<ID3D12CommandList>,
     /// Its send, handed over ([`card_async`]): taken yet, and its memory.
+    ///
+    /// When `Some`, the plan's sync list in `lists` belongs to the recording
+    /// thread's queue and is executed there: whatever joins the sync list to
+    /// the submission's own `ExecuteCommandLists` (`VICTORY_CARD_SYNC_JOIN`)
+    /// must leave such a plan alone and join only when this is `None`, or the
+    /// list runs twice, on two queues.
     pending: Option<std::sync::Arc<card_async::Pending>>,
     /// Its compare, noted for the recording thread (`VICTORY_CARD_COPY_ASYNC=2`): put on the
     /// queue behind the submission's lists ([`card_async`]) in place of `check`.
