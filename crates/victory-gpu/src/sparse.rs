@@ -40,8 +40,9 @@
 //!   for: [`crate::host::with_copy_queue_sync`]) before anything the card
 //!   runs can write it or read bytes other than zeros from it, and never
 //!   taken back while the copy lives. Given tiles are zeros first (the CPU
-//!   clears them through the pool's mapping), so a tile reads the same
-//!   before and after.
+//!   clears them through the pool's mapping; in the card's pool the card
+//!   clears them in a scratch reserved buffer before they are mapped into
+//!   the side), so a tile reads the same before and after.
 //! - The CPU's changes reach the side by the sends, which take the changed
 //!   ranges in one place (`shadow::card_dirty`): there, a tile without memory
 //!   whose changed bytes are not all zeros is given memory first
@@ -238,8 +239,9 @@ pub(crate) fn card_pool_bytes() -> u64 {
 }
 
 /// [`CARD_POOL`]'s heaps' bytes past the tiles given from them: card memory the sparse card
-/// windows hold but do not use (a heap goes only when none of its tiles is given). Weighed by
-/// the windows' caps (`shadow::window_card_weight`), over and above their whole sizes.
+/// windows hold but do not use: free tiles, given again first (with `VICTORY_SPARSE_CARD_CLEAR=0`,
+/// stranded until none of the heap's tiles is given). Weighed by the windows' caps
+/// (`shadow::window_card_weight`).
 pub(crate) fn card_pool_slack() -> u64 {
     card_pool_bytes().saturating_sub(kind_bytes(Kind::CardWindow).1)
 }
@@ -524,17 +526,38 @@ impl Side {
         self.mapped.iter().map(|w| w.load(Ordering::Relaxed).count_ones()).sum()
     }
 
-    /// Gives memory to those of `tiles` (in order) that have none, and
+    /// Gives memory to those of `tiles` that have none, and
     /// waits until the card has the mapping.
+    ///
+    /// In [`CARD_POOL`] with [`card_clear_on`]: the tiles are first mapped into a reserved buffer
+    /// of this call's own (`scratch`) and cleared there by the card, and only then mapped into
+    /// this side, all on the copy queue in that order and in one wait. So nothing the card runs
+    /// on this side (a submission still reading a tile that had no memory, as zeros) can see a
+    /// tile before it is zeros.
     pub(crate) fn map(&self, tiles: &[u32]) -> windows::core::Result<()> {
         let _one = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut want: Vec<u32> = tiles.iter().copied().filter(|&t| t < self.tiles && !self.is_mapped(t)).collect();
+        // (Sorted: a tile asked twice out of order would take two of the pool's.)
+        want.sort_unstable();
         want.dedup();
         if want.is_empty() {
             return Ok(());
         }
         let host = crate::host::host().ok_or_else(windows::core::Error::empty)?;
         let began = std::time::Instant::now();
+        let clear = self.kind == Kind::CardWindow && card_clear_on();
+        // Made before any tile is taken: a failure here takes nothing.
+        let scratch = if clear {
+            ensure_clear(&host.device)?;
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation.
+            unsafe {
+                host.device.CreateReservedResource(&buffer_desc(want.len() as u64 * TILE as u64), D3D12_RESOURCE_STATE_COMMON, None, &mut made)?;
+            }
+            Some(made.ok_or_else(windows::core::Error::empty)?)
+        } else {
+            None
+        };
         let (taken, heaps) = {
             let mut pool = pool_for(self.kind);
             let taken = pool.take(&host.device, want.len())?;
@@ -552,37 +575,26 @@ impl Side {
             entry.0.push(D3D12_TILED_RESOURCE_COORDINATE { X: tile, Y: 0, Z: 0, Subresource: 0 });
             entry.1.push(t);
         }
-        let clear = self.kind == Kind::CardWindow && card_clear_on();
+        // The same tiles at 0, 1, ... of the scratch buffer.
+        let mut scratch_by_heap: std::collections::BTreeMap<u32, (Vec<D3D12_TILED_RESOURCE_COORDINATE>, Vec<u32>)> = Default::default();
+        if scratch.is_some() {
+            for (i, &(h, t)) in taken.iter().enumerate() {
+                let entry = scratch_by_heap.entry(h).or_default();
+                entry.0.push(D3D12_TILED_RESOURCE_COORDINATE { X: i as u32, Y: 0, Z: 0, Subresource: 0 });
+                entry.1.push(t);
+            }
+        }
         let mut cleared: windows::core::Result<()> = Ok(());
         crate::host::with_copy_queue_sync(&host.device, |queue| {
-            for (h, (coordinates, starts)) in &by_heap {
-                let Some(heap) = heaps[*h as usize].as_ref() else { continue };
-                let n = coordinates.len();
-                let sizes = vec![D3D12_TILE_REGION_SIZE { NumTiles: 1, UseBox: false.into(), ..Default::default() }; n];
-                let flags = vec![D3D12_TILE_RANGE_FLAG_NONE; n];
-                let counts = vec![1u32; n];
-                // SAFETY: a live reserved buffer and heap; `n` regions of one
-                // tile inside the buffer and `n` ranges of one tile inside the
-                // heap, in arrays that live through the call.
-                unsafe {
-                    queue.UpdateTileMappings(
-                        &self.resource,
-                        n as u32,
-                        Some(coordinates.as_ptr()),
-                        Some(sizes.as_ptr()),
-                        heap,
-                        n as u32,
-                        Some(flags.as_ptr()),
-                        Some(starts.as_ptr()),
-                        Some(counts.as_ptr()),
-                        D3D12_TILE_MAPPING_FLAG_NONE,
-                    );
+            if let Some(scratch) = &scratch {
+                update_tile_mappings(queue, scratch, &scratch_by_heap, &heaps);
+                // After the scratch mappings and before this side's, on the same queue.
+                cleared = clear_card_tiles(queue, scratch, taken.len() as u32);
+                if cleared.is_err() {
+                    return;
                 }
             }
-            if clear {
-                // After the mappings on the same queue, waited for with them.
-                cleared = clear_card_tiles(&host.device, queue, &self.resource, &want);
-            }
+            update_tile_mappings(queue, &self.resource, &by_heap, &heaps);
         })
         .and(cleared)
         .inspect_err(|_| {
@@ -668,16 +680,55 @@ pub(crate) fn tile_runs(tiles: &[u32], most: u32) -> Vec<(u32, u32)> {
     runs
 }
 
+/// On the copy queue `queue`: maps into `resource`, by heap, the coordinates of `by_heap` to that
+/// heap's tiles (one tile each), one call per heap.
+fn update_tile_mappings(
+    queue: &ID3D12CommandQueue,
+    resource: &ID3D12Resource,
+    by_heap: &std::collections::BTreeMap<u32, (Vec<D3D12_TILED_RESOURCE_COORDINATE>, Vec<u32>)>,
+    heaps: &[Option<ID3D12Heap>],
+) {
+    for (h, (coordinates, starts)) in by_heap {
+        let Some(heap) = heaps[*h as usize].as_ref() else { continue };
+        let n = coordinates.len();
+        let sizes = vec![D3D12_TILE_REGION_SIZE { NumTiles: 1, UseBox: false.into(), ..Default::default() }; n];
+        let flags = vec![D3D12_TILE_RANGE_FLAG_NONE; n];
+        let counts = vec![1u32; n];
+        // SAFETY: a live reserved buffer and heap; `n` regions of one
+        // tile inside the buffer and `n` ranges of one tile inside the
+        // heap, in arrays that live through the call.
+        unsafe {
+            queue.UpdateTileMappings(
+                resource,
+                n as u32,
+                Some(coordinates.as_ptr()),
+                Some(sizes.as_ptr()),
+                heap,
+                n as u32,
+                Some(flags.as_ptr()),
+                Some(starts.as_ptr()),
+                Some(counts.as_ptr()),
+                D3D12_TILE_MAPPING_FLAG_NONE,
+            );
+        }
+    }
+}
+
 /// Tiles of zeros [`clear_card_tiles`] copies at once.
 const CLEAR_TILES: u32 = 16;
 
-/// [`clear_card_tiles`]'s list and its source of zeros (an upload buffer of [`CLEAR_TILES`]
-/// tiles the CPU wrote zeros into), made once. Used only under the copy queue's lock
-/// ([`crate::host::with_copy_queue_sync`]), which waits for each use before the next.
+/// [`clear_card_tiles`]'s list and its sources of zeros, made once ([`ensure_clear`]): an upload
+/// buffer of [`CLEAR_TILES`] tiles the CPU wrote zeros into, and a buffer of as many in the card's
+/// memory that the first list fills from it, so later clears copy within the card. Used only
+/// under the copy queue's lock ([`crate::host::with_copy_queue_sync`]), which waits for each use
+/// before the next.
 struct Clear {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     zeros: ID3D12Resource,
+    card_zeros: ID3D12Resource,
+    /// `card_zeros` was filled by a list already run.
+    filled: bool,
 }
 
 // SAFETY: free-threaded D3D12 objects, used under `CLEAR`'s lock.
@@ -685,53 +736,69 @@ unsafe impl Send for Clear {}
 
 static CLEAR: Mutex<Option<Clear>> = Mutex::new(None);
 
-/// On the copy queue `queue` (inside [`crate::host::with_copy_queue_sync`], after the tiles'
-/// mappings): copies zeros over `tiles` of `resource`, a reserved buffer, so tiles from
-/// [`CARD_POOL`] read zeros whatever their heap held ([`card_clear_on`]). The buffer goes from
-/// the common state to a copy's destination and back by itself (a buffer on a copy queue).
-fn clear_card_tiles(device: &ID3D12Device, queue: &ID3D12CommandQueue, resource: &ID3D12Resource, tiles: &[u32]) -> windows::core::Result<()> {
+/// Makes [`CLEAR`]'s objects if not made yet.
+fn ensure_clear(device: &ID3D12Device) -> windows::core::Result<()> {
     let mut clear = CLEAR.lock().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: plain creation; the upload buffer is mapped and written within its size; the list
-    // and allocator are reset only once their last use was waited for (the queue's lock and wait).
-    unsafe {
-        if clear.is_none() {
-            let width = u64::from(CLEAR_TILES) * TILE as u64;
-            let mut zeros: Option<ID3D12Resource> = None;
-            let mut desc = buffer_desc(width);
-            desc.Flags = D3D12_RESOURCE_FLAG_NONE;
-            device.CreateCommittedResource(
-                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                D3D12_RESOURCE_STATE_GENERIC_READ,
-                None,
-                &mut zeros,
-            )?;
-            let zeros = zeros.ok_or_else(windows::core::Error::empty)?;
-            let mut cpu = std::ptr::null_mut();
-            zeros.Map(0, None, Some(&mut cpu))?;
-            std::ptr::write_bytes(cpu.cast::<u8>(), 0, width as usize);
-            zeros.Unmap(0, None);
-            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
-            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
-            list.Close()?;
-            *clear = Some(Clear { allocator, list, zeros });
+    if clear.is_some() {
+        return Ok(());
+    }
+    let width = u64::from(CLEAR_TILES) * TILE as u64;
+    let mut desc = buffer_desc(width);
+    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    let committed = |kind: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES| -> windows::core::Result<ID3D12Resource> {
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation.
+        unsafe {
+            device.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made)?;
         }
-        let Some(c) = clear.as_ref() else { return Ok(()) };
-        let width = resource.GetDesc().Width;
+        made.ok_or_else(windows::core::Error::empty)
+    };
+    let zeros = committed(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+    let card_zeros = committed(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON)?;
+    // SAFETY: the upload buffer is mapped and written within its size; plain creation.
+    unsafe {
+        let mut cpu = std::ptr::null_mut();
+        zeros.Map(0, None, Some(&mut cpu))?;
+        std::ptr::write_bytes(cpu.cast::<u8>(), 0, width as usize);
+        zeros.Unmap(0, None);
+        let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
+        let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+        list.Close()?;
+        *clear = Some(Clear { allocator, list, zeros, card_zeros, filled: false });
+    }
+    Ok(())
+}
+
+/// On the copy queue `queue` (inside [`crate::host::with_copy_queue_sync`], after the tiles'
+/// mappings into `scratch`): copies zeros over its first `tiles` tiles, so tiles from
+/// [`CARD_POOL`] read zeros whatever their heap held ([`card_clear_on`]). Buffers go from the
+/// common state to a copy's source or destination and back by themselves (on a copy queue).
+/// The first list fills the card's buffer of zeros and copies from the upload one; later lists
+/// copy from the card's.
+fn clear_card_tiles(queue: &ID3D12CommandQueue, scratch: &ID3D12Resource, tiles: u32) -> windows::core::Result<()> {
+    let mut clear = CLEAR.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(c) = clear.as_mut() else { return Err(windows::core::Error::empty()) };
+    let width = u64::from(CLEAR_TILES) * TILE as u64;
+    // SAFETY: live buffers, copies within their sizes; the list and allocator are reset only once
+    // their last use was waited for (the queue's lock and wait).
+    unsafe {
         c.allocator.Reset()?;
         c.list.Reset(&c.allocator, None)?;
+        let source = if c.filled {
+            &c.card_zeros
+        } else {
+            c.list.CopyBufferRegion(&c.card_zeros, 0, &c.zeros, 0, width);
+            &c.zeros
+        };
         let mut bytes = 0u64;
-        for (first, n) in tile_runs(tiles, CLEAR_TILES) {
-            let at = u64::from(first) * TILE as u64;
-            let len = (u64::from(n) * TILE as u64).min(width.saturating_sub(at));
-            if len != 0 {
-                c.list.CopyBufferRegion(resource, at, &c.zeros, 0, len);
-                bytes += len;
-            }
+        for (first, n) in tile_runs(&(0..tiles).collect::<Vec<u32>>(), CLEAR_TILES) {
+            let len = u64::from(n) * TILE as u64;
+            c.list.CopyBufferRegion(scratch, u64::from(first) * TILE as u64, source, 0, len);
+            bytes += len;
         }
         c.list.Close()?;
         queue.ExecuteCommandLists(&[Some(c.list.cast()?)]);
+        c.filled = true;
         CARD_POOL_STATS[3].fetch_add(bytes, Ordering::Relaxed);
     }
     Ok(())
@@ -1066,7 +1133,8 @@ pub(crate) mod tests {
     /// `VICTORY_SPARSE_CARD_WINDOWS`'s pool and hand-off, on the card (the switch itself is not
     /// needed: [`super::make_handed`] makes the side whatever it says): the side is found from
     /// the buffer alone, its tiles come from a heap in the card's memory, and when the buffer
-    /// goes the heap goes too, its tiles never reused.
+    /// goes its tiles go back (with `VICTORY_SPARSE_CARD_CLEAR=0`, the heap goes too, its tiles
+    /// never reused).
     #[test]
     #[ignore = "needs the card; run by hand"]
     fn card_window_pool_and_hand_off() {
