@@ -3810,8 +3810,18 @@ pub(crate) const MANY_VIEWS: usize = 64;
 /// Whether all the views of a guarded page are guarded together
 /// (`VICTORY_VIEW_GUARD`).
 fn view_guard() -> bool {
+    #[cfg(test)]
+    if VIEWS_APART_IN_TEST.get() {
+        return false;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     crate::live_once!("VICTORY_VIEW_GUARD", ON, |live| crate::live::var_os(&live, "VICTORY_VIEW_GUARD").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`view_guard`] off, for this thread.
+    pub(crate) static VIEWS_APART_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Diagnostics: blocks guarded together with their other views, blocks

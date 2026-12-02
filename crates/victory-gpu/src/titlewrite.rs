@@ -228,6 +228,13 @@ fn site(rip: usize) -> &'static AtomicU64 {
     &SITES[(rip as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) as usize >> 54 & 1023]
 }
 
+/// Tests: what is known of the places is forgotten (a test run again would
+/// else begin with what its own code was found to be).
+#[cfg(test)]
+pub(crate) fn forget_sites() {
+    SITES.iter().for_each(|s| s.store(0, Relaxed));
+}
+
 /// Whether a site's stores come one to a block, as far as is known.
 fn sparse(counts: u64) -> bool {
     let (done, full) = (counts & 0xffff_ffff, counts >> 32);

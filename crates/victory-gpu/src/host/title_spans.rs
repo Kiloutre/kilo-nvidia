@@ -5,11 +5,23 @@
 //! forgotten, and what is refreshed behind it goes over its copies once more, in a flush of its
 //! own: some 25 a frame, 2.8-3.0 ms, while such a write is some 3.5 KB (runs s27, s31).
 //!
+//! With `VICTORY_TITLE_SPANS=1` (off by default; live, read once a submission) a title write has
+//! only those refreshes made again that meet what it wrote ([`super::Batch::add`]). What it wrote
+//! is noted where the write is made, joined copies as one, with the blocks of the title's other
+//! views of those pages. All is forgotten as before where that cannot be said (a page of very many
+//! views, `VICTORY_VIEW_GUARD=0`), behind a step of ours that may write anywhere, and for a
+//! submission not refreshed in front.
+//!
 //! [`Behind`] counts how much of that the writes ask for (the frame line of
 //! `super::refresh_parts_line`: diagnostics builds, and `VICTORY_QUEUE_GAPS=1`). Counts only.
 
 use super::ByCopy;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+#[cfg(windows)]
+pub(super) fn on() -> bool {
+    crate::asked_for!("VICTORY_TITLE_SPANS")
+}
 
 /// The hull of `[from, to)`'s intersections with `written`, if it meets any.
 pub(super) fn hull(from: usize, to: usize, written: &[(usize, usize)]) -> Option<(usize, usize)> {
@@ -180,9 +192,10 @@ pub(super) fn line(frames: f64, say: bool) {
     }
     tracing::info!(
         target: "victory_gpu::host",
-        "refreshes behind title writes per frame: {:.1} title writes, {:.1} flushes behind one ({:.0} refreshes, {:.2} ms); of {:.0} refreshes \
+        "refreshes behind title writes per frame (VICTORY_TITLE_SPANS={}): {:.1} title writes, {:.1} flushes behind one ({:.0} refreshes, {:.2} ms); of {:.0} refreshes \
          noted behind one (a copy once behind each), {:.0} were within the front's range and off every range written, {:.0} \
          overlapped one ({:.2} MB in the hull), {:.0} were not in front",
+        u8::from(on()),
         n[WRITES],
         n[FLUSHES],
         n[FLUSHED],

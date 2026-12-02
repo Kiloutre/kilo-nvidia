@@ -241,6 +241,11 @@ pub(super) struct Placed {
 }
 
 impl Placed {
+    #[cfg(test)]
+    pub(super) fn of_test(dst: usize, src: usize, len: usize, shadow: std::sync::Arc<Shadow>, from: Option<usize>) -> Placed {
+        Placed { dst, src, len, shadow, from }
+    }
+
     /// Whether flights that write `written` are waited for.
     pub(super) fn waits(&self, written: &[(usize, usize)]) -> Waits {
         let source = touches(written, self.src, self.src + self.len);

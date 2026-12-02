@@ -1659,6 +1659,8 @@ const INTEGRATION_CANDIDATES: &[(&str, &str)] = &[
     ("VICTORY_COVERED_REFRESH", "1"),
     // landing6 (live): a submission's preludes recorded by the kept threads beside its preparing
     ("VICTORY_PRELUDE_BESIDE", "1"),
+    // titlespans (live): a title write has only the refreshes that meet what it wrote made again
+    ("VICTORY_TITLE_SPANS", "0"),
 ];
 
 /// [`INTEGRATION_CANDIDATES`] as `NAME=value` (`NAME=[default]` when unset), from `value` (an
@@ -2066,6 +2068,8 @@ mod tests {
         assert!(line.contains("VICTORY_SUBMIT_SPLIT=[1]"), "{line}");
         assert!(line.contains("VICTORY_BDD_MEMO=[1048576]"), "{line}");
         assert!(line.contains("VICTORY_PRELUDE_BESIDE=[1]"), "{line}");
+        // titlespans: off until decided.
+        assert!(line.contains("VICTORY_TITLE_SPANS=[0]"), "{line}");
         assert_eq!(line.split(' ').count(), super::INTEGRATION_CANDIDATES.len());
     }
 
@@ -8469,8 +8473,18 @@ mod late_tests {
 /// by page, zeros for what cannot be read, as a single copy does), where
 /// before only the copy that held it did.
 fn join_copies() -> bool {
+    #[cfg(test)]
+    if let Some(on) = JOIN_IN_TEST.get() {
+        return on;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     crate::live_once!("VICTORY_JOIN_COPIES", ON, |live| crate::live::var_os(&live, "VICTORY_JOIN_COPIES").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`join_copies`], for this thread.
+    static JOIN_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Since the last frame-rate line: title buffer copies recorded, and those
@@ -14070,7 +14084,7 @@ impl HostList {
                     let run_started = std::time::Instant::now();
                     if matches!(step, Step::Run(_)) {
                         batch.title_written();
-                        batch.behind.anywhere();
+                        batch.written_anywhere();
                         // (It may write anywhere, a heap's records too.)
                         if crate::heap_marks::on() {
                             crate::heap_marks::prep_wrote();
@@ -14565,8 +14579,11 @@ struct Batch {
     forwards: Vec<place::Forward>,
     kept: Vec<((usize, usize), Vec<u8>)>,
     /// Copies (by address) brought up to date ahead of the steps, and the
-    /// range (from, to) ([`Batch::refresh_ahead`]).
-    ahead: ByCopy<(usize, usize)>,
+    /// range (from, to) ([`Batch::refresh_ahead`]); and how many of `written`
+    /// were looked through for it since.
+    ahead: ByCopy<(usize, usize, usize)>,
+    /// `VICTORY_TITLE_SPANS` ([`title_spans`]), read once for the submission.
+    title_spans: bool,
     /// Title memory written by the submission's steps so far, where it is
     /// noted ([`Batch::note_written`]); and what is counted of it.
     written: Vec<(usize, usize)>,
@@ -15116,6 +15133,7 @@ impl Batch {
     /// This thread's last one, emptied ([`SPARE_BATCH`]), or a new one.
     fn reused() -> Batch {
         let mut batch: Batch = SPARE_BATCH.take().unwrap_or_default();
+        batch.title_spans = title_spans::on();
         batch.behind.on = cfg!(feature = "diagnostics") || gaps::enabled();
         batch
     }
@@ -15137,6 +15155,7 @@ impl Batch {
         self.kept.clear();
         self.ahead.clear();
         self.written.clear();
+        self.title_spans = false;
         self.behind.end();
         self.front = false;
         self.spans.clear();
@@ -15217,11 +15236,20 @@ impl Batch {
     }
 
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
-        let end = address + len;
+        let (mut address, mut end) = (address, address + len);
         let key = std::sync::Arc::as_ptr(shadow) as usize;
         self.behind.refresh(key, address, end, &self.written);
-        if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
-            return;
+        if let Some(ahead) = self.ahead.get_mut(&key)
+            && ahead.0 <= address
+            && end <= ahead.1
+        {
+            // Done in front; again what of it was written since.
+            let met = title_spans::hull(ahead.0, ahead.1, &self.written[ahead.2..]);
+            ahead.2 = self.written.len();
+            let Some(met) = met else {
+                return;
+            };
+            (address, end) = met;
         }
         match self.index.get(&key) {
             Some(&at) => {
@@ -15285,19 +15313,30 @@ impl Batch {
     }
 
     /// Before a step that writes title memory: pending refreshes are done
-    /// first, and textures are checked again after it.
+    /// first, and textures are checked again after it; copies too, with
+    /// `VICTORY_TITLE_SPANS=1` those it writes ([`Batch::note_written`]).
     fn title_written(&mut self) {
         self.flush();
-        self.behind.title_write(self.ahead.iter().filter(|_| self.front).map(|(&copy, &(from, to))| (copy, from, to)));
-        self.ahead.clear();
+        self.behind.title_write(self.ahead.iter().filter(|_| self.front).map(|(&copy, &(from, to, _))| (copy, from, to)));
+        if !(self.title_spans && self.front) {
+            self.ahead.clear();
+        }
         self.textures.clear();
     }
 
-    /// A step wrote title memory `[at, at + len)`.
+    /// A step wrote title memory `[at, at + len)` (noted whole, whether or
+    /// not all of it was there).
     fn note_written(&mut self, at: usize, len: usize) {
-        if self.behind.on && !title_spans::note(&mut self.written, at, len) {
-            self.behind.anywhere();
+        if (self.title_spans || self.behind.on) && !title_spans::note(&mut self.written, at, len) {
+            self.written_anywhere();
         }
+    }
+
+    /// Title memory was written where is not known: no refresh made in front
+    /// stands.
+    fn written_anywhere(&mut self) {
+        self.ahead.clear();
+        self.behind.anywhere();
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
@@ -15444,7 +15483,7 @@ impl Batch {
                     continue;
                 };
                 all += 1;
-                self.ahead.insert(key, (from, to));
+                self.ahead.insert(key, (from, to, 0));
                 if !shadow.nothing_new_with(ahead_snap, from, to - from) {
                     self.front_dirty.push((span_idx, from, to));
                 }
@@ -15462,7 +15501,7 @@ impl Batch {
                     continue;
                 }
                 all += 1;
-                self.ahead.insert(key, (from, to));
+                self.ahead.insert(key, (from, to, 0));
                 self.front_dirty.push((span_idx, from, to));
             }
             if parallel_sift {
@@ -15686,7 +15725,7 @@ impl Batch {
             KEPT_TOUCHES.set(touches);
         }
         for (shadow, from, to) in &due {
-            self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
+            self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to, 0));
         }
         let started = std::time::Instant::now();
         if !due.is_empty() {
@@ -21680,6 +21719,712 @@ mod refresh_tests {
         assert!(left > 2000 && taken > 1000, "{left} {taken}");
     }
 
+    /// Title memory of `len` bytes shown at two addresses, as the runtime tells of it; and its
+    /// section.
+    fn title_twice(len: usize) -> (usize, usize, usize) {
+        // SAFETY: a plain section, mapped twice, kept.
+        unsafe {
+            let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, len as u32, std::ptr::null());
+            let views = [0; 2].map(|_| MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, len).Value as usize);
+            crate::title_memory_section(section as usize, len as u64, true);
+            for at in views {
+                assert_ne!(at, 0);
+                crate::title_memory_remapped(at, len);
+                crate::title_memory_view(at, len, section as usize, 0);
+            }
+            (views[0], views[1], section as usize)
+        }
+    }
+
+    /// `VICTORY_TITLE_SPANS`: a submission of lists of random steps (refreshes, shader writes,
+    /// title copies alone and in joined pairs, copies at their place, fills, work that writes
+    /// title memory) with the switch on leaves what it does with it off: the fills' bytes and
+    /// title memory the same, and in the copies every byte that was refreshed since the last write
+    /// of it (through any of its addresses) and is not given to shaders equal to title memory. It
+    /// makes no refresh behind a title write that it does not make with it off, and fewer in all.
+    /// One copy's title memory is shown at a second address, which has a copy too; one copy lies
+    /// within another; one is refreshed at one range only, whose edges are written by one byte,
+    /// or just not.
+    #[test]
+    fn title_spans_change_nothing_of_a_submission() {
+        use super::{JOIN_LAST, Step, place::Placed};
+        let Some(host) = super::host() else {
+            eprintln!("no D3D12 device: skipped");
+            return;
+        };
+        const EACH: usize = 2 * PAGE;
+        const LISTS: usize = 3;
+        const FILLS: usize = 4096;
+        const WRITES: usize = 256;
+        const SOURCE: usize = 8192;
+        /// The range the edge copy is refreshed at.
+        const EDGE: (usize, usize) = (4096, 8192);
+        /// Copies: the memory they are of, from, bytes. (Memory 2 and 3: the two views.)
+        const OF: [(usize, usize, usize); 6] =
+            [(0, 0, EACH), (1, 0, EACH), (2, 0, EACH), (3, 0, EACH), (0, PAGE, PAGE), (4, 0, EACH)];
+        /// Of memory 1: what flights in the air may write.
+        const AIR: usize = EACH - 4096;
+        #[derive(Clone, Copy, Debug)]
+        enum Op {
+            Refresh(usize, usize, usize),
+            Shaders(usize, usize, usize),
+            /// Memory, at, lengths of the pieces (one or two), the write's number.
+            Copy(usize, usize, [usize; 2], usize),
+            /// Memory, at, length, the write's number, whether through upload memory.
+            Placed(usize, usize, usize, usize, bool),
+            Run(usize, usize, u64),
+            Fill(usize, usize, usize),
+        }
+        struct Arm {
+            title: [usize; 5],
+            source: usize,
+            copies: usize,
+            fills: usize,
+            upload: usize,
+        }
+        let _view = crate::watch::one_view_test();
+        let _one = one_submission();
+        let mut random = Random(0x71_71e5_9a45_0001);
+        let arms: Vec<Arm> = (0..2)
+            .map(|_| {
+                let (one, two, _) = title_twice(EACH);
+                Arm {
+                    title: [title(EACH, false), title(EACH, false), one, two, title(EACH, false)],
+                    source: memory(WRITES * SOURCE) as usize,
+                    copies: memory(OF.len() * EACH) as usize,
+                    fills: memory(FILLS * 64) as usize,
+                    upload: memory(SOURCE) as usize,
+                }
+            })
+            .collect();
+        // The memory behind an address: the two views are one.
+        let physical = |m: usize| if m == 3 { 2 } else { m };
+        let air = |m: usize, to: usize, len: usize| m == 1 && to + len > AIR;
+        let (mut wrong, mut fewer, mut edges, mut looked) = (Vec::new(), 0, 0, 0usize);
+        let mut sums = [[0u64; 8]; 2];
+        for round in 0..120usize {
+            // (Joined at the submission in half the rounds.)
+            super::JOIN_IN_TEST.set(Some(round % 4 < 2));
+            let copies: Vec<Vec<Arc<Shadow>>> = arms
+                .iter()
+                .map(|a| {
+                    OF.iter()
+                        .enumerate()
+                        .map(|(i, &(m, from, len))| {
+                            let s = Shadow::unbacked((a.title[m] + from) as u64, (a.copies + i * EACH) as *mut u8, len as u64, false);
+                            s.update(a.title[m] + from, len);
+                            s.update(a.title[m] + from, len);
+                            s
+                        })
+                        .collect()
+                })
+                .collect();
+            for a in &arms {
+                for (m, &at) in a.title.iter().enumerate().filter(|&(m, _)| m != 3) {
+                    for word in 0..EACH / 8 {
+                        let v = (round as u64 + 1) << 32 | (m * EACH / 8 + word) as u64;
+                        // SAFETY: the test's own title memory.
+                        unsafe { ((at + word * 8) as *mut u64).write_volatile(v) };
+                    }
+                }
+                for i in 0..WRITES * SOURCE / 8 {
+                    let v = ((round as u64) << 40 | i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+                    // SAFETY: the test's own source.
+                    unsafe { ((a.source + i * 8) as *mut u64).write_volatile(v) };
+                }
+            }
+            let (mut fill, mut write) = (0, 0);
+            let mut number = || {
+                write += 1;
+                assert!(write <= WRITES);
+                write - 1
+            };
+            let each = 40 + random.below(120);
+            // (Few writes in some rounds: then most refreshes meet none.)
+            let rare = 1 + 2 * (round % 2);
+            let ops: Vec<Vec<Op>> = (0..LISTS)
+                .map(|_| {
+                    let mut ops = vec![Op::Refresh(5, EDGE.0, EDGE.1 - EDGE.0)];
+                    while ops.len() < each {
+                        let m = random.below(4);
+                        match random.below(60 * rare) {
+                            0 => ops.push(Op::Copy(m, random.below(EACH - 4096), [1 + random.below(4096), 0], number())),
+                            1 => {
+                                let len = [1 + random.below(2048), 1 + random.below(2048)];
+                                ops.push(Op::Copy(m, random.below(EACH - 4096), len, number()));
+                            }
+                            2 | 3 => {
+                                let m = if random.below(3) == 0 { 1 } else { m };
+                                let to = if m == 1 && random.below(2) == 0 { AIR - 64 } else { random.below(EACH - 4096) };
+                                ops.push(Op::Placed(m, to, 1 + random.below(4096), number(), random.below(2) == 0));
+                            }
+                            4 if random.below(3) == 0 => ops.push(Op::Run(m, random.below(EACH / 8), random.below(1 << 30) as u64)),
+                            5 | 6 => {
+                                // One byte in, or just outside; and refreshed again.
+                                let (to, len) = match random.below(6) {
+                                    0 => (EDGE.0 - 63, 64),
+                                    1 => (EDGE.1 - 1, 64),
+                                    2 => (EDGE.0 - 64, 64),
+                                    3 => (EDGE.1, 64),
+                                    4 => (EDGE.0, 1),
+                                    _ => (EDGE.1 - 1, 1),
+                                };
+                                edges += 1;
+                                if random.below(2) == 0 {
+                                    ops.push(Op::Copy(4, to, [len, 0], number()));
+                                } else {
+                                    ops.push(Op::Placed(4, to, len, number(), true));
+                                }
+                                ops.push(Op::Refresh(5, EDGE.0, EDGE.1 - EDGE.0));
+                            }
+                            7..10 => {
+                                let c = random.below(4);
+                                ops.push(Op::Shaders(c, random.below(EACH / 256 - 16) * 256, 256 * (1 + random.below(16))));
+                            }
+                            10..14 => {
+                                fill += 1;
+                                ops.push(Op::Fill(fill - 1, random.below(5), random.below(EACH / 64) * 64));
+                            }
+                            _ => {
+                                let c = random.below(5);
+                                let len = OF[c].2;
+                                let from = random.below(len / 16) * 16;
+                                let most = if random.below(6) == 0 { len / 16 } else { 64 };
+                                ops.push(Op::Refresh(c, from, (16 * (1 + random.below(most))).min(len - from)));
+                            }
+                        }
+                    }
+                    ops
+                })
+                .collect();
+            // What a byte of a copy must hold: whether it was refreshed since it was last written.
+            let mut fresh: Vec<Vec<bool>> = OF.iter().map(|o| vec![false; o.2]).collect();
+            let mut given = fresh.clone();
+            for op in ops.iter().flatten() {
+                let mut wrote = |m: usize, to: usize, len: usize| {
+                    for (c, &(of, from, n)) in OF.iter().enumerate() {
+                        if physical(of) == physical(m) {
+                            for b in to.max(from)..(to + len).min(from + n) {
+                                fresh[c][b - from] = false;
+                            }
+                        }
+                    }
+                };
+                match *op {
+                    Op::Copy(m, to, len, _) => wrote(m, to, len[0] + len[1]),
+                    Op::Placed(m, to, len, ..) if !air(m, to, len) => wrote(m, to, len),
+                    Op::Run(m, word, _) => wrote(m, word * 8, 8),
+                    Op::Refresh(c, from, len) => {
+                        for b in from..from + len {
+                            fresh[c][b] |= !given[c][b];
+                        }
+                    }
+                    Op::Shaders(c, from, len) => given[c][from..from + len].fill(true),
+                    _ => {}
+                }
+            }
+            let mut left = Vec::new();
+            for (arm, a) in arms.iter().enumerate() {
+                let of = &copies[arm];
+                let at_copy = |c: usize| a.title[OF[c].0] + OF[c].1;
+                let lists: Vec<_> = ops
+                    .iter()
+                    .map(|ops| {
+                        let list = host.new_list().expect("a host list");
+                        list.deferred().covered.set(round % 3 == 0);
+                        let copy = |dst: usize, src: usize, len: usize| {
+                            // (As `defer_copy`, but for the joining as recorded.)
+                            let mut deferred = list.deferred();
+                            deferred.copies.push(Step::Copy(dst, src, len));
+                            deferred.title_written();
+                        };
+                        for &op in ops {
+                            match op {
+                                Op::Refresh(c, from, len) => list.defer_refresh(&of[c], at_copy(c) + from, len),
+                                Op::Shaders(c, from, len) => list.defer_gpu_write(&of[c], at_copy(c) + from, len),
+                                Op::Copy(m, to, len, n) => {
+                                    let mut at = 0;
+                                    for len in len.into_iter().filter(|&len| len != 0) {
+                                        copy(a.title[m] + to + at, a.source + n * SOURCE + at, len);
+                                        at += len;
+                                    }
+                                }
+                                Op::Placed(m, to, len, n, upload) => {
+                                    let c = OF.iter().position(|o| o.0 == m).expect("a copy of it");
+                                    let from = upload.then_some(a.upload);
+                                    let placed = Placed::of_test(a.title[m] + to, a.source + n * SOURCE, len, of[c].clone(), from);
+                                    let mut deferred = list.deferred();
+                                    deferred.copies.push(Step::Placed(placed));
+                                    deferred.title_written();
+                                }
+                                Op::Run(m, word, v) => {
+                                    let at = a.title[m] + word * 8;
+                                    // SAFETY: the test's own title memory.
+                                    list.defer(move || unsafe { (at as *mut u64).write_volatile(v) });
+                                }
+                                Op::Fill(n, m, from) => {
+                                    list.defer_fill((a.fills + n * 64) as *mut u8, (a.title[m] + from) as *const u8, 64);
+                                }
+                            }
+                        }
+                        list
+                    })
+                    .collect();
+                let runs: Vec<&super::HostList> = lists.iter().collect();
+                if round % 2 == 0 {
+                    let mut walked = Batch::default();
+                    // (The submission's asking as this tree makes it: `copy_spans`, then the
+                    // ranges of the copies asked about ahead.)
+                    walked.copy_spans(&runs);
+                    walked.ranges.extend(walked.spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
+                    crate::watch::ask_once(&walked.ranges);
+                }
+                let mut batch = Batch::default();
+                batch.title_spans = arm == 1;
+                batch.behind.on = true;
+                batch.beside_level = (round % 3) as u8;
+                batch.refresh_front(&runs, &[1]);
+                let air = [(a.title[1] + AIR, a.title[1] + EACH)];
+                for (n, list) in runs.iter().enumerate() {
+                    list.run_deferred(&mut batch, &air, n, |_| false);
+                }
+                batch.fill();
+                batch.join_front(JOIN_LAST);
+                batch.flush();
+                if round % 2 == 0 {
+                    crate::watch::ask_once_end();
+                }
+                let counts = batch.behind.counts();
+                batch.give_back();
+                // SAFETY: the arm's memory.
+                let bytes = |at: usize, len: usize| unsafe { std::slice::from_raw_parts(at as *const u8, len) };
+                for (c, &(_, _, len)) in OF.iter().enumerate() {
+                    let (copy, title) = (bytes(a.copies + c * EACH, len), bytes(at_copy(c), len));
+                    looked += fresh[c].iter().filter(|f| **f).count();
+                    if let Some(b) = (0..len).find(|&b| fresh[c][b] && copy[b] != title[b]) {
+                        wrong.push(format!("round {round} arm {arm}: copy {c} byte {b:#x}"));
+                    }
+                }
+                for (sum, n) in sums[arm].iter_mut().zip(counts) {
+                    *sum += n;
+                }
+                let title: Vec<Vec<u8>> = a.title.iter().map(|&at| bytes(at, EACH).to_vec()).collect();
+                left.push((bytes(a.fills, FILLS * 64).to_vec(), title, counts));
+            }
+            let (off, on) = (&left[0], &left[1]);
+            for (what, same) in [
+                ("fills' bytes", on.0 == off.0),
+                ("title memory", on.1 == off.1),
+                // Title writes, and what the refreshes behind them meet: told alike in both arms.
+                ("title writes", on.2[0] == off.2[0]),
+                ("refreshes told apart", on.2[3..7] == off.2[3..7]),
+                ("no more flushes", on.2[1] <= off.2[1]),
+                ("no more refreshes", on.2[7] <= off.2[7]),
+                ("only those that meet, or are not in front", on.2[7] <= on.2[4] + on.2[6]),
+            ] {
+                if !same {
+                    wrong.push(format!("round {round}: {what} (off {:?}, on {:?})", off.2, on.2));
+                }
+            }
+            fewer += usize::from(on.2[7] < off.2[7]);
+        }
+        super::JOIN_IN_TEST.set(None);
+        println!(
+            "[title spans oracle] writes, flushes, ns, off, met, hull, not in front, refreshes: off {:?}, on {:?}; \
+             {fewer} rounds with fewer; {edges} edge writes; {looked} bytes looked at",
+            sums[0], sums[1]
+        );
+        assert!(wrong.is_empty(), "{} differ: {}", wrong.len(), wrong.iter().take(12).cloned().collect::<Vec<_>>().join("; "));
+        assert!(fewer > 60 && edges > 100 && looked > 1 << 20, "{fewer} {edges} {looked}");
+        // Each kind came up.
+        assert!(sums[0][3] > 100 && sums[0][4] > 100 && sums[0][6] > 100, "{sums:?}");
+    }
+
+    /// `VICTORY_TITLE_SPANS`: what of the front a batch forgets, step by step.
+    #[test]
+    fn a_title_write_forgets_only_what_it_meets() {
+        use super::{Step, place::Placed};
+        let Some(host) = super::host() else {
+            eprintln!("no D3D12 device: skipped");
+            return;
+        };
+        let _view = crate::watch::one_view_test();
+        let _one = one_submission();
+        let at = title(8 * PAGE, false);
+        let source = memory(PAGE) as usize;
+        let copies: Vec<_> = (0..4)
+            .map(|i| Shadow::unbacked((at + 2 * i * PAGE) as u64, memory(2 * PAGE), 2 * PAGE as u64, false))
+            .collect();
+        let refresh = |i: usize, from: usize, len: usize| Step::Refresh(copies[i].clone(), at + 2 * i * PAGE + from, len);
+        // The pending refreshes (copy, from, to), as offsets.
+        let pending = |batch: &Batch| -> Vec<(usize, usize, usize)> {
+            let mut p: Vec<_> = batch
+                .refreshes
+                .iter()
+                .map(|r| {
+                    let i = copies.iter().position(|c| Arc::ptr_eq(c, &r.0)).expect("a copy");
+                    (i, r.1 - at - 2 * i * PAGE, r.2 - at - 2 * i * PAGE)
+                })
+                .collect();
+            p.sort_unstable();
+            p
+        };
+        // The front: copy 0 at 100..8292 (two refreshes), 1 and 2 whole, 3 at 0..64.
+        let front = || vec![refresh(0, 100, 8), refresh(0, 8284, 8), refresh(1, 0, 2 * PAGE), refresh(2, 0, 2 * PAGE), refresh(3, 0, 64)];
+        let run = |spans: bool, steps: Vec<Step>, air: &[(usize, usize)], last: &dyn Fn(&mut Batch)| {
+            let lists = [host.new_list().expect("a host list"), host.new_list().expect("a host list")];
+            front().into_iter().for_each(|s| lists[0].deferred().copies.push(s));
+            steps.into_iter().for_each(|s| lists[1].deferred().copies.push(s));
+            let mut batch = Batch::default();
+            batch.title_spans = spans;
+            // (What is asked for past these is not in front.)
+            batch.refresh_front(&[&lists[0]], &[]);
+            for (n, list) in lists.iter().enumerate() {
+                list.run_deferred(&mut batch, air, n, |_| false);
+            }
+            last(&mut batch);
+            batch.flush();
+            batch.give_back();
+        };
+        let copy = |to: usize, len: usize| Step::Copy(at + to, source, len);
+        // One write, between copy 0's refreshes: the hull of what it wrote, whatever is asked for.
+        run(true, vec![copy(500, 64), refresh(0, 100, 8), refresh(1, 0, 64), refresh(3, 0, 64)], &[], &|batch| {
+            assert_eq!(pending(batch), [(0, 500, 564)]);
+            // Looked through: not again.
+            batch.flush();
+            batch.add(&copies[0], at + 100, 8);
+            assert_eq!(pending(batch), []);
+        });
+        // Off: all that is asked for behind it.
+        run(false, vec![copy(500, 64), refresh(0, 100, 8), refresh(1, 0, 64), refresh(3, 0, 64)], &[], &|batch| {
+            assert_eq!(pending(batch), [(0, 100, 108), (1, 0, 64), (3, 0, 64)]);
+        });
+        // Two writes, their hull; a third, behind a refresh, alone.
+        run(true, vec![copy(500, 64), copy(700, 64), refresh(0, 100, 8)], &[], &|batch| {
+            assert_eq!(pending(batch), [(0, 500, 764)]);
+        });
+        run(true, vec![copy(500, 64), copy(700, 64), refresh(0, 100, 8), copy(900, 4), refresh(0, 100, 8)], &[], &|batch| {
+            assert_eq!(pending(batch), [(0, 900, 904)]);
+        });
+        // Edges: one byte in, and just outside.
+        run(true, vec![copy(37, 64), refresh(0, 100, 8)], &[], &|batch| assert_eq!(pending(batch), [(0, 100, 101)]));
+        run(true, vec![copy(36, 64), refresh(0, 100, 8)], &[], &|batch| assert_eq!(pending(batch), []));
+        run(true, vec![copy(8291, 64), refresh(0, 100, 8)], &[], &|batch| assert_eq!(pending(batch), [(0, 8291, 8292)]));
+        run(true, vec![copy(8292, 64), refresh(0, 100, 8)], &[], &|batch| assert_eq!(pending(batch), []));
+        // Past what was refreshed in front: as asked.
+        run(true, vec![copy(500, 64), refresh(0, 100, 8192), refresh(0, 0, 9000)], &[], &|batch| {
+            assert_eq!(pending(batch), [(0, 0, 9000)]);
+        });
+        // A copy at its place, and one that writes no title memory for flights in the air.
+        let placed = |to: usize| Step::Placed(Placed::of_test(at + to, source, 64, copies[1].clone(), None));
+        run(true, vec![placed(2 * PAGE + 64), refresh(0, 100, 8), refresh(1, 0, 8)], &[], &|batch| {
+            assert_eq!(pending(batch), [(1, 64, 128)]);
+        });
+        run(true, vec![placed(2 * PAGE + 64), refresh(1, 0, 8)], &[(at + 2 * PAGE, at + 2 * PAGE + 65)], &|batch| {
+            assert_eq!(pending(batch), []);
+        });
+        // Work that may write anywhere: all again.
+        run(true, vec![Step::Run(Box::new(|| {})), refresh(0, 100, 8), refresh(2, 0, 64)], &[], &|batch| {
+            assert_eq!(pending(batch), [(0, 100, 108), (2, 0, 64)]);
+            assert!(batch.ahead.is_empty());
+        });
+        // A joined pair: what both wrote (as joined at the submission), and apart.
+        let pair = || vec![Step::Copy(at + 500, source, 64), Step::Copy(at + 564, source + 64, 64), refresh(0, 100, 8)];
+        for joined in [true, false] {
+            super::JOIN_IN_TEST.set(Some(joined));
+            run(true, pair(), &[], &|batch| assert_eq!(pending(batch), [(0, 500, 628)]));
+        }
+        super::JOIN_IN_TEST.set(None);
+        // Not refreshed in front (`refresh_ahead`): all is forgotten, as without the switch.
+        let mut batch = Batch::default();
+        batch.title_spans = true;
+        batch.ahead.insert(Arc::as_ptr(&copies[0]) as usize, (at, at + 2 * PAGE, 0));
+        batch.title_written();
+        assert!(batch.ahead.is_empty());
+        // Nothing of it outlives the submission.
+        batch.front = true;
+        batch.note_written(at, 64);
+        assert_eq!(batch.written, [(at, at + 64)]);
+        batch.give_back();
+        let next = Batch::reused();
+        assert!(next.written.is_empty() && next.ahead.is_empty() && !next.front);
+        next.give_back();
+    }
+
+    /// `VICTORY_TITLE_SPANS` is live, and read once a submission.
+    #[test]
+    fn title_spans_is_read_once_a_submission() {
+        let _one = one_submission();
+        crate::live::menu_set("VICTORY_TITLE_SPANS", "1");
+        let batch = Batch::reused();
+        crate::live::menu_set("VICTORY_TITLE_SPANS", "0");
+        assert!(batch.title_spans, "read once: on still");
+        batch.give_back();
+        let batch = Batch::reused();
+        crate::live::menu_set("VICTORY_TITLE_SPANS", "");
+        assert!(!batch.title_spans);
+        batch.give_back();
+    }
+
+    /// `VICTORY_TITLE_SPANS`, copies of guarded memory shown at two addresses: a title write
+    /// through one (a copy, and a copy at its place) is in the copies of both. With a page shown
+    /// in very many views, and with `VICTORY_VIEW_GUARD=0`, all is forgotten as before.
+    #[test]
+    fn a_title_write_through_another_view_is_not_missed() {
+        use super::{Step, place::Placed};
+        let Some(host) = super::host() else {
+            eprintln!("no D3D12 device: skipped");
+            return;
+        };
+        let _view = crate::watch::one_view_test();
+        let _one = one_submission();
+        const LEN: usize = 4 * PAGE;
+        let source = memory(LEN) as usize;
+        let mut random = Random(0x0a11_a5ed_0000_0077);
+        for round in 0..48usize {
+            let (one, two, _) = title_twice(LEN);
+            let data = [memory(LEN) as usize, memory(LEN) as usize];
+            let copies = [0, 1].map(|i| {
+                let s = Shadow::unbacked([one, two][i] as u64, data[i] as *mut u8, LEN as u64, false);
+                s.update([one, two][i], LEN);
+                s.update([one, two][i], LEN);
+                s
+            });
+            for word in 0..LEN / 8 {
+                // SAFETY: the test's own memory.
+                unsafe {
+                    ((one + word * 8) as *mut u64).write_volatile((round as u64) << 32 | word as u64);
+                    ((source + word * 8) as *mut u64).write_volatile(!((round as u64) << 32 | word as u64));
+                }
+            }
+            let to = random.below(LEN - 4096);
+            let len = 1 + random.below(4096);
+            let through = [one, two][round % 2];
+            let list = host.new_list().expect("a host list");
+            {
+                let mut deferred = list.deferred();
+                for (i, s) in copies.iter().enumerate() {
+                    deferred.copies.push(Step::Refresh(s.clone(), [one, two][i], LEN));
+                }
+                deferred.copies.push(if round % 4 < 2 {
+                    Step::Copy(through + to, source + to, len)
+                } else {
+                    Step::Placed(Placed::of_test(through + to, source + to, len, copies[round % 2].clone(), None))
+                });
+                for (i, s) in copies.iter().enumerate() {
+                    deferred.copies.push(Step::Refresh(s.clone(), [one, two][i], 64));
+                }
+            }
+            if round % 3 == 0 {
+                crate::watch::ask_once(&[(one, one + LEN), (two, two + LEN)]);
+            }
+            let mut batch = Batch::default();
+            batch.title_spans = true;
+            batch.refresh_front(&[&list], &[]);
+            list.run_deferred(&mut batch, &[], 0, |_| false);
+            // The view written through: the range; the other: the blocks of it.
+            let range = |b: &Batch, i: usize| b.refreshes.iter().find(|r| Arc::ptr_eq(&r.0, &copies[i])).map(|r| (r.1, r.2));
+            assert_eq!(range(&batch, round % 2), Some((through + to, through + to + len)), "round {round}");
+            let other = [two, one][round % 2];
+            let blocks = (other + to / PAGE * PAGE, other + (to + len).div_ceil(PAGE) * PAGE);
+            assert_eq!(range(&batch, 1 - round % 2), Some(blocks), "round {round}");
+            batch.flush();
+            crate::watch::ask_once_end();
+            batch.give_back();
+            for (i, &at) in [one, two].iter().enumerate() {
+                // SAFETY: the test's own memory.
+                let (copy, title) =
+                    unsafe { (std::slice::from_raw_parts(data[i] as *const u8, LEN), std::slice::from_raw_parts(at as *const u8, LEN)) };
+                assert!(copy == title, "round {round}: copy {i}");
+            }
+        }
+        // Whether the front is kept behind a title copy of 64 bytes, and what is pending.
+        let (one, two, section) = title_twice(LEN);
+        let copy = Shadow::unbacked(two as u64, memory(LEN), LEN as u64, false);
+        let left = |to: usize| {
+            let list = host.new_list().expect("a host list");
+            {
+                let mut deferred = list.deferred();
+                deferred.copies.push(Step::Refresh(copy.clone(), two, LEN));
+                deferred.copies.push(Step::Copy(one + to, source, 64));
+                deferred.copies.push(Step::Refresh(copy.clone(), two, 64));
+            }
+            let mut batch = Batch::default();
+            batch.title_spans = true;
+            batch.refresh_front(&[&list], &[]);
+            list.run_deferred(&mut batch, &[], 0, |_| false);
+            let kept = !batch.ahead.is_empty();
+            let range = batch.refreshes.first().map(|r| (r.1 - two, r.2 - two));
+            batch.flush();
+            batch.give_back();
+            (kept, range)
+        };
+        assert_eq!(left(PAGE + 64), (true, Some((PAGE, 2 * PAGE))));
+        // Page 1 of the memory, in very many views more.
+        let filler = one + (1 << 45);
+        for n in 0..crate::watch::MANY_VIEWS {
+            crate::title_memory_view(filler + n * PAGE, PAGE, section, PAGE as u64);
+        }
+        assert_eq!(left(PAGE + 64), (false, Some((0, 64))), "a page of very many views");
+        assert_eq!(left(2 * PAGE - 1), (false, Some((0, 64))), "the first page of the write is one");
+        assert_eq!(left(PAGE - 63), (false, Some((0, 64))), "the last page of the write is one, by a byte");
+        assert_eq!(left(3 * PAGE), (true, Some((3 * PAGE, 4 * PAGE))), "another page");
+        crate::title_memory_remapped(filler, crate::watch::MANY_VIEWS * PAGE);
+        assert_eq!(left(PAGE + 64), (true, Some((PAGE, 2 * PAGE))));
+        crate::watch::VIEWS_APART_IN_TEST.set(true);
+        let off = left(PAGE + 64);
+        crate::watch::VIEWS_APART_IN_TEST.set(false);
+        assert_eq!(off, (false, Some((0, 64))), "VICTORY_VIEW_GUARD=0");
+    }
+
+    /// `VICTORY_TITLE_SPANS`: [`racing_writes_oracle`] at level 0 with the switch off and on, the
+    /// racing thread's faulting stores opening the guards and done beside them.
+    #[test]
+    fn title_spans_keep_copies_exact_under_racing_writes() {
+        for store_beside in [false, true] {
+            let refreshes = [false, true].map(|on| racing_writes_oracle(store_beside, Some(on)));
+            println!("[title spans racing] store beside {store_beside}: refreshes behind title writes {refreshes:?} off, on");
+            assert!(refreshes[1] < refreshes[0], "{refreshes:?}");
+        }
+    }
+
+    /// `VICTORY_TITLE_SPANS` off and on, ABBA: frames of 20 submissions that refresh some of
+    /// 1,000 write-watched copies of 64 KiB and 60 guarded ones of 1 MiB, with 27 title copies of
+    /// 4 KiB among the steps, one or two a submission, half into memory no copy holds, some 80
+    /// refreshes behind each. Prints the flushes behind title writes, their refreshes and time,
+    /// the guards' takes, and the submissions' time (medians a frame).
+    /// `--ignored --nocapture title_spans_bench`.
+    #[test]
+    #[ignore = "benchmark; run in its own process"]
+    fn title_spans_bench() {
+        use super::Step;
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::time::Instant;
+        let Some(host) = super::host() else {
+            eprintln!("no D3D12 device: skipped");
+            return;
+        };
+        let _view = crate::watch::one_view_test();
+        let _one = one_submission();
+        const SUBMISSIONS: usize = 20;
+        const SMALL: usize = 1000;
+        const BIG: usize = 60;
+        const MIB: usize = 1 << 20;
+        const COPIES: usize = 27;
+        const BEHIND: usize = 84;
+        let watched = title(SMALL * PAGE, false);
+        let guarded = title(BIG * MIB, true);
+        let nowhere = title(MIB, false);
+        let source = memory(MIB) as usize;
+        let copies: Vec<(Arc<Shadow>, usize, usize)> = (0..SMALL + BIG)
+            .map(|i| if i < SMALL { (watched + i * PAGE, PAGE) } else { (guarded + (i - SMALL) * MIB, MIB) })
+            .map(|(at, len)| {
+                let s = Shadow::unbacked(at as u64, memory(len), len as u64, false);
+                s.update(at, len);
+                s.update(at, len);
+                (s, at, len)
+            })
+            .collect();
+        let mut random = Random(0x0b3e_c417_15a4_0003);
+        // One list a submission: its refreshes in front, then title copies with refreshes behind.
+        let mut done = 0;
+        let lists: Vec<_> = (0..SUBMISSIONS)
+            .map(|n| {
+                let list = host.new_list().expect("a host list");
+                {
+                    let mut deferred = list.deferred();
+                    let here: Vec<usize> =
+                        (0..122).map(|i| if i < 110 { random.below(SMALL) } else { SMALL + random.below(BIG) }).collect();
+                    for &c in &here {
+                        deferred.copies.push(Step::Refresh(copies[c].0.clone(), copies[c].1, copies[c].2));
+                    }
+                    for _ in 0..if n < COPIES - SUBMISSIONS { 2 } else { 1 } {
+                        let c = &copies[here[random.below(here.len())]];
+                        let dst = if done % 2 == 0 {
+                            nowhere + random.below(MIB / 4096) * 4096
+                        } else {
+                            c.1 + random.below(c.2 / 4096) * 4096
+                        };
+                        deferred.copies.push(Step::Copy(dst, source + (done % 64) * 4096, 4096));
+                        deferred.copies.push(Step::Refresh(c.0.clone(), c.1, 4096));
+                        done += 1;
+                        for _ in 0..BEHIND {
+                            let c = &copies[here[random.below(here.len())]];
+                            deferred.copies.push(Step::Refresh(c.0.clone(), c.1 + random.below(c.2 / 4096) * 4096, 4096));
+                        }
+                    }
+                }
+                list
+            })
+            .collect();
+        let mut times: [Vec<f64>; 2] = Default::default();
+        let mut behind = [[0u64; 8]; 2];
+        let mut takes = [0u64; 2];
+        let mut frames = [0u64; 2];
+        for round in 0..440 {
+            let on = [false, true, true, false][round % 4];
+            let mut counts = [0u64; 8];
+            let takes_before = crate::watch::GUARD_PARTS[0].load(Relaxed);
+            let mut took = 0.0;
+            for list in &lists {
+                // Some of it written by the title meanwhile.
+                for _ in 0..24 {
+                    let c = &copies[random.below(copies.len())];
+                    // SAFETY: the test's own title memory.
+                    unsafe { ((c.1 + random.below(c.2 / 8) * 8) as *mut u64).write_volatile(round as u64) };
+                }
+                let runs = [list];
+                let began = Instant::now();
+                let mut batch = Batch::reused();
+                batch.title_spans = on;
+                batch.behind.on = true;
+                batch.copy_spans(&runs);
+                batch.ranges.clear();
+                batch.ranges.extend(batch.spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
+                crate::watch::ask_once(&batch.ranges);
+                batch.refresh_front(&runs, &[]);
+                list.run_deferred(&mut batch, &[], 0, |_| false);
+                batch.fill();
+                batch.flush();
+                crate::watch::ask_once_end();
+                for (sum, n) in counts.iter_mut().zip(batch.behind.counts()) {
+                    *sum += n;
+                }
+                batch.give_back();
+                took += began.elapsed().as_secs_f64() * 1e3;
+            }
+            if round >= 40 {
+                let arm = usize::from(on);
+                times[arm].push(took);
+                takes[arm] += crate::watch::GUARD_PARTS[0].load(Relaxed) - takes_before;
+                frames[arm] += 1;
+                for (sum, n) in behind[arm].iter_mut().zip(counts) {
+                    *sum += n;
+                }
+            }
+        }
+        for arm in 0..2 {
+            let n = behind[arm].map(|n| n as f64 / frames[arm] as f64);
+            times[arm].sort_by(f64::total_cmp);
+            println!(
+                "[title spans bench] VICTORY_TITLE_SPANS={arm}: submissions {:.3} ms a frame (median); {:.1} title writes, {:.1} \
+                 flushes behind one ({:.0} refreshes, {:.3} ms); of {:.0} refreshes behind one {:.0} off, {:.0} met ({:.2} MB \
+                 hull), {:.0} not in front; {:.1} guards' takes",
+                times[arm][times[arm].len() / 2],
+                n[0],
+                n[1],
+                n[7],
+                n[2] / 1e6,
+                n[3] + n[4] + n[6],
+                n[3],
+                n[4],
+                n[5] / 1e6,
+                n[6],
+                takes[arm] as f64 / frames[arm] as f64,
+            );
+        }
+    }
+
     /// `VICTORY_COVERED_REFRESH` off and on, ABBA: a frame of `BENCH_LISTS` (252) lists in 28
     /// submissions, 142 refreshes a list of some 20 of 60 copies, of which some 63% lie within
     /// one noted before (as counted in the world). Prints the recording (all lists, one thread),
@@ -21896,7 +22641,7 @@ mod refresh_tests {
     /// Half the rounds ask as a submission does (`ask_once`), half not.
     #[test]
     fn refresh_async_keeps_copies_exact_under_racing_writes() {
-        racing_writes_oracle(false);
+        racing_writes_oracle(false, None);
     }
 
     /// The same, with the racing title thread's faulting stores done beside
@@ -21905,10 +22650,12 @@ mod refresh_tests {
     /// (`watch::put_beside`) instead of opening them.
     #[test]
     fn refresh_async_keeps_copies_exact_under_racing_writes_store_beside() {
-        racing_writes_oracle(true);
+        racing_writes_oracle(true, None);
     }
 
-    fn racing_writes_oracle(store_beside: bool) {
+    /// `spans`: with that of `VICTORY_TITLE_SPANS`, at level 0. Gives the refreshes made behind
+    /// title writes (0 if not counted).
+    fn racing_writes_oracle(store_beside: bool, spans: Option<bool>) -> u64 {
         use super::{JOIN_LAST, JOIN_WHY, REFRESH_ASYNC, Step};
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
         const COPIES: usize = 48;
@@ -21919,9 +22666,11 @@ mod refresh_tests {
         const ROUNDS: usize = 24;
         let Some(host) = super::host() else {
             eprintln!("no D3D12 device: skipped");
-            return;
+            return 0;
         };
         let _view = crate::watch::one_view_test();
+        crate::titlewrite::forget_sites();
+        let mut refreshes = 0;
         let mut random = Random(0x5eed_a5c0_1234_9876);
         // Half of the copies' title memory write-watched, half a view.
         let watched = title(COPIES / 2 * EACH, false);
@@ -21978,7 +22727,7 @@ mod refresh_tests {
         let beside_before = crate::titlewrite::DONE[3].load(Relaxed);
         let mut caught = Vec::new();
         for round in 0..ROUNDS {
-            let level = (round % 3) as u8;
+            let level = if spans.is_some() { 0 } else { (round % 3) as u8 };
             let ask = round % 2 == 0;
             let _one = one_submission();
             let list = host.new_list().expect("a host list");
@@ -22045,6 +22794,13 @@ mod refresh_tests {
                     let dst = start_of(i) + PAGE;
                     deferred.copies.push(Step::Copy(dst, source + i * COPIED, COPIED));
                     deferred.copies.push(Step::Refresh(copies[i].0.clone(), start_of(i), EACH));
+                    // (What it did not write too: `VICTORY_TITLE_SPANS` leaves those as the front
+                    // took them, whatever the racing thread wrote since.)
+                    if spans.is_some() {
+                        for (s, start, _) in &copies {
+                            deferred.copies.push(Step::Refresh(s.clone(), *start, EACH));
+                        }
+                    }
                 }
             }
             // What title memory holds as the submission begins.
@@ -22056,11 +22812,14 @@ mod refresh_tests {
             }
             let mut batch = Batch::default();
             batch.beside_level = level;
+            batch.title_spans = spans == Some(true);
+            batch.behind.on = spans.is_some();
             batch.refresh_front(&[&list], &[]);
             list.run_deferred(&mut batch, &[], 0, |_| false);
             batch.fill();
             batch.join_front(JOIN_LAST);
             batch.flush();
+            refreshes += batch.behind.counts()[7];
             // Checked before anything else waits for the kept threads.
             for (i, (_, start, data)) in copies.iter().enumerate() {
                 for w in 0..EACH / 8 {
@@ -22131,7 +22890,7 @@ mod refresh_tests {
         let beside = crate::titlewrite::DONE[3].load(Relaxed) - beside_before;
         println!("[async oracle] store beside {store_beside}: handed over {}, waited at: {}; title stores done beside the guards {beside}", n[0], whys.join(", "));
         assert!(caught.is_empty(), "{} wrong copies, first: {}", caught.len(), caught.iter().take(8).cloned().collect::<Vec<_>>().join("; "));
-        assert!(n[0] > 0, "nothing was handed to the kept threads");
+        assert!(n[0] > 0 || spans.is_some(), "nothing was handed to the kept threads");
         if store_beside {
             assert!(beside > 0, "no title store was done beside the guards: {:?}", crate::titlewrite::DONE);
         }
@@ -22142,6 +22901,7 @@ mod refresh_tests {
             kinds.iter().enumerate().map(|(i, name)| format!("{name} {} ({} B, {} nothing)", k[i * 4], k[i * 4 + 1], k[i * 4 + 2])).collect();
         println!("[async oracle] refreshes by kind: {}", split.join("; "));
         assert!(k[3 * 4] + k[4 * 4] + k[2 * 4] > 0, "no guarded refresh was counted: {k:?}");
+        refreshes
     }
 
     /// `VICTORY_REFRESH_ASYNC` native replay: the submitting thread's time
