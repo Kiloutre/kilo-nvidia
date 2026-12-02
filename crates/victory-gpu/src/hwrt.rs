@@ -1794,6 +1794,15 @@ unsafe impl Send for HwRtManager {}
 unsafe impl Sync for HwRtManager {}
 
 static STATS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+
+/// The lease pool's spare bytes at the last report line, for `crate::vramcensus`.
+static SPARE_NOW: AtomicU64 = AtomicU64::new(0);
+
+/// For `crate::vramcensus`: the bytes of acceleration structures alive, and of spare build
+/// pieces at the last report line (both on the card).
+pub(crate) fn census_bytes() -> [u64; 2] {
+    [STATS[14].load(Ordering::Relaxed), SPARE_NOW.load(Ordering::Relaxed)]
+}
 // 0: blas_builds, 1: blas_refits, 2: tlas_builds, 3: rehydrates, 4: copies,
 // 5: evictions, 6: tlas_hits, 7: tlas_misses, 8: decoded_quant24_vbs,
 // 9: decoded_meshlet_ibs, 10: blas_update_fallbacks, 11: blas_waves,
@@ -1891,6 +1900,7 @@ pub(crate) fn report_line(frames: f64) {
     );
     let z = |i: usize| SANITY[i].load(Ordering::Relaxed);
     let spare = mgr.leases.lock().unwrap_or_else(|e| e.into_inner()).free_bytes;
+    SPARE_NOW.store(spare, Ordering::Relaxed);
     tracing::info!(
         "hardware RT inputs: index buffers clamped on the card {}, vertex buffers sanitised {}, geometries \
          given inactive in their place {}, with indices past their vertex count {}; build memory pieces made {} \

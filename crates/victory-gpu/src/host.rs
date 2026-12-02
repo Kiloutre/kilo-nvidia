@@ -17364,6 +17364,7 @@ impl Meter {
             self.each.line();
             crate::procmem::line();
             crate::hwrt::report_line(frames);
+            crate::vramcensus::tick();
             let table_slot_drops = crate::draw::take_table_slot_drops();
             let table_slot_frames = std::mem::take(&mut self.table_slot_frames);
             let table_slot_drops_per_frame = table_slot_drops as f64 / table_slot_frames as f64;
@@ -17932,6 +17933,7 @@ impl Host {
                         p.composer = None;
                     }
                     (p.width, p.height, p.format) = (width, height, format);
+                    crate::vramcensus::swap_chain(width, height, format.0 as u32, BUFFERS);
                     tracing::info!(
                         width,
                         height,
@@ -18474,6 +18476,7 @@ impl Host {
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
+            crate::vramcensus::swap_chain(width, height, format.0 as u32, BUFFERS);
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,

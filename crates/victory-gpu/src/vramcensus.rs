@@ -1,0 +1,395 @@
+//! The card's memory by owner, from the layer's own records (`VICTORY_VRAM_CENSUS=1`, read once at
+//! launch; off by default).
+//!
+//! Nobody had put the card's memory in one place: the texture queue's room line says what the
+//! queue weighs, the sides line what the copies of title memory hold, the hardware ray-tracing
+//! lines what their structures hold, and DXGI how much the process uses. In the S14 landing smoke
+//! run (2026-12-02 05:55) the card stood at 12,855 of 14,419 MB; 3,741 MB were texture copies and
+//! 5,232 MB copies of title buffers and windows, and some 3.4 GB were not named by any line.
+//!
+//! With the switch, every ten seconds one line under its own target (`victory_gpu::vramcensus`,
+//! so `VICTORY_LOG` needs `,victory_gpu::vramcensus=info`) gives, in MB:
+//! - each owner ([`Owner`]), from the counters the layer keeps for its own lines (no new walk of
+//!   the card), and two it did not count before: the swap chain and the shader-visible view heaps;
+//! - their sum against DXGI's local `CurrentUsage` and `Budget`, and what is left unnamed (the
+//!   driver's own, DLSS and frame generation, which allocate through Streamline with no callback of
+//!   ours, pipelines, query heaps, the shared-zero buffers, and everything below one MB);
+//! - the 20 largest single allocations it knows: host textures of 2 MiB and more (noted as they
+//!   are made and let go, only with the switch), and the card sides of copies of title buffers,
+//!   windows and ray-tracing arenas (a walk over the copies in the card's memory, as
+//!   `shadow::carded_copies`, every ten seconds).
+//!
+//! Off, it costs one load of a `OnceLock` where a host texture is made or let go.
+#![cfg_attr(not(windows), allow(dead_code))]
+
+/// One MiB.
+pub(crate) const MIB: u64 = 1 << 20;
+
+/// Who holds the card's memory, as the layer counts it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Owner {
+    /// Host copies of textures the title fills (`resource::KINDS[1]`), whole or in texture blocks.
+    TexturesFilled,
+    /// Tiles given to textures made level by level (`tiles::given_total`).
+    TextureTiles,
+    /// Host textures the host writes: render targets, depth, unordered access, and the colour
+    /// twins of depth (`resource::HOST_TEXTURES[1]` less the above).
+    TexturesWritten,
+    /// Physical chunks of aliased transient targets (`alias_rt::allocated_bytes`).
+    AliasedTargets,
+    /// Free bytes in texture blocks, spare empty blocks included (`pool::texture_room`).
+    TextureBlocksFree,
+    /// Tile heaps' bytes not given to a texture (`tiles::STATS[3]` less the given ones).
+    TileHeapsFree,
+    /// Device-local card sides of title buffers' copies (`shadow::CARD_VRAM_BYTES`).
+    Buffers,
+    /// Device-local card sides of windows of title memory (`shadow::WINDOW_CARD_BYTES`).
+    Windows,
+    /// Windows in card memory the CPU maps (`shadow::WINDOW_MAPPED_BYTES`).
+    WindowsMapped,
+    /// Ray-tracing arenas on the card (`shadow::ARENA_CARD_BYTES`).
+    Arenas,
+    /// The hashes of copies whose shaders write them (`shadow::CARD_BYTES[1]`: bytes asked, each
+    /// buffer at least 64 KiB on the card).
+    HashTwins,
+    /// Hardware ray tracing: acceleration structures alive (`hwrt` `STATS[14]`).
+    RayStructures,
+    /// Hardware ray tracing: spare build scratch and input pieces kept (`hwrt` lease pool).
+    RaySpare,
+    /// Buffers of 64 KiB made ahead for card copies (`ahead`).
+    Ahead,
+    /// The swap chain's buffers (counted here when it is made or resized).
+    SwapChain,
+    /// Shader-visible view and sampler heaps (counted here as they are made; never let go).
+    ViewHeaps,
+}
+
+impl Owner {
+    pub(crate) const ALL: [Owner; 16] = [
+        Owner::TexturesFilled,
+        Owner::TextureTiles,
+        Owner::TexturesWritten,
+        Owner::AliasedTargets,
+        Owner::TextureBlocksFree,
+        Owner::TileHeapsFree,
+        Owner::Buffers,
+        Owner::Windows,
+        Owner::WindowsMapped,
+        Owner::Arenas,
+        Owner::HashTwins,
+        Owner::RayStructures,
+        Owner::RaySpare,
+        Owner::Ahead,
+        Owner::SwapChain,
+        Owner::ViewHeaps,
+    ];
+
+    /// The key the line gives it.
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Owner::TexturesFilled => "textures_filled",
+            Owner::TextureTiles => "texture_tiles",
+            Owner::TexturesWritten => "textures_written",
+            Owner::AliasedTargets => "aliased_targets",
+            Owner::TextureBlocksFree => "texture_blocks_free",
+            Owner::TileHeapsFree => "tile_heaps_free",
+            Owner::Buffers => "buffers",
+            Owner::Windows => "windows",
+            Owner::WindowsMapped => "windows_mapped",
+            Owner::Arenas => "rt_arenas",
+            Owner::HashTwins => "hash_twins",
+            Owner::RayStructures => "rt_structures",
+            Owner::RaySpare => "rt_spare",
+            Owner::Ahead => "ahead_64k",
+            Owner::SwapChain => "swap_chain",
+            Owner::ViewHeaps => "view_heaps",
+        }
+    }
+}
+
+/// One allocation for the largest list: what it is, and its bytes on the card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Big {
+    pub bytes: u64,
+    pub what: String,
+}
+
+/// The `n` largest of `all`, the largest first (ties: by `what`, so the line is stable).
+pub(crate) fn largest(mut all: Vec<Big>, n: usize) -> Vec<Big> {
+    all.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.what.cmp(&b.what)));
+    all.truncate(n);
+    all
+}
+
+/// What the owners add up to against the card's use: the sum, and the use less it (negative when
+/// the owners count more than DXGI says is in use, e.g. memory the system has not made resident).
+pub(crate) fn tally(parts: &[(Owner, u64)], used: u64) -> (u64, i64) {
+    let counted = parts.iter().map(|&(_, b)| b).fold(0u64, u64::saturating_add);
+    let rest = i128::from(used) - i128::from(counted);
+    (counted, rest.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64)
+}
+
+/// Bytes a texel of the DXGI formats a swap chain takes, in sixteenths of a byte: 8 bytes for
+/// R16G16B16A16 (9 to 14), 4 for any other (R8G8B8A8, B8G8R8A8, R10G10B10A2).
+fn swap_texel_sixteenths(format: u32) -> u64 {
+    if (9..=14).contains(&format) { 128 } else { 64 }
+}
+
+/// The swap chain's bytes: `buffers` buffers of `width` x `height` texels of `format`, each
+/// rounded up to 64 KiB as a committed texture is.
+pub(crate) fn swap_chain_bytes(width: u32, height: u32, format: u32, buffers: u32) -> u64 {
+    const PLACE: u64 = 64 << 10;
+    let one = (u64::from(width) * u64::from(height) * swap_texel_sixteenths(format)).div_ceil(16);
+    one.div_ceil(PLACE) * PLACE * u64::from(buffers)
+}
+
+/// MB, rounded to the nearest.
+fn mb(bytes: u64) -> u64 {
+    (bytes + MIB / 2) / MIB
+}
+
+/// The census line: `parts` by owner, against DXGI's local `budget` and `used` and the shared
+/// (non-local) use, and the largest allocations `top`.
+pub(crate) fn line(parts: &[(Owner, u64)], budget: u64, used: u64, shared_used: u64, top: &[Big]) -> String {
+    use std::fmt::Write;
+    let (counted, rest) = tally(parts, used);
+    let mut s = String::new();
+    let _ = write!(
+        s,
+        "VRAM census (MB): the card's own {} in use of a budget of {} (DXGI local, {:.1} %); counted by owner {}, not counted {}{} ({:.1} % of the use);",
+        mb(used),
+        mb(budget),
+        used as f64 * 100.0 / budget.max(1) as f64,
+        mb(counted),
+        if rest < 0 { "-" } else { "" },
+        mb(rest.unsigned_abs()),
+        rest as f64 * 100.0 / used.max(1) as f64,
+    );
+    for &(owner, bytes) in parts {
+        let _ = write!(s, " {}={}", owner.key(), mb(bytes));
+    }
+    let _ = write!(s, "; the PC's shared with the card {} in use; largest {}:", mb(shared_used), top.len());
+    for (i, big) in top.iter().enumerate() {
+        let _ = write!(s, "{} {:.1} {}", if i == 0 { "" } else { "," }, big.bytes as f64 / MIB as f64, big.what);
+    }
+    s
+}
+
+/// What a host texture is, for the largest list: its kind by the flags it was made with
+/// (`flags`: D3D12 resource flags), dimensions, levels and format.
+pub(crate) fn texture_what(flags: u32, width: u64, height: u32, depth: u16, levels: u16, format: u32) -> String {
+    // D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, _DEPTH_STENCIL, _UNORDERED_ACCESS.
+    let kind = if flags & 0x2 != 0 {
+        "depth texture"
+    } else if flags & 0x1 != 0 {
+        "target texture"
+    } else if flags & 0x4 != 0 {
+        "UAV texture"
+    } else {
+        "texture"
+    };
+    format!("{kind} {width}x{height}x{depth} {levels} levels format {format}")
+}
+
+/// The owners counted only here: the swap chain, the view heaps.
+static OWN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether the census is on (`VICTORY_VRAM_CENSUS=1`), read once.
+pub(crate) fn on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VRAM_CENSUS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The swap chain was made or resized: `buffers` of `width` x `height` in `format`.
+pub(crate) fn swap_chain(width: u32, height: u32, format: u32, buffers: u32) {
+    OWN[0].store(swap_chain_bytes(width, height, format, buffers), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A shader-visible descriptor heap of `bytes` was made.
+pub(crate) fn view_heap_made(bytes: u64) {
+    OWN[1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Host textures this large and larger are noted for the largest list.
+const NOTED_LEAST: u64 = 2 << 20;
+
+/// Host textures noted for the largest list, by their serial: bytes and what they are.
+#[cfg(windows)]
+static TEXTURES: std::sync::Mutex<std::collections::BTreeMap<u64, (u64, String)>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// A host texture of `bytes` was made (`resource::HostTexture`), numbered `serial`.
+#[cfg(windows)]
+pub(crate) fn texture_made(serial: u64, bytes: u64, texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) {
+    if bytes < NOTED_LEAST || !on() {
+        return;
+    }
+    // SAFETY: a live texture.
+    let d = unsafe { texture.GetDesc() };
+    let what = texture_what(d.Flags.0 as u32, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0 as u32);
+    TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).insert(serial, (bytes, what));
+}
+
+/// The host texture numbered `serial`, of `bytes`, was let go.
+#[cfg(windows)]
+pub(crate) fn texture_gone(serial: u64, bytes: u64) {
+    if bytes < NOTED_LEAST || !on() {
+        return;
+    }
+    TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).remove(&serial);
+}
+
+/// The owners' bytes now, from the layer's counters.
+#[cfg(windows)]
+fn parts() -> Vec<(Owner, u64)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let filled = crate::resource::KINDS[1].load(Relaxed);
+    let tiles = crate::tiles::given_total();
+    let [buffers, windows, mapped, arenas, twins] = crate::shadow::census_bytes();
+    let [structures, spare] = crate::hwrt::census_bytes();
+    Owner::ALL
+        .iter()
+        .map(|&owner| {
+            let bytes = match owner {
+                Owner::TexturesFilled => filled,
+                Owner::TextureTiles => tiles,
+                Owner::TexturesWritten => crate::resource::HOST_TEXTURES[1].load(Relaxed).saturating_sub(filled),
+                Owner::AliasedTargets => crate::alias_rt::allocated_bytes(),
+                Owner::TextureBlocksFree => crate::pool::texture_room(),
+                Owner::TileHeapsFree => crate::tiles::STATS[3].load(Relaxed).saturating_sub(tiles),
+                Owner::Buffers => buffers,
+                Owner::Windows => windows,
+                Owner::WindowsMapped => mapped,
+                Owner::Arenas => arenas,
+                Owner::HashTwins => twins,
+                Owner::RayStructures => structures,
+                Owner::RaySpare => spare,
+                Owner::Ahead => crate::ahead::card_kept_bytes(),
+                Owner::SwapChain => OWN[0].load(Relaxed),
+                Owner::ViewHeaps => OWN[1].load(Relaxed),
+            };
+            (owner, bytes)
+        })
+        .collect()
+}
+
+/// The census line, if it is on and ten seconds have passed since the last; called with the
+/// host's five-second lines.
+#[cfg(windows)]
+pub(crate) fn tick() {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    if !on() {
+        return;
+    }
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST.load(Relaxed);
+    if last != 0 && now.saturating_sub(last) < 9_500 {
+        return;
+    }
+    LAST.store(now.max(1), Relaxed);
+    let Some([budget, used, _, shared_used]) = crate::host::host().and_then(|h| h.video_memory()) else {
+        return;
+    };
+    let parts = parts();
+    let mut all: Vec<Big> =
+        TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).values().map(|(bytes, what)| Big { bytes: *bytes, what: what.clone() }).collect();
+    all.extend(crate::shadow::census_sides(NOTED_LEAST));
+    let swap = OWN[0].load(Relaxed);
+    if swap > 0 {
+        all.push(Big { bytes: swap, what: "swap chain (all buffers)".into() });
+    }
+    tracing::info!("{}", line(&parts, budget, used, shared_used, &largest(all, 20)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The S14 smoke run's last 5-s report (05:02:18): what its lines named.
+    fn smoke() -> Vec<(Owner, u64)> {
+        vec![
+            (Owner::TexturesFilled, 3_741 * MIB),
+            (Owner::TexturesWritten, 1_954 * MIB),
+            (Owner::TextureBlocksFree, 732 * MIB),
+            (Owner::Buffers, 1_088 * MIB),
+            (Owner::Windows, 4_064 * MIB),
+            (Owner::Arenas, 80 * MIB),
+            (Owner::SwapChain, swap_chain_bytes(2560, 1440, 28, 8)),
+        ]
+    }
+
+    #[test]
+    fn the_rest_is_the_use_less_the_owners() {
+        let parts = smoke();
+        let (counted, rest) = tally(&parts, 12_855 * MIB);
+        assert_eq!(counted, (3_741 + 1_954 + 732 + 1_088 + 4_064 + 80) * MIB + 8 * 14_745_600);
+        assert_eq!(rest, 12_855 * MIB as i64 - counted as i64);
+        // Owners over the use: a negative rest, not a wrap.
+        let (_, under) = tally(&[(Owner::Windows, 5 * MIB)], 3 * MIB);
+        assert_eq!(under, -2 * MIB as i64);
+        assert_eq!(tally(&[], 0), (0, 0));
+        // Saturating, never a panic.
+        assert_eq!(tally(&[(Owner::Buffers, u64::MAX), (Owner::Windows, 1)], 0).0, u64::MAX);
+    }
+
+    #[test]
+    fn the_swap_chain_is_its_buffers_at_their_texel_size() {
+        // 2560 x 1440 RGBA8: 14,745,600 bytes, a multiple of 64 KiB (225 of them); eight buffers.
+        assert_eq!(swap_chain_bytes(2560, 1440, 28, 8), 8 * 14_745_600);
+        // FP16 (composing): twice that.
+        assert_eq!(swap_chain_bytes(2560, 1440, 10, 8), 16 * 14_745_600);
+        // Rounded up to 64 KiB each.
+        assert_eq!(swap_chain_bytes(1, 1, 28, 3), 3 * 65_536);
+        assert_eq!(swap_chain_bytes(0, 0, 28, 8), 0);
+    }
+
+    #[test]
+    fn the_largest_come_first_and_ties_are_stable() {
+        let b = |mb: u64, what: &str| Big { bytes: mb * MIB, what: what.into() };
+        let all = vec![b(6, "window b"), b(64, "buffer"), b(6, "window a"), b(1, "small"), b(118, "swap chain")];
+        let top = largest(all, 3);
+        assert_eq!(top, vec![b(118, "swap chain"), b(64, "buffer"), b(6, "window a")]);
+        assert!(largest(Vec::new(), 20).is_empty());
+    }
+
+    #[test]
+    fn the_line_names_every_owner_and_the_rest() {
+        let parts = smoke();
+        let top = vec![Big { bytes: 6 * MIB, what: "window at 0x1d00000000 of 6.0 MB".into() }];
+        let s = line(&parts, 14_419 * MIB, 12_855 * MIB, 2_166 * MIB, &top);
+        assert!(s.starts_with("VRAM census (MB): the card's own 12855 in use of a budget of 14419 (DXGI local, 89.2 %)"), "{s}");
+        // 3,741 + 1,954 + 732 + 1,088 + 4,064 + 80 + 112.5 (swap chain) = 11,771.5 MB counted.
+        assert!(s.contains("counted by owner 11772, not counted 1084 (8.4 % of the use);"), "{s}");
+        assert!(s.contains(" textures_filled=3741 textures_written=1954 texture_blocks_free=732 buffers=1088 windows=4064 rt_arenas=80 swap_chain=113;"), "{s}");
+        assert!(s.ends_with("the PC's shared with the card 2166 in use; largest 1: 6.0 window at 0x1d00000000 of 6.0 MB"), "{s}");
+        // Counted over the use: the rest says so with its sign.
+        let over = line(&[(Owner::Windows, 10 * MIB)], 20 * MIB, 4 * MIB, 0, &[]);
+        assert!(over.contains("counted by owner 10, not counted -6 (-150.0 % of the use);"), "{over}");
+        assert!(over.ends_with("largest 0:"), "{over}");
+    }
+
+    #[test]
+    fn every_owner_has_its_own_key() {
+        let mut keys: Vec<_> = Owner::ALL.iter().map(|o| o.key()).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), Owner::ALL.len());
+    }
+
+    #[test]
+    fn a_texture_says_what_it_is() {
+        assert_eq!(texture_what(0x1, 1706, 960, 1, 1, 10), "target texture 1706x960x1 1 levels format 10");
+        assert_eq!(texture_what(0x2 | 0x4, 2560, 1440, 1, 1, 40), "depth texture 2560x1440x1 1 levels format 40");
+        assert_eq!(texture_what(0x4, 512, 512, 6, 10, 2), "UAV texture 512x512x6 10 levels format 2");
+        assert_eq!(texture_what(0, 4096, 4096, 1, 13, 98), "texture 4096x4096x1 13 levels format 98");
+    }
+
+    #[test]
+    fn off_unless_asked() {
+        // The switch is read once from the process; in the test process it is unset.
+        if std::env::var_os("VICTORY_VRAM_CENSUS").is_none() {
+            assert!(!on());
+        }
+    }
+}

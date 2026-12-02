@@ -98,6 +98,11 @@ pub(crate) fn shared() -> Option<(ID3D12Resource, *mut u8)> {
     Some((made.0, made.1 as *mut u8))
 }
 
+/// For `crate::vramcensus`: the bytes of the buffers in the card's memory in store now.
+pub(crate) fn card_kept_bytes() -> u64 {
+    CARD.lock().unwrap_or_else(|e| e.into_inner()).len() as u64 * SIZE
+}
+
 /// A buffer of [`SIZE`] in the card's memory, if one is in store. Asking says that the
 /// title's buffers get such a side, so they are made ahead from now on.
 pub(crate) fn card() -> Option<ID3D12Resource> {

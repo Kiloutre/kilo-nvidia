@@ -42,6 +42,8 @@ mod mirror;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 mod cardadmit;
+/// The card's memory by owner (`VICTORY_VRAM_CENSUS=1`).
+mod vramcensus;
 #[cfg(windows)]
 mod cardmeter;
 #[cfg(windows)]

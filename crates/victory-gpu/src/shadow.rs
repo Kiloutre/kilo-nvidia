@@ -2918,6 +2918,48 @@ pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
     CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect()
 }
 
+/// For `crate::vramcensus`: the card's bytes of title buffers' device-local sides, of windows'
+/// device-local sides, of windows in card memory the CPU maps, of ray-tracing arenas on the card,
+/// and of the hashes of copies shaders write (bytes asked).
+pub(crate) fn census_bytes() -> [u64; 5] {
+    [
+        CARD_VRAM_BYTES.load(Ordering::Relaxed),
+        WINDOW_CARD_BYTES.load(Ordering::Relaxed),
+        WINDOW_MAPPED_BYTES.load(Ordering::Relaxed),
+        ARENA_CARD_BYTES.load(Ordering::Relaxed),
+        CARD_BYTES[1].load(Ordering::Relaxed),
+    ]
+}
+
+/// For `crate::vramcensus`'s largest list: the copies in the card's memory whose card side is
+/// device-local and `least` bytes or more, each as what it is and its card bytes. The sides are
+/// told apart as `Drop for Shadow` counts them off.
+pub(crate) fn census_sides(least: u64) -> Vec<crate::vramcensus::Big> {
+    let mut out = Vec::new();
+    for shadow in carded_copies() {
+        let Some(card) = &shadow.card else {
+            continue;
+        };
+        if card.size < least || shadow.sparse.as_ref().is_some_and(|s| s.kind() != crate::sparse::Kind::CardAll) {
+            continue;
+        }
+        let kind = if card.arena == Arena::OnCard {
+            "ray-tracing arena"
+        } else if card.arena == Arena::Spilled || shadow.fallback.0 != 0 {
+            continue;
+        } else if shadow.window {
+            "window"
+        } else {
+            "title buffer"
+        };
+        out.push(crate::vramcensus::Big {
+            bytes: card.size,
+            what: format!("{kind} at {:#x} of {:.1} MB of title memory", shadow.start, shadow.len as f64 / (1u64 << 20) as f64),
+        });
+    }
+    out
+}
+
 /// Ranges in order, those that overlap or touch as one.
 fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     if ranges.len() < 2 {
