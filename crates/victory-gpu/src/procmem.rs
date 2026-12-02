@@ -24,7 +24,8 @@
 //! there; the process heaps' retained free blocks can be asked for with
 //! `VICTORY_PROCESS_HEAPS=1` (it walks the process heaps, which takes their
 //! locks: off by default). The walk runs on a thread of its own, so a slow
-//! one holds up no frame; `VICTORY_PROCESS_MEMORY=0` leaves the line out.
+//! one holds up no frame; the line is off by default (its walk of the
+//! address space costs frame time) and `VICTORY_PROCESS_MEMORY=1` turns it on.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
@@ -323,10 +324,10 @@ fn heaps() -> (u64, u64, usize) {
     }
 }
 
-/// Whether the line is made (`VICTORY_PROCESS_MEMORY=0`: not).
+/// Whether the line is made (only with `VICTORY_PROCESS_MEMORY=1`; off by default).
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    crate::live_once!("VICTORY_PROCESS_MEMORY", ON, |live| crate::live::var_os(&live, "VICTORY_PROCESS_MEMORY").is_none_or(|v| v != "0"))
+    crate::live_once!("VICTORY_PROCESS_MEMORY", ON, |live| crate::live::var_os(&live, "VICTORY_PROCESS_MEMORY").is_some_and(|v| v == "1"))
 }
 
 /// `VICTORY_PROCESS_MEMORY_ONE_THREAD=1`: every walk on one thread kept for
@@ -727,8 +728,11 @@ mod tests {
 
     #[test]
     fn with_one_thread_every_walk_runs_on_the_same_thread() {
-        // SAFETY: no other test reads or writes this variable.
-        unsafe { std::env::set_var("VICTORY_PROCESS_MEMORY_ONE_THREAD", "1") };
+        // SAFETY: no other test reads or writes these variables.
+        unsafe {
+            std::env::set_var("VICTORY_PROCESS_MEMORY", "1");
+            std::env::set_var("VICTORY_PROCESS_MEMORY_ONE_THREAD", "1");
+        };
         let mut walkers = Vec::new();
         for _ in 0..3 {
             let done = WALKS[0].load(Relaxed);
