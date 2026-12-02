@@ -514,6 +514,9 @@ fn compare_rounds_ahead(
             read
         });
         settle(host);
+        if let Some(mutant) = *LAND_CHECK.lock().unwrap() {
+            land_check(&plan, set, &writes, mutant);
+        }
         host.card_done(plan);
         out.push(read);
         // What the title wrote is the next round's to send.
@@ -1104,4 +1107,81 @@ fn shared_piece_flags_probe() {
     }
     eprintln!("{runs} runs: flags as written differ in {raw_runs}, as landed (and card sides, hashes) in {landed_runs}");
     assert_eq!(landed_runs, 0, "the flags as landed, the card sides or the hashes differ");
+}
+
+/// With `Some(mutant)`, each round of [`compare_rounds_ahead`] checks what `Host::card_back`
+/// would fetch of its plan ([`land_check`], under `MUTANT` = `mutant`).
+static LAND_CHECK: std::sync::Mutex<Option<u8>> = std::sync::Mutex::new(None);
+/// Rounds checked by [`land_check`], those where it made a compare of a piece shared by two
+/// ranges say unchanged, and those where a byte the shaders wrote was left unfetched.
+static LANDED: std::sync::Mutex<(usize, usize, usize)> = std::sync::Mutex::new((0, 0, 0));
+
+/// What `Host::card_back` fetches of `plan` ([`card_back_pieces`]) holds every byte the
+/// round's shaders wrote (`writes`: all inside declared ranges, all changing their pieces).
+fn land_check(plan: &CardPlan, set: &Set, writes: &[(usize, usize, Vec<u8>)], mutant: u8) {
+    let shared = CARD_SHARED.get().expect("the compare is made");
+    // SAFETY: the results' mapping; the compare has run.
+    let differs = unsafe { std::slice::from_raw_parts(shared.differs.1 as *const u32, (shared.differs.2 / 4) as usize) };
+    // The race's outcome, made certain: of a piece compared twice and found differing both times,
+    // the later compare says unchanged, as when the card runs it after the first one's store.
+    let mut slots: Vec<((usize, u32), u32)> = Vec::new();
+    for r in plan.ranges.iter().filter(|r| r.compared) {
+        for p in 0..r.span.pieces {
+            slots.push(((Arc::as_ptr(&r.shadow) as usize, r.span.first + p), r.at + p));
+        }
+    }
+    let mut raced = false;
+    for (k, &(key, slot)) in slots.iter().enumerate() {
+        let d = differs[slot as usize];
+        if slots[..k].iter().any(|(earlier, _)| *earlier == key) && d != UNWRITTEN && d & 1 == 1 {
+            // SAFETY: the plan's slot of the results' mapping; nothing of ours is on the card.
+            unsafe { (shared.differs.1 as *mut u32).add(slot as usize).write_volatile(d & !1) };
+            raced = true;
+        }
+    }
+    MUTANT.store(mutant, Ordering::Relaxed);
+    let (pieces, _) = card_back_pieces(plan, differs, &mut std::collections::HashSet::new());
+    MUTANT.store(0, Ordering::Relaxed);
+    let unchanged_twice = raced;
+    let holds = |copy: usize, at: usize| {
+        pieces.iter().any(|&(i, lo, hi, _)| Arc::ptr_eq(&plan.ranges[i].shadow, &set.shadows[copy]) && lo <= at && at < hi)
+    };
+    let missed = writes.iter().any(|(copy, at, bytes)| (*at..at + bytes.len()).any(|b| !holds(*copy, b)));
+    let mut t = LANDED.lock().unwrap();
+    t.0 += 1;
+    t.1 += usize::from(unchanged_twice);
+    t.2 += usize::from(missed);
+}
+
+/// `Host::card_back` with pieces shared by two declared ranges (apart, in one piece) of
+/// submissions sent ahead (the compare oracle's rounds, level 0), the race's outcome made certain
+/// ([`land_check`]: the later compare says unchanged, as it does when the card runs it after the
+/// first one stored its hash; on the card that is rare, see [`shared_piece_flags_probe`]): every
+/// byte the shaders wrote is fetched. Mutant 6 (each range's own flag, as before) leaves bytes
+/// out.
+#[test]
+#[ignore = "requires a D3D12 adapter; run alone (--test-threads=1)"]
+fn pieces_in_two_declared_ranges_are_landed_for_both_and_mutant_6_is_caught() {
+    let host = host_ready();
+    const ROUNDS: usize = 16;
+    const SEED: u64 = 0x5eed_0c01;
+    let reps: usize = std::env::var("VICTORY_PROBE_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
+    let mut tally = Vec::new();
+    for mutant in [0u8, 6] {
+        *LANDED.lock().unwrap() = (0, 0, 0);
+        *LAND_CHECK.lock().unwrap() = Some(mutant);
+        for _ in 0..reps {
+            compare_rounds(host, &make_set(host, &SIZES), &SIZES, SEED, ROUNDS, 0, 5);
+        }
+        *LAND_CHECK.lock().unwrap() = None;
+        let t = *LANDED.lock().unwrap();
+        eprintln!(
+            "mutant {mutant}: {} rounds, the later compare of a shared piece made to say unchanged in {}, a written byte left              unfetched in {}",
+            t.0, t.1, t.2
+        );
+        tally.push(t);
+    }
+    assert_eq!(tally[0].2, 0, "a byte the shaders wrote was left unfetched");
+    assert!(tally[1].1 > 0, "no round compares a piece twice (no teeth)");
+    assert!(tally[1].2 > 0, "mutant 6 (each range's own flag) was not caught");
 }

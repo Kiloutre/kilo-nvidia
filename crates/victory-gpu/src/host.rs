@@ -5355,6 +5355,68 @@ fn collect_flagged_range(
     }
 }
 
+/// The pieces [`Host::card_back`] fetches of `plan` (range, offsets in its copy, where in the
+/// fetch) and their bytes. A piece is fetched for every range that holds it when any of its
+/// compares found it differing, as the relay's landing does: two declared ranges of a copy, apart,
+/// in one piece are compared twice in one pass, and flown ones (mode 2) store the hash they find,
+/// so the compare that runs second may find the piece unchanged. `seen` as `card_back` keeps it.
+fn card_back_pieces(
+    plan: &CardPlan,
+    differs: &[u32],
+    seen: &mut std::collections::HashSet<(usize, usize, usize)>,
+) -> (Vec<(usize, usize, usize, u64)>, u64) {
+    let mut pieces: Vec<(usize, usize, usize, u64)> = Vec::new();
+    let mut total = 0u64;
+    // (Mutant 6: each range's own flag, as before `card_back` took them per piece.)
+    #[cfg(test)]
+    if card_async::MUTANT.load(Ordering::Relaxed) == 6 {
+        for (i, r) in plan.ranges.iter().enumerate().filter(|(_, r)| !r.picked) {
+            for p in 0..r.span.pieces {
+                if r.compared && !torn::flagged(differs[(r.at + p) as usize]) {
+                    continue;
+                }
+                let (lo, hi) = r.shadow.card_piece(&r.span, p);
+                if lo < hi && seen.insert((std::sync::Arc::as_ptr(&r.shadow) as usize, lo, hi)) {
+                    pieces.push((i, lo, hi, total));
+                    total += (hi - lo) as u64;
+                }
+            }
+        }
+        return (pieces, total);
+    }
+    let mut flagged: Vec<(usize, u32)> = Vec::new();
+    for r in plan.ranges.iter().filter(|r| !r.picked) {
+        collect_flagged_range(
+            &mut flagged,
+            FlaggedSpan {
+                copy: std::sync::Arc::as_ptr(&r.shadow) as usize,
+                id: r.shadow.id(),
+                first: r.span.first,
+                pieces: r.span.pieces,
+                at: r.at,
+                compared: r.compared,
+            },
+            differs,
+            None,
+        );
+    }
+    flagged.sort_unstable();
+    flagged.dedup();
+    for (i, r) in plan.ranges.iter().enumerate().filter(|(_, r)| !r.picked) {
+        let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
+        for &(_, piece) in flagged_in_range(&flagged, copy, r.span.first, r.span.pieces) {
+            let p = piece - r.span.first;
+            let (lo, hi) = r.shadow.card_piece(&r.span, p);
+            if lo < hi && seen.insert((copy, lo, hi)) {
+                pieces.push((i, lo, hi, total));
+                total += (hi - lo) as u64;
+            }
+        }
+        crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
+    }
+    (pieces, total)
+}
+
 fn flagged_in_range(fetched: &[(usize, u32)], copy: usize, first: u32, pieces: u32) -> &[(usize, u32)] {
     if fetched.is_empty() || pieces == 0 {
         return &[];
@@ -10032,45 +10094,10 @@ impl Host {
         let differs = unsafe { std::slice::from_raw_parts(shared.differs.1 as *const u32, (shared.differs.2 / 4) as usize) };
         // The pieces to fetch: the range, the offsets in its copy, and
         // where the bytes come down.
-        let mut pieces: Vec<(usize, usize, usize, u64)> = Vec::new();
-        let mut total = 0u64;
         plan.picked_found(differs);
         plan.lazy_found(differs);
         plan.check_gpu_ro(differs);
-        // A piece is fetched for every range that holds it when any of its compares found it
-        // differing, as the relay's landing does: two declared ranges of a copy, apart, in one
-        // piece are compared twice in one pass, and flown ones (mode 2) store the hash they
-        // find, so the compare that runs second may find the piece unchanged.
-        let mut flagged: Vec<(usize, u32)> = Vec::new();
-        for r in plan.ranges.iter().filter(|r| !r.picked) {
-            collect_flagged_range(
-                &mut flagged,
-                FlaggedSpan {
-                    copy: std::sync::Arc::as_ptr(&r.shadow) as usize,
-                    id: r.shadow.id(),
-                    first: r.span.first,
-                    pieces: r.span.pieces,
-                    at: r.at,
-                    compared: r.compared,
-                },
-                differs,
-                None,
-            );
-        }
-        flagged.sort_unstable();
-        flagged.dedup();
-        for (i, r) in plan.ranges.iter().enumerate().filter(|(_, r)| !r.picked) {
-            let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
-            for &(_, piece) in flagged_in_range(&flagged, copy, r.span.first, r.span.pieces) {
-                let p = piece - r.span.first;
-                let (lo, hi) = r.shadow.card_piece(&r.span, p);
-                if lo < hi && seen.insert((std::sync::Arc::as_ptr(&r.shadow) as usize, lo, hi)) {
-                    pieces.push((i, lo, hi, total));
-                    total += (hi - lo) as u64;
-                }
-            }
-            crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
-        }
+        let (pieces, total) = card_back_pieces(plan, differs, seen);
         let mut written = vec![0usize; plan.ranges.len()];
         // Serialized by CARD_WORK and the submission lock; the previous copy
         // fence and CPU merge were waited for before returning.
