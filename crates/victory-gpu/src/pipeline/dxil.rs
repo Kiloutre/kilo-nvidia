@@ -1,5 +1,5 @@
 //! The host DXIL of a translated shader, in a slot that can be emptied once a host pipeline
-//! has been made from it (`VICTORY_DROP_DXIL=1`).
+//! has been made from it (`VICTORY_DROP_DXIL`, on unless `=0`).
 //!
 //! The driver copies what it needs while `Create*PipelineState` runs, and the translation's
 //! bindings are kept apart from its code, so after a pipeline is made the bytes are read again
@@ -136,15 +136,16 @@ impl Code {
     }
 }
 
-/// `VICTORY_DROP_DXIL=1` (off by default), read once at launch: it changes who owns the
-/// translations' memory.
+/// `VICTORY_DROP_DXIL`, on unless `=0` since landing5 (allocator commit 2489 to 2564 MiB in runs
+/// s26 and s28 to s30 of 20261202 against 2803 to 2809 without, some -240), read once at launch:
+/// it changes who owns the translations' memory. `=0`: every translation's host code is kept.
 #[cfg(windows)]
 pub(crate) fn drops() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_DROP_DXIL").is_some_and(|v| v == "1");
+        let on = std::env::var_os("VICTORY_DROP_DXIL").is_none_or(|v| v != "0");
         if on {
-            tracing::info!("VICTORY_DROP_DXIL=1: shaders' host code is let go once a pipeline is made from it");
+            tracing::info!("VICTORY_DROP_DXIL: shaders' host code is let go once a pipeline is made from it (=0: kept)");
         }
         on
     })

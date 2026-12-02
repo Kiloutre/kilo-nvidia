@@ -1651,6 +1651,8 @@ const INTEGRATION_CANDIDATES: &[(&str, &str)] = &[
     // landing4 (live): a slot keeps showing any texture of the same dimension until the new one's
     // upload has run; `=1` and `=checked` roll back to the earlier behaviours
     ("VICTORY_KEEP_SHOWN", "2"),
+    // landing5 (launch-time): shaders' host code let go once a pipeline is made from it
+    ("VICTORY_DROP_DXIL", "1"),
 ];
 
 /// [`INTEGRATION_CANDIDATES`] as `NAME=value` (`NAME=[default]` when unset), from `value` (an
@@ -2044,6 +2046,7 @@ mod tests {
         assert!(line.contains("VICTORY_VRAM_CENSUS=[0]"), "{line}");
         assert!(line.contains("VICTORY_RAYMISS_DARK=[1]"), "{line}");
         assert!(line.contains("VICTORY_KEEP_SHOWN=[2]"), "{line}");
+        assert!(line.contains("VICTORY_DROP_DXIL=[1]"), "{line}");
         // The s20 winners: on by default (the windows' yield follows sparse card windows to 0).
         assert!(line.contains("VICTORY_NOTE_BLOCKS=[1]"), "{line}");
         assert!(line.contains("VICTORY_TEXTURE_BACKOFF=[1]"), "{line}");

@@ -88,7 +88,7 @@ static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None)
 
 /// For the memory lines: containers kept and their bytes, translations
 /// kept and the bytes of their host code. None of them is ever let go, but
-/// host code with `VICTORY_DROP_DXIL=1` ([`dxil`]).
+/// host code, unless `VICTORY_DROP_DXIL=0` ([`dxil`]).
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// What `VICTORY_DROP_DXIL` did to the host code in [`KEPT`].
@@ -231,8 +231,8 @@ impl Shader {
             .as_ref()
     }
 
-    /// The translation's DXIL: held until a pipeline is made from it, with
-    /// `VICTORY_DROP_DXIL=1`, then read back from the shader cache.
+    /// The translation's DXIL: held until a pipeline is made from it, then
+    /// read back from the shader cache (`VICTORY_DROP_DXIL=0`: held for good).
     pub(crate) fn dxil(&self) -> Option<dxil::Bytes> {
         let code = &self.translated()?.code;
         code.bytes(|hash| crate::shader_cache::reread(&self.container, self.masked, hash))
@@ -242,8 +242,8 @@ impl Shader {
             .ok()
     }
 
-    /// A host pipeline has been made from it: its DXIL goes, with
-    /// `VICTORY_DROP_DXIL=1` and a shader cache to read it back from.
+    /// A host pipeline has been made from it: its DXIL goes, unless
+    /// `VICTORY_DROP_DXIL=0` or there is no shader cache to read it back from.
     fn made(&self) {
         if dxil::drops() && crate::shader_cache::is_open()
             && let Some(t) = self.translated()
