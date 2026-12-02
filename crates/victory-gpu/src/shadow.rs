@@ -2935,10 +2935,14 @@ pub(crate) fn census_bytes() -> [u64; 5] {
 /// device-local and `least` bytes or more, each as what it is and its card bytes. The sides are
 /// told apart as `Drop for Shadow` counts them off. With them, what the windows' card sides of
 /// every size hold that nothing reads ([`crate::vramcensus::WindowWaste`]; [`trim`]'s figures, as
-/// the diagnostics memory line gives them for all windows).
-pub(crate) fn census_sides(least: u64) -> (Vec<crate::vramcensus::Big>, crate::vramcensus::WindowWaste) {
+/// the diagnostics memory line gives them for all windows), and the title buffers' card sides
+/// against the title bytes they hold ([`crate::vramcensus::BufferSlack`]).
+pub(crate) fn census_sides(
+    least: u64,
+) -> (Vec<crate::vramcensus::Big>, crate::vramcensus::WindowWaste, crate::vramcensus::BufferSlack) {
     let mut out = Vec::new();
     let mut waste = crate::vramcensus::WindowWaste::default();
+    let mut buffers = crate::vramcensus::BufferSlack::default();
     let mut asked = Vec::new();
     for shadow in carded_copies() {
         let Some(card) = &shadow.card else {
@@ -2969,6 +2973,8 @@ pub(crate) fn census_sides(least: u64) -> (Vec<crate::vramcensus::Big>, crate::v
                 [shadow.asked[0].load(Ordering::Relaxed), shadow.asked[1].load(Ordering::Relaxed)],
                 shadow.unsized_asks.load(Ordering::Relaxed) > 0,
             ));
+        } else if !shadow.window && card.arena == Arena::No {
+            buffers.add(card.size, shadow.len);
         }
         if card.size < least {
             continue;
@@ -2979,7 +2985,7 @@ pub(crate) fn census_sides(least: u64) -> (Vec<crate::vramcensus::Big>, crate::v
         });
     }
     [waste.below_ask, waste.below_unsized, waste.above_ask] = trim(asked.into_iter());
-    (out, waste)
+    (out, waste, buffers)
 }
 
 /// Ranges in order, those that overlap or touch as one.

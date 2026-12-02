@@ -25,7 +25,9 @@
 //! and once a minute, the host copies of title textures whose title memory another copy's
 //! overlaps (aliased targets, views of one memory with another description), from a walk of the
 //! texture table on a thread of its own (`resource::census_copies`: about a millisecond per 20,000
-//! textures under the table's lock), a third line.
+//! textures under the table's lock), a third line. A fourth, every ten seconds from the same walk
+//! as the second, puts the title buffers' card sides against the title bytes they hold: each is
+//! rounded up to 64 KiB, so thousands of buffers of a few KiB take 64 KiB of the card each.
 //!
 //! Off, it costs one load of a `OnceLock` where a host texture is made or let go.
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -230,6 +232,53 @@ pub(crate) struct WindowWaste {
     /// Bytes past the 1 MiB line above the highest address asked for, in windows only asked for
     /// with a length: what `VICTORY_WINDOW_KB=1024` would not make.
     pub above_ask: u64,
+}
+
+/// Title buffers' card sides against the title bytes they hold, from the same walk as the largest
+/// list (`shadow::census_sides`). A card side is the title buffer rounded up to 64 KiB, the least a
+/// D3D12 buffer of its own takes: in the S14 smoke run 3,234 buffers under 64 KiB (1,415 of
+/// 4 KiB, 1,400 of 1,040 bytes) held 10.2 MiB of title memory in 202 MiB of card sides.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BufferSlack {
+    /// Title buffers with a card side in the card's own memory, those sides' bytes, and the title
+    /// bytes they hold.
+    pub buffers: u64,
+    pub bytes: u64,
+    pub data: u64,
+    /// Of them, those under 64 KiB of title memory, the same three.
+    pub small: u64,
+    pub small_bytes: u64,
+    pub small_data: u64,
+}
+
+impl BufferSlack {
+    /// One title buffer of `len` title bytes whose card side is `side` bytes.
+    pub(crate) fn add(&mut self, side: u64, len: u64) {
+        let data = len.min(side);
+        self.buffers += 1;
+        self.bytes += side;
+        self.data += data;
+        if len < 64 << 10 {
+            self.small += 1;
+            self.small_bytes += side;
+            self.small_data += data;
+        }
+    }
+}
+
+/// The title buffers' line: their card sides, what those hold, and the rounding to 64 KiB.
+pub(crate) fn buffer_line(b: &BufferSlack) -> String {
+    format!(
+        "VRAM census, title buffers (MB): {} on the card in {} MB holding {} MB of title memory ({} MB of rounding to 64 KiB); \
+         of them {} under 64 KiB in {} MB holding {} MB",
+        b.buffers,
+        mb(b.bytes),
+        mb(b.data),
+        mb(b.bytes - b.data),
+        b.small,
+        mb(b.small_bytes),
+        mb(b.small_data),
+    )
 }
 
 /// Host copies of title textures whose title memory another copy's overlaps: for each run of
@@ -461,7 +510,7 @@ pub(crate) fn tick() {
     let parts = parts();
     let mut all: Vec<Big> =
         TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).values().map(|(bytes, what)| Big { bytes: *bytes, what: what.clone() }).collect();
-    let (sides, windows) = crate::shadow::census_sides(NOTED_LEAST);
+    let (sides, windows, buffers) = crate::shadow::census_sides(NOTED_LEAST);
     all.extend(sides);
     let swap = OWN[0].load(Relaxed);
     if swap > 0 {
@@ -469,6 +518,7 @@ pub(crate) fn tick() {
     }
     tracing::info!("{}", line(&parts, budget, used, shared_used, &largest(all, 20)));
     tracing::info!("{}", waste_line(&windows));
+    tracing::info!("{}", buffer_line(&buffers));
     // Host texture copies over shared title memory: a walk of every title texture, so once a
     // minute (every sixth line), on a thread of its own.
     static LINES: AtomicU64 = AtomicU64::new(0);
@@ -615,6 +665,36 @@ mod tests {
             shared_line(&m, 41_826, 7),
             "VRAM census, shared title memory (MB): of 41826 host texture copies, 3 lie over title memory a larger copy's overlaps \
              (2 runs): 2 MB of textures the title fills, 24 MB of textures the host writes (walk 7 ms)"
+        );
+    }
+
+    #[test]
+    fn title_buffers_count_their_rounding_to_64_kib() {
+        let mut b = BufferSlack::default();
+        // The smoke run's two common sizes and one large buffer.
+        b.add(64 << 10, 4096);
+        b.add(64 << 10, 1040);
+        b.add(192 << 10, 130 << 10);
+        assert_eq!(
+            b,
+            BufferSlack {
+                buffers: 3,
+                bytes: 320 << 10,
+                data: 4096 + 1040 + (130 << 10),
+                small: 2,
+                small_bytes: 128 << 10,
+                small_data: 4096 + 1040,
+            }
+        );
+        // 1,415 of 4 KiB and 1,400 of 1,040 bytes: 176 MiB of sides for 7 MiB (MB here are MiB).
+        let mut smoke = BufferSlack::default();
+        (0..1_415).for_each(|_| smoke.add(64 << 10, 4096));
+        (0..1_400).for_each(|_| smoke.add(64 << 10, 1040));
+        smoke.add(1 << 30, 1 << 30);
+        assert_eq!(
+            buffer_line(&smoke),
+            "VRAM census, title buffers (MB): 2816 on the card in 1200 MB holding 1031 MB of title memory (169 MB of rounding to 64 KiB); \
+             of them 2815 under 64 KiB in 176 MB holding 7 MB"
         );
     }
 
