@@ -1683,7 +1683,7 @@ fn writes_with<T>(
             }
             #[cfg(feature = "diagnostics")]
             let guarding = std::time::Instant::now();
-            let written = guard_parts(first * PAGE, last * PAGE);
+            let written = guard_block_parts(first * PAGE, last * PAGE);
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -3497,10 +3497,10 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
         .all(|b| !g.clean.contains(b) && !g.absent.contains(b) && !g.protected.contains(b))
 }
 
-/// [`guard_parts`]'s blocks alone.
+/// [`guard_block_parts`]'s blocks alone.
 #[cfg(test)]
 fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
-    guard_parts(start, end).map(|blocks| blocks.into_iter().map(|(block, _)| block).collect())
+    guard_block_parts(start, end).map(|blocks| blocks.into_iter().map(|(block, _)| block).collect())
 }
 
 /// For view memory: the pages of `[start, end)`'s blocks written since
@@ -3508,7 +3508,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
 /// them, each with its 4 KiB parts written ([`WHOLE`] but for a block only
 /// put into beside its guard, [`beside_parts`]). `None` if the memory is not
 /// a view.
-fn guard_parts(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
+fn guard_block_parts(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
     // (Blocks written through our view by the heap hooks are told first.)
     crate::heap_hooks::tell_watch();
     // A range whose first block the guards hold already (read-only by our
