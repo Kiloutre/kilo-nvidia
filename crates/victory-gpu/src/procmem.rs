@@ -157,12 +157,17 @@ pub(crate) fn tally(regions: impl IntoIterator<Item = Region>, in_title: impl Fn
 const ARENA: std::ops::RangeInclusive<u64> = (1 << 30)..=((1 << 30) + (64 << 20));
 
 /// Private reservations at host addresses of an arena's size ([`ARENA`]): how many, and what of
-/// them is committed. This is the shape of mimalloc's arenas, our Rust heap; nothing else of
-/// ours or the driver's was seen to reserve exactly that.
+/// them is committed. This is the shape of mimalloc's arenas: ours, and not only ours. The card
+/// driver links mimalloc too: in the core dump of 2026-11-29 (PID 37728) all four such
+/// reservations were the driver's (`nvwgf2umx.dll` three, 2,567 MB committed; `nvgpucomp64.dll`
+/// one, 561 MB), by the module their arena header points into; in run D2 (2026-12-01) about
+/// 2.4 GB of the 6.3 GB were not our mimalloc's. `found` keeps each one's base and commit for
+/// [`arena_owner`].
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Arenas {
     pub(crate) count: u64,
     pub(crate) committed: u64,
+    pub(crate) found: Vec<(usize, u64)>,
 }
 
 /// What the walk sees of one region: its reservation (allocation base), bytes, whether committed,
@@ -207,6 +212,7 @@ impl ArenaTally {
         {
             self.out.count += 1;
             self.out.committed += held;
+            self.out.found.push((base, held));
         }
     }
 
@@ -446,6 +452,10 @@ fn log() {
         )
     });
     let wc_left = wc_left_text(crate::shadow::wc_left_copies());
+    let owners: Vec<(Option<(bool, String)>, u64)> =
+        arenas.found.iter().map(|&(base, held)| (arena_owner(base), held)).collect();
+    let arena_owners =
+        arena_owners_text(&owners, crate::mipurge::stats().map(|m| (m.committed, m.reserved)));
     let rust_heap = rust_heap_text(
         &arenas,
         crate::resource::title_memory_from_ours(),
@@ -466,10 +476,10 @@ fn log() {
     let direct = match crate::heapdirect::on() {
         None => String::new(),
         Some(min) => {
-            let [blocks, bytes, made] = crate::heapdirect::live();
+            let [blocks, bytes, made, refused] = crate::heapdirect::live();
             format!(
                 "; our heap's blocks of {} MiB and more straight from the system (VICTORY_HEAP_DIRECT_MB): {blocks} \
-                 alive, {} MB, {made} made since the start",
+                 alive, {} MB, {made} made since the start, {refused} releases refused",
                 min >> 20,
                 mb(bytes)
             )
@@ -491,7 +501,7 @@ fn log() {
          mirrors, {} MB sides the card reads in system memory, of them {} MB second sides beside a mirror, {} MB \
          ray-tracing sides spilled], XMem heap blocks {} ({} MB); the pipeline library file {} MB, last save {} MB, {} MB let go from memory | in the \
          PC's memory shared with the card: staging of textures {} MB, upload buffers held by lists {} ({} MB) | named \
-         {} MB, unnamed {} MB of the private bytes; largest at host addresses: {}{heaps}{zero_skip}{wc_left}{rust_heap}{title_pages}{direct}",
+         {} MB, unnamed {} MB of the private bytes; largest at host addresses: {}{heaps}{zero_skip}{wc_left}{rust_heap}{arena_owners}{title_pages}{direct}",
         mb(private),
         mb(working),
         mb(seen),
@@ -548,6 +558,69 @@ pub(crate) fn wc_left_text([copies, bytes]: [u64; 2]) -> String {
     )
 }
 
+/// Which allocator made the arena-shaped reservation at `base`: whether it is ours, and the file
+/// name of the module that holds it. A mimalloc arena starts with its header, whose `subproc`
+/// (+24, in mimalloc v3 before and at 3.3.2) points at the static `_mi_subproc_main` of the
+/// mimalloc that made it, so into that module's data. `None` if the header cannot be read
+/// (not committed or not readable) or points into no module (not an arena of mimalloc's).
+pub(crate) fn arena_owner(base: usize) -> Option<(bool, String)> {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
+    /// PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY and their executable forms.
+    const READABLE: u32 = 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80;
+    // SAFETY: plain data the call fills in; a query of our own address space.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    let read = unsafe { VirtualQuery(base as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+    if read == 0
+        || info.State != MEM_COMMIT
+        || info.Protect & (PAGE_GUARD | PAGE_NOACCESS) != 0
+        || info.Protect & READABLE == 0
+        || info.BaseAddress as usize != base
+        || info.RegionSize < 32
+    {
+        return None;
+    }
+    // SAFETY: committed and readable for at least 32 bytes from `base` (an arena's first slice,
+    // its header, is never decommitted).
+    let subproc = unsafe { std::ptr::read_volatile((base + 24) as *const usize) };
+    let (module, file) = crate::heapsites::module_of(subproc)?;
+    let (own, _) = crate::heapsites::module_of(arena_owner as *const () as usize)?;
+    Some((module == own, file))
+}
+
+/// The line's part on who made the arena-shaped reservations ([`arena_owner`] of each, with its
+/// committed bytes), and our mimalloc's own committed and reserved bytes (`mine`).
+pub(crate) fn arena_owners_text(owners: &[(Option<(bool, String)>, u64)], mine: Option<(u64, u64)>) -> String {
+    let mb = |b: u64| b >> 20;
+    let mut by: Vec<(String, u64, u64)> = Vec::new();
+    for (owner, held) in owners {
+        let name = match owner {
+            Some((true, file)) => format!("ours ({file})"),
+            Some((false, file)) => file.clone(),
+            None => "no arena header read".to_owned(),
+        };
+        match by.iter_mut().find(|(n, _, _)| *n == name) {
+            Some((_, count, bytes)) => {
+                *count += 1;
+                *bytes += held;
+            }
+            None => by.push((name, 1, *held)),
+        }
+    }
+    by.sort_by(|a, b| b.2.cmp(&a.2));
+    let mut text = String::new();
+    if !by.is_empty() {
+        let parts: Vec<String> = by.iter().map(|(n, c, b)| format!("{n} {c}, {} MB", mb(*b))).collect();
+        text += &format!(
+            "; those reservations by the allocator that made them (the module their arena header points into): {}",
+            parts.join("; ")
+        );
+    }
+    if let Some((committed, reserved)) = mine {
+        text += &format!("; our mimalloc's own count: {} MB committed, {} MB reserved", mb(committed), mb(reserved));
+    }
+    text
+}
+
 /// The line's part on our Rust heap: the arenas' shape from the walk, the title memory given out
 /// of it ([`crate::resource::title_memory_from_ours`] and the title's audio memory, [`audio_block`]:
 /// the title's, though at host addresses), the layer's own holders that the census cannot tell
@@ -564,8 +637,8 @@ pub(crate) fn rust_heap_text(
 ) -> String {
     let mb = |b: u64| b >> 20;
     let mut text = format!(
-        "; private reservations of 1 GiB at host addresses (the shape of mimalloc's arenas, our Rust heap): {}, {} MB \
-         committed; of our heap, title memory given out (heaps the title made, descriptor heaps): {} blocks, {} MB; \
+        "; private reservations of 1 GiB at host addresses (the shape of mimalloc's arenas: ours and the driver's, \
+         split below): {}, {} MB committed; of our heap, title memory given out (heaps the title made, descriptor heaps): {} blocks, {} MB; \
          the title's audio memory: {} blocks, {} MB; the threads' texture read buffers {} MB; \
          snapshot buffers kept for reuse {} ({} MB)",
         arenas.count,
@@ -716,9 +789,43 @@ mod tests {
     }
 
     #[test]
+    fn arena_owners_are_summed_by_module_largest_first() {
+        const MB: u64 = 1 << 20;
+        let owners = [
+            (Some((false, "nvwgf2umx.dll".to_owned())), 1000 * MB),
+            (Some((true, "victory.exe".to_owned())), 900 * MB),
+            (Some((false, "nvwgf2umx.dll".to_owned())), 800 * MB),
+            (None, 5 * MB),
+            (Some((false, "nvgpucomp64.dll".to_owned())), 500 * MB),
+        ];
+        let t = arena_owners_text(&owners, Some((950 * MB, 2048 * MB)));
+        assert!(
+            t.contains("points into): nvwgf2umx.dll 2, 1800 MB; ours (victory.exe) 1, 900 MB; nvgpucomp64.dll 1, 500 MB; no arena header read 1, 5 MB"),
+            "{t}"
+        );
+        assert!(t.ends_with("our mimalloc's own count: 950 MB committed, 2048 MB reserved"), "{t}");
+        assert_eq!(arena_owners_text(&[], None), "");
+    }
+
+    /// The arena holding one of this process's blocks is found as ours (the test binary links
+    /// mimalloc as its global allocator; a reservation's base is its arena's header).
+    #[test]
+    fn this_process_arena_is_ours() {
+        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+        let held = std::hint::black_box(vec![1u8; 4096]);
+        // SAFETY: plain data the call fills in; a query of our own address space.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        unsafe { VirtualQuery(held.as_ptr().cast(), &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        let base = info.AllocationBase as usize;
+        let owner = arena_owner(base);
+        assert!(matches!(owner, Some((true, _))), "{owner:?} at {base:#x}");
+        drop(held);
+    }
+
+    #[test]
     fn the_rust_heap_part_says_live_blocks_only_when_counted() {
         const MB: u64 = 1 << 20;
-        let a = Arenas { count: 6, committed: 5620 * MB };
+        let a = Arenas { count: 6, committed: 5620 * MB, ..Arenas::default() };
         let off = rust_heap_text(&a, [3, 700 * MB], [2, 658 * MB], 96 * MB, [7, 300 * MB], None);
         assert!(off.contains(": 6, 5620 MB committed"), "{off}");
         assert!(off.contains("descriptor heaps): 3 blocks, 700 MB"), "{off}");
@@ -733,7 +840,7 @@ mod tests {
         assert!(on.contains("larger 1000 MB in 9"), "{on}");
         assert!(on.contains("beyond them 3620 MB"), "{on}");
         // Live bytes over the arenas' commit (blocks outside arenas): no wrap.
-        let over = rust_heap_text(&Arenas { count: 0, committed: 0 }, [0, 0], [0, 0], 0, [0, 0], Some(live));
+        let over = rust_heap_text(&Arenas::default(), [0, 0], [0, 0], 0, [0, 0], Some(live));
         assert!(over.contains("beyond them 0 MB"), "{over}");
     }
 

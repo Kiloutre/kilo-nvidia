@@ -34,6 +34,8 @@ static MIN: AtomicUsize = AtomicUsize::new(0);
 
 /// Blocks from the system alive, their bytes, and blocks made since the start.
 static LIVE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Releases the system refused (`VirtualFree` failed: the block stays, unused).
+static REFUSED: AtomicU64 = AtomicU64::new(0);
 
 /// `s` as a NUL-terminated wide string, at compile time.
 const fn wide<const N: usize>(s: &str) -> [u16; N] {
@@ -102,14 +104,19 @@ pub(crate) fn direct(layout: Layout) -> bool {
     direct_with(min(), layout.size(), layout.align())
 }
 
-/// The switch's smallest block in bytes, if it is on.
+/// The switch's smallest block in bytes, if it is on (never in diagnostics builds, whose
+/// allocator is `copystat`'s and sends nothing here).
 pub(crate) fn on() -> Option<usize> {
+    if cfg!(feature = "diagnostics") {
+        return None;
+    }
     (min() != usize::MAX).then(min)
 }
 
-/// Blocks from the system alive, their bytes, and blocks made since the start.
-pub(crate) fn live() -> [u64; 3] {
-    [LIVE[0].load(Relaxed), LIVE[1].load(Relaxed), LIVE[2].load(Relaxed)]
+/// Blocks from the system alive, their bytes, blocks made since the start, and releases the
+/// system refused.
+pub(crate) fn live() -> [u64; 4] {
+    [LIVE[0].load(Relaxed), LIVE[1].load(Relaxed), LIVE[2].load(Relaxed), REFUSED.load(Relaxed)]
 }
 
 /// `size` bytes of zero pages from the system, top-down; null if refused. Allocates nothing of the
@@ -135,6 +142,9 @@ pub(crate) unsafe fn give_back(at: *mut u8, size: usize) -> bool {
     use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
     // SAFETY: the caller's contract: a whole reservation of ours.
     let released = unsafe { VirtualFree(at.cast(), 0, MEM_RELEASE) } != 0;
+    if !released {
+        REFUSED.fetch_add(1, Relaxed);
+    }
     LIVE[0].fetch_sub(1, Relaxed);
     LIVE[1].fetch_sub(size as u64, Relaxed);
     released
@@ -185,10 +195,11 @@ mod tests {
         assert!(!at.is_null());
         assert!(at as usize >= 1 << 40, "{at:p} above the console addresses");
         assert_eq!(at as usize % GRANULE, 0);
+        // Measured before anything reads the block (a read brings a zero page in too).
+        let untouched = crate::titlepages::resident_pages(at as usize, SIZE);
         // SAFETY: `SIZE` bytes of ours.
         let bytes = unsafe { std::slice::from_raw_parts_mut(at, SIZE) };
         assert!(bytes.iter().step_by(4096).all(|&b| b == 0), "zero pages");
-        let untouched = crate::titlepages::resident_pages(at as usize, SIZE);
         bytes.iter_mut().step_by(4096).for_each(|b| *b = 1);
         let made = private_commit();
         // SAFETY: from `take` with this size, used no more.

@@ -545,8 +545,8 @@ pub(crate) fn gather() -> Option<Report> {
     })
 }
 
-/// The module holding `at` and its file name, if any.
-fn module_of(at: usize) -> Option<(usize, String)> {
+/// The module holding `at` (its base) and its file name, if any.
+pub(crate) fn module_of(at: usize) -> Option<(usize, String)> {
     use windows_sys::Win32::System::LibraryLoader::{
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
         GetModuleHandleExW,
