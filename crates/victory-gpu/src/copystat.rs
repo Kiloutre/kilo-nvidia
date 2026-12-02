@@ -1418,21 +1418,21 @@ fn log_memory() {
     tracing::info!(
         "memory, host lists' deferred buffers: held by lists at their last reset: steps {:.0} MB, \
          refreshed ranges {:.0} MB; pooled (VICTORY_DEFLIST_POOL): steps {} buffers {:.0} MB, ranges {} \
-         sets {:.0} MB; since the start, steps / ranges: {} / {} taken from the pool, {} / {} made \
-         (pool empty), {} / {} grown (none larger pooled), {} / {} given back, {} / {} freed (past the ceiling or too large), {} / {} trimmed \
-         (untaken for a whole window)",
+         sets {:.0} MB; lent to lists (held until their reset): steps {:.0} MB, ranges {:.0} MB; since the start, \
+         steps / ranges: {} / {} taken from the pool, {} / {} made (none of the class pooled), {} / {} given back, \
+         {} / {} freed (past the ceiling or too large), {} / {} trimmed (untaken for a whole window)",
         mb(kept[0]),
         mb(kept[1]),
         steps.pooled,
         mb(steps.pooled_bytes as u64),
         ranges.pooled,
         mb(ranges.pooled_bytes as u64),
+        mb(steps.lent as u64),
+        mb(ranges.lent as u64),
         steps.taken,
         ranges.taken,
         steps.made,
         ranges.made,
-        steps.grown,
-        ranges.grown,
         steps.given,
         ranges.given,
         steps.freed,
