@@ -392,7 +392,12 @@ fn buffer_sides_fresh(size: u64, make_card: fn(u64) -> Option<ID3D12Resource>, c
             if let Some((cpu, data)) = CardCpu::allocate(size) {
                 return Some((gpu, data, Some(cpu), None, false, side));
             }
-            counted.fetch_sub(size, Ordering::Relaxed);
+            // Taken off only if `make_card` added it: of windows, only a side in the card's memory
+            // is charged ([`window_room_for`]); `VICTORY_WINDOWS_OWN`'s second sides in system
+            // memory ([`window_card_for`]) never were. (Title buffers' sides all are, [`card_for`].)
+            if !std::ptr::eq(counted, &WINDOW_CARD_BYTES) || window_side_charged(&gpu, side.as_deref()) {
+                counted.fetch_sub(size, Ordering::Relaxed);
+            }
             return None;
         }
         if let Some(kind) = sparse
@@ -420,6 +425,17 @@ fn buffer_sides_fresh(size: u64, make_card: fn(u64) -> Option<ID3D12Resource>, c
         }
         None => (buffer, data, None, None, false, None),
     })
+}
+
+/// Whether a window's card side `gpu` (with its sparse side `side`, if any) was charged to
+/// [`WINDOW_CARD_BYTES`] when made: a sparse card window ([`crate::sparse::Kind::CardWindow`]) or a
+/// buffer in the card's memory, as [`Shadow::side_class`] says; not `VICTORY_WINDOWS_OWN`'s second
+/// sides in system memory (sparse or not).
+fn window_side_charged(gpu: &ID3D12Resource, side: Option<&crate::sparse::Side>) -> bool {
+    match side {
+        Some(side) => side.kind() == crate::sparse::Kind::CardWindow,
+        None => crate::residency::class_of(gpu) == crate::residency::HeapClass::DeviceLocal,
+    }
 }
 
 /// One-sided host copies (no card side) alive in a write-back buffer of
