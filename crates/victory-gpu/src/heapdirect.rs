@@ -4,10 +4,10 @@
 //! mimalloc keeps what a big block leaves behind: freed, its arena slices stay committed until a
 //! purge runs (scheduled `purge_delay` after the free and carried out only when some thread
 //! collects, `crate::mipurge`), and a zeroed one is written over in full whenever any of its
-//! slices was used before (`slices_dirty` is never cleared). The core dump of 2026-11-29 (PID
-//! 37728, an earlier mimalloc v3) held 585 MB of committed arena pages with no live block, 345 MB
-//! of them pages of big blocks (186 of the 1 MiB class, six of 16-20 MiB); `scripts/arena_walk.py`
-//! of the job reads that out of a dump.
+//! slices was used before (`slices_dirty` is never cleared). That is from mimalloc's source; how
+//! much of our heap it holds is not measured yet. (The empty big-block pages first counted in the
+//! 2026-11-29 core dump, 345 MB, were in the card driver's own mimalloc arenas, not ours:
+//! `crate::procmem::arena_owner`.)
 //!
 //! With the switch, a block of `n` MiB or more whose alignment the system's 64 KiB reservation
 //! granularity gives (all but a few) is a reservation of its own: committed when made, zero pages
