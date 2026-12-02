@@ -17360,6 +17360,23 @@ impl Meter {
             }
         }
         {
+            // Who left guarded blocks unpublished for the askings to take
+            // (`crate::watch::BESIDE_TOLD`), and how much of them changed.
+            let [parts_blocks, parts_bytes, whole_clean, opened, by_parts] =
+                std::array::from_fn::<f64, 5, _>(|i| crate::watch::BESIDE_TOLD[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            if parts_blocks + whole_clean + opened > 0.0 {
+                tracing::info!(
+                    "guarded 64 KiB blocks told as written per frame: {parts_blocks:.0} only with the title's stores and copies put \
+                     beside the guard, in {:.2} MB of 4 KiB parts ({:.2} MB whole), {by_parts:.0} of them told by those parts \
+                     (VICTORY_BESIDE_PARTS={}); {whole_clean:.0} clean ones told whole (streamed or written beside the guard); \
+                     {opened:.0} opened (a fault, a write of ours) or new",
+                    parts_bytes / 1e6,
+                    parts_blocks * 65536.0 / 1e6,
+                    u8::from(crate::watch::beside_parts()),
+                );
+            }
+        }
+        {
             let [own, asking, still, all] =
                 [0, 1, 2, 3].map(|i| crate::texture::REFRESH_WAITS[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
             if all >= 1.0 {
