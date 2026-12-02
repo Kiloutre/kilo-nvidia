@@ -2825,12 +2825,13 @@ pub(crate) fn why_unwatched(start: usize, end: usize) -> String {
         )
     };
     format!(
-        "the kernel now, of all its 64 KiB pages: {whole}, the first: {}, the last: {}; noted: read-only by us {}, in our books as views {:?},          a placeholder {} (any of these: the kernel was not asked); first byte: {}; last byte: {}",
+        "the kernel now, of all its 64 KiB pages: {whole}, the first: {}, the last: {}; noted: read-only by us {}, in our books as views {:?}, a placeholder {} (any of these: the kernel was not asked); a view to the guards now: {}; first byte: {}; last byte: {}",
         kernel(first, first + 1),
         kernel(last - 1, last),
         PROTECTED.any(first, last),
         crate::inplace::cover(first * PAGE, (last - first) * PAGE),
         reserved_placeholder_any(first, last),
+        is_view(start, end),
         query(start),
         query(end - 1)
     )
