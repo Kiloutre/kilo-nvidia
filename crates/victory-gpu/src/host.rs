@@ -21080,11 +21080,13 @@ mod refresh_tests {
     /// them (front refresh, steps, fills, the join, the last refreshes) at
     /// levels 0, 1 and 2, with a title thread writing growing 8-byte numbers
     /// into the copies' title memory (write-watched, and a view the guards
-    /// guard) all along. The steps: refreshes of 48 copies; title copies into
-    /// memory no copy holds; refreshes of four 1 MiB copies each followed by
-    /// a shader write into all of it, which the test fills with a new number
-    /// before the submission; and title copies into a quarter of the 48 with
-    /// their refreshes behind. (Only a refresh before the shader write
+    /// guard) all along. The steps: refreshes of 64 ballast copies of 1 MiB
+    /// written whole (the kept threads are busy with them first) and of 48
+    /// copies; in half the rounds refreshes of four 1 MiB copies each
+    /// followed by a shader write into all of it, which the test fills with a
+    /// new number before the submission; title copies into memory no copy
+    /// holds; and title copies into a quarter of the 48 with their refreshes
+    /// behind. (Only a refresh before the shader write
     /// leaves a 1 MiB copy holding its new number.) Checked right after the last refreshes, before anything
     /// else waits: every word of every copy holds at least what title memory
     /// held when the submission began, the copied ranges exactly the bytes
@@ -21113,8 +21115,8 @@ mod refresh_tests {
         let big = title(WRITTEN * BIG, false);
         // Copies refreshed first, written whole each round: the kept threads
         // are busy with them for a while before the others' turn comes.
-        const BALLAST: usize = 16;
-        const HEAVY: usize = 64 * PAGE;
+        const BALLAST: usize = 64;
+        const HEAVY: usize = 16 * PAGE;
         let heavy = title(BALLAST * HEAVY, false);
         let ballast: Vec<(Arc<Shadow>, usize, *mut u8)> = (0..BALLAST)
             .map(|b| {
@@ -21181,9 +21183,9 @@ mod refresh_tests {
             // submission: only a refresh ahead of the shader write takes it.
             let mark = version.fetch_add(1, Relaxed);
             for (_, start, _) in &ballast {
-                for page in 0..HEAVY / PAGE {
+                for page in 0..HEAVY / 4096 {
                     // SAFETY: title memory of the test's.
-                    unsafe { ((start + page * PAGE) as *mut u64).write_volatile(mark) };
+                    unsafe { ((start + page * 4096) as *mut u64).write_volatile(mark) };
                 }
             }
             for (_, start, _) in &shaded {
@@ -21210,15 +21212,18 @@ mod refresh_tests {
                     deferred.copies.push(Step::Refresh(s.clone(), *start, EACH));
                     deferred.copies.push(Step::Refresh(s.clone(), start + from, EACH - from));
                 }
-                // Title copies into memory no copy holds: at level 2 (the
-                // asking standing) they do not wait, and the shader writes
-                // below are where the wait comes.
-                for k in 0..4 {
-                    deferred.copies.push(Step::Copy(elsewhere + k * COPIED, source + k * COPIED, COPIED));
-                }
+                // Shader writes before any title copy (one clears what was
+                // refreshed in front, and the copy's refresh is then made
+                // again here, before its shader write): at level 2 their
+                // wait is the first.
                 for (s, start, _) in &shaded {
                     deferred.copies.push(Step::Refresh(s.clone(), *start, BIG));
                     deferred.copies.push(Step::GpuWrite(s.clone(), *start, BIG));
+                }
+                // Title copies into memory no copy holds: at level 2 (the
+                // asking standing) they do not wait.
+                for k in 0..4 {
+                    deferred.copies.push(Step::Copy(elsewhere + k * COPIED, source + k * COPIED, COPIED));
                 }
                 for &i in &targets {
                     let dst = start_of(i) + PAGE;
@@ -21255,11 +21260,11 @@ mod refresh_tests {
                 }
             }
             for (b, (_, start, data)) in ballast.iter().enumerate() {
-                for page in 0..HEAVY / PAGE {
+                for page in 0..HEAVY / 4096 {
                     // SAFETY: the copy's own memory.
-                    let got = unsafe { (data.add(page * PAGE) as *const u64).read_volatile() };
+                    let got = unsafe { (data.add(page * 4096) as *const u64).read_volatile() };
                     if got != mark {
-                        caught.push(format!("round {round} level {level} ask {ask}: ballast copy {b} page {:#x}: {got:#x}, title held {mark:#x}", start + page * PAGE));
+                        caught.push(format!("round {round} level {level} ask {ask}: ballast copy {b} page {:#x}: {got:#x}, title held {mark:#x}", start + page * 4096));
                         break;
                     }
                 }
