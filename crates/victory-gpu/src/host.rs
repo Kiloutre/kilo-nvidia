@@ -4034,12 +4034,12 @@ impl CardShared {
     ///
     /// # Safety
     /// An open list with the compare's root signature.
-    unsafe fn bind_capture(&self, list: &ID3D12GraphicsCommandList) {
+    unsafe fn bind_capture<R: CardRec + ?Sized>(&self, list: &R) {
         // SAFETY: the caller's; live buffers of ours.
         unsafe {
             let slots = self.slots.0.GetGPUVirtualAddress();
-            list.SetComputeRootUnorderedAccessView(4, slots);
-            list.SetComputeRootUnorderedAccessView(5, self.capture.as_ref().map_or(slots, |c| c.0.GetGPUVirtualAddress()));
+            list.uav(4, slots);
+            list.uav(5, self.capture.as_ref().map_or(slots, |c| c.0.GetGPUVirtualAddress()));
         }
     }
 }
@@ -4291,7 +4291,7 @@ pub(crate) fn piece_hash(bytes: &[u8]) -> u32 {
 /// # Safety
 /// The list is open with the compare's root signature, pipeline and buffers
 /// set, and the pieces lie in the buffer.
-unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::CardSpan, size: u32, at: u32, mode: u32, capture: [u32; 3]) {
+unsafe fn card_pass<R: CardRec + ?Sized>(list: &R, span: &crate::shadow::CardSpan, size: u32, at: u32, mode: u32, capture: [u32; 3]) {
     const MOST: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
     let mut done = 0;
     while done < span.pieces {
@@ -4299,10 +4299,7 @@ unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::Card
         let [counter, base, limit] = capture;
         let constants = [span.first + done, span.skew, size, n, (at + done) * 4, mode, counter, base, limit];
         // SAFETY: the caller's.
-        unsafe {
-            list.SetComputeRoot32BitConstants(0, 9, constants.as_ptr().cast(), 0);
-            list.Dispatch(n, 1, 1);
-        }
+        unsafe { list.dispatch(&constants, n) };
         done += n;
     }
 }
@@ -4404,8 +4401,8 @@ fn card_batch() -> bool {
 /// The list is open with `batch_root`, `batch_pso`, `now`, `jobs`, `hashes`,
 /// and `differs` bound, and all job entries lie within `now`, `hashes`, and
 /// `differs`.
-unsafe fn card_batch_pass(
-    list: &ID3D12GraphicsCommandList,
+unsafe fn card_batch_pass<R: CardRec + ?Sized>(
+    list: &R,
     skew: u32,
     size: u32,
     first_job: u32,
@@ -4419,14 +4416,209 @@ unsafe fn card_batch_pass(
         let n = (count - done).min(MOST);
         let constants = [skew, size, (first_job + done) * 8, mode];
         // SAFETY: the caller's.
-        unsafe {
-            list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-            list.Dispatch(n, 1, 1);
-        }
+        unsafe { list.dispatch(&constants, n) };
         done += n;
         dispatches += 1;
     }
     dispatches
+}
+
+/// Where the compare's commands go: an open list (recorded now), or a tape that the recording
+/// thread plays into one ([`card_async::Tape`], `VICTORY_CARD_COPY_ASYNC=2`).
+trait CardRec {
+    /// The compare's root signature and pipeline (`batch`: the batched one).
+    unsafe fn root(&self, shared: &CardShared, batch: bool);
+    unsafe fn srv(&self, at: u32, gpu: u64);
+    unsafe fn uav(&self, at: u32, gpu: u64);
+    /// Root constants (parameter 0) and a dispatch of `groups` groups.
+    unsafe fn dispatch(&self, constants: &[u32], groups: u32);
+    /// UAV barriers on `targets`, each once.
+    unsafe fn uav_barriers(&self, targets: Vec<&ID3D12Resource>);
+}
+
+impl CardRec for ID3D12GraphicsCommandList {
+    unsafe fn root(&self, shared: &CardShared, batch: bool) {
+        // SAFETY: the caller's: an open list.
+        unsafe {
+            if batch {
+                self.SetComputeRootSignature(&shared.batch_root);
+                self.SetPipelineState(&shared.batch_pso);
+            } else {
+                self.SetComputeRootSignature(&shared.root);
+                self.SetPipelineState(&shared.pso);
+            }
+        }
+    }
+
+    unsafe fn srv(&self, at: u32, gpu: u64) {
+        // SAFETY: the caller's.
+        unsafe { self.SetComputeRootShaderResourceView(at, gpu) }
+    }
+
+    unsafe fn uav(&self, at: u32, gpu: u64) {
+        // SAFETY: the caller's.
+        unsafe { self.SetComputeRootUnorderedAccessView(at, gpu) }
+    }
+
+    unsafe fn dispatch(&self, constants: &[u32], groups: u32) {
+        // SAFETY: the caller's.
+        unsafe {
+            self.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+            self.Dispatch(groups, 1, 1);
+        }
+    }
+
+    unsafe fn uav_barriers(&self, targets: Vec<&ID3D12Resource>) {
+        let uav = scoped_uav_barriers(targets);
+        // SAFETY: the caller's: an open list.
+        unsafe { crate::barstat::rb(self, &uav) };
+    }
+}
+
+/// The compare of `plan`'s ranges after the submission's lists ([`Host::card_record`]), into
+/// `rec`; `batcher` is scratch, `out_counted` as [`take_card_jobs`] keeps it.
+///
+/// # Safety
+/// `rec` is an open list with nothing bound (or a tape played into one); the plan's copies and
+/// their hashes are live.
+unsafe fn record_card_compare<R: CardRec + ?Sized>(
+    rec: &R,
+    shared: &CardShared,
+    plan: &CardPlan,
+    batcher: &mut CardBatcher,
+    flown: bool,
+    out_counted: &mut bool,
+) {
+    // SAFETY: the caller's.
+    unsafe {
+        // What the submission's shaders wrote to the compared copies,
+        // plus the compare's hash and result buffers, first.
+        let mut uav_targets: Vec<&ID3D12Resource> = Vec::new();
+        for r in &plan.ranges {
+            if !r.compared || r.span.pieces == 0 {
+                continue;
+            }
+            let Some((_, Some(before), _)) = r.shadow.card_sides() else {
+                continue;
+            };
+            uav_targets.push(&r.shadow.buffer);
+            uav_targets.push(before);
+        }
+        if !uav_targets.is_empty() {
+            uav_targets.push(&shared.differs.0);
+            rec.uav_barriers(uav_targets);
+        }
+        let differs_gpu = shared.differs.0.GetGPUVirtualAddress();
+        let capture = plan.capture.map(|(c, _)| c);
+        // (A plan with slots of the capture is compared in single
+        // passes, which capture: the batched compare does not.)
+        if card_batch() && capture.is_none() {
+            // Group compared ranges by `(buf_gpu, before_gpu, skew, size, mode)`
+            // for one batched dispatch per copy and mode.
+            for (idx, r) in plan.ranges.iter().enumerate() {
+                if !r.compared || r.span.pieces == 0 {
+                    continue;
+                }
+                let (Some(before_gpu), size) = (r.shadow.card_before_gpu(), r.shadow.card_hash_size()) else {
+                    continue;
+                };
+                // (What is only looked at keeps its hashes: what
+                // changed there is the next declared range's to land.)
+                // (`lazy`'s keep what they find: a piece left out
+                // keeps its old hashes, one compared takes new ones.)
+                let mode = if r.lazy || flown && !r.picked { 2 } else { 1 };
+                let key = CardBatchKey {
+                    buf_gpu: r.shadow.buffer_gpu(),
+                    before_gpu,
+                    skew: r.span.skew,
+                    size: size as u32,
+                    mode,
+                };
+                batcher.push(key, idx, u64::from(r.span.pieces));
+            }
+            let jobs_gpu = shared.jobs.0.GetGPUVirtualAddress();
+            let jobs_cap = (shared.jobs.2 / 8) as u32;
+            let mut bound_batch: Option<bool> = None;
+            let mut last_bound = (0u64, 0u64);
+            for group in batcher.groups() {
+                let key = group.key;
+                let batch_pieces = (group.count > 1)
+                    .then(|| u32::try_from(group.pieces).ok())
+                    .flatten()
+                    .and_then(|t| Some((t, take_card_jobs(t, jobs_cap, out_counted)?)));
+                if let Some((total_pieces, first_job)) = batch_pieces {
+                    if bound_batch != Some(true) {
+                        rec.root(shared, true);
+                        rec.srv(2, jobs_gpu);
+                        rec.uav(4, differs_gpu);
+                        bound_batch = Some(true);
+                        last_bound = (0, 0);
+                    }
+                    if last_bound != (key.buf_gpu, key.before_gpu) {
+                        rec.srv(1, key.buf_gpu);
+                        rec.uav(3, key.before_gpu);
+                        last_bound = (key.buf_gpu, key.before_gpu);
+                    }
+                    let mut out = (shared.jobs.1 as *mut [u32; 2]).add(first_job as usize);
+                    for idx in batcher.iter_group(group) {
+                        let r = &plan.ranges[idx];
+                        for p in 0..r.span.pieces {
+                            out.write([r.span.first + p, (r.at + p) * 4]);
+                            out = out.add(1);
+                        }
+                    }
+                    let dispatches =
+                        card_batch_pass(rec, key.skew, key.size, first_job, total_pieces, key.mode);
+                    CARD_PASSES[2].fetch_add(dispatches, Ordering::Relaxed);
+                } else {
+                    if bound_batch != Some(false) {
+                        rec.root(shared, false);
+                        rec.uav(3, differs_gpu);
+                        shared.bind_capture(rec);
+                        bound_batch = Some(false);
+                        last_bound = (0, 0);
+                    }
+                    if last_bound != (key.buf_gpu, key.before_gpu) {
+                        rec.srv(1, key.buf_gpu);
+                        rec.uav(2, key.before_gpu);
+                        last_bound = (key.buf_gpu, key.before_gpu);
+                    }
+                    for idx in batcher.iter_group(group) {
+                        let r = &plan.ranges[idx];
+                        card_pass(rec, &r.span, key.size, r.at, key.mode, [0; 3]);
+                        CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        } else {
+            rec.root(shared, false);
+            rec.uav(3, differs_gpu);
+            shared.bind_capture(rec);
+            let mut last_bound = (0u64, 0u64);
+            for r in plan.ranges.iter().filter(|r| r.compared) {
+                let (Some(before_gpu), size) = (r.shadow.card_before_gpu(), r.shadow.card_hash_size()) else {
+                    continue;
+                };
+                let buf_gpu = r.shadow.buffer_gpu();
+                if last_bound != (buf_gpu, before_gpu) {
+                    rec.srv(1, buf_gpu);
+                    rec.uav(2, before_gpu);
+                    last_bound = (buf_gpu, before_gpu);
+                }
+                // (`lazy`'s keep what they find: a piece left out
+                // keeps its old hashes, one compared takes new ones.)
+                // A flown range's pieces found differing are also
+                // captured into the plan's slots (4), while it has any.
+                let (mode, cap) = match (flown && !r.picked, capture) {
+                    (true, Some(c)) => (6, c.constants()),
+                    (true, None) => (2, [0; 3]),
+                    (false, _) => (if r.lazy { 2 } else { 1 }, [0; 3]),
+                };
+                card_pass(rec, &r.span, size as u32, r.at, mode, cap);
+                CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
 }
 
 /// Whether the pieces hashed again after ranges were sent up to a copy in
@@ -4658,6 +4850,9 @@ struct CardPlan {
     joined: Option<ID3D12CommandList>,
     /// Its send, handed over ([`card_async`]): taken yet, and its memory.
     pending: Option<std::sync::Arc<card_async::Pending>>,
+    /// Its compare, noted for the recording thread (`VICTORY_CARD_COPY_ASYNC=2`): put on the
+    /// queue behind the submission's lists ([`card_async`]) in place of `check`.
+    compare: Option<card_async::Compare>,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -5521,6 +5716,14 @@ struct CardTake<'a> {
     streamed: Option<Vec<bool>>,
     /// Not taken yet: taken and recorded beside the submitting thread ([`card_async`]).
     deferred: bool,
+    /// Its compare recorded beside the submitting thread too, and put on the queue behind the
+    /// submission's lists (`VICTORY_CARD_COPY_ASYNC=2`, sent ahead only).
+    beside_compare: bool,
+    /// Deferred: its take, started on the taking thread ([`Host::card_start_take`]).
+    started: Option<std::sync::Arc<card_async::Pending>>,
+    /// Deferred, but taken here, in the hand-over (`VICTORY_CARD_COPY_ASYNC=3`): only the
+    /// recording goes beside.
+    take_here: bool,
 }
 
 /// Returns sorted, coalesced ranges for `ranges`: borrows `ranges` directly
@@ -8432,10 +8635,15 @@ impl Host {
         let looked = CardLooked::Borrowed(&picked.looked);
         // (`VICTORY_CARD_COPY_ASYNC`, read once a submission: taken and recorded beside this
         // thread, on the queue where they would have been.)
-        let deferred = card_async::on() && card_async::usable(self, true);
+        let level = card_async::level();
+        let deferred = level >= 1 && card_async::usable(self, true);
         // Taken and recorded here, under the order of the queue, with nothing
         // published ahead: large sends may go up through bounded slots now.
-        let take = self.card_take_prepared(card_declared, looked, order.as_deref_mut(), true, deferred)?;
+        let mut take = self.card_take_prepared(card_declared, looked, order.as_deref_mut(), true, deferred)?;
+        // (2: the compare too, when the submission is sent ahead: put behind its lists there. 3: and
+        // the bytes taken here, as at 0: only the recording goes beside.)
+        take.beside_compare = deferred && level >= 2 && flown;
+        take.take_here = deferred && level >= 3;
         self.card_record(take, order, flown, join)
     }
 
@@ -8534,8 +8742,11 @@ impl Host {
         } else {
             None
         };
-        // (Handed over: taken by the thread that takes them, [`card_async`].)
+        // (Handed over: taken by the thread that takes them, [`card_async`], from now.)
         let own = if send::own() && !deferred { send::take(self, &dirty, streamed.as_deref()) } else { None };
+        // (Started in the hand-over, behind its calls to the runtime, which it slowed several
+        // times when started here, [`card_async`].)
+        let started = None;
         taking.end();
         Some(CardTake {
             declared,
@@ -8546,6 +8757,9 @@ impl Host {
             own,
             streamed,
             deferred,
+            beside_compare: false,
+            started,
+            take_here: false,
         })
     }
 
@@ -8566,6 +8780,9 @@ impl Host {
             own,
             streamed,
             deferred,
+            beside_compare,
+            started,
+            take_here,
         } = take;
         let was_streamed = |i: usize| streamed.as_ref().is_some_and(|s| s.get(i) == Some(&true));
         let shared = CARD_SHARED.get()?;
@@ -8582,7 +8799,7 @@ impl Host {
         let mut pending = None;
         if deferred && !dirty.is_empty() {
             // In the list's place on the queue, under its order: the fences ([`card_async`]).
-            let (sync, handed) = self.card_hand_over(&dirty, &whole, &mut out_counted);
+            let (sync, handed) = self.card_hand_over(&dirty, &whole, started, take_here, &mut out_counted);
             pending = Some(handed);
             used.push((false, sync));
         } else if !dirty.is_empty() {
@@ -8807,6 +9024,7 @@ impl Host {
             capture: None,
             joined,
             pending,
+            compare: None,
         };
         // Each byte once, as the copy-back joins the declared ranges. Prepare
         // the merged spans outside `CARD_WORK` so the lock is held only to
@@ -8917,155 +9135,34 @@ impl Host {
             let Some(check) = cached_check.or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
-            let (allocator, list) = &check;
-            // SAFETY: the list's last run finished (its submission was
-            // waited for, and it came back after that); live buffers; the
-            // compare's own root signature.
-            let recorded = unsafe {
-                (|| -> windows::core::Result<ID3D12CommandList> {
-                    allocator.Reset()?;
-                    list.Reset(allocator, None)?;
-                    let timed = crate::cardmeter::begin(list, crate::cardmeter::Kind::Check);
-                    // What the submission's shaders wrote to the compared copies,
-                    // plus the compare's hash and result buffers, first.
-                    let mut uav_targets: Vec<&ID3D12Resource> = Vec::new();
-                    for r in &plan.ranges {
-                        if !r.compared || r.span.pieces == 0 {
-                            continue;
-                        }
-                        let Some((_, Some(before), _)) = r.shadow.card_sides() else {
-                            continue;
-                        };
-                        uav_targets.push(&r.shadow.buffer);
-                        uav_targets.push(before);
-                    }
-                    if !uav_targets.is_empty() {
-                        uav_targets.push(&shared.differs.0);
-                        let uav = scoped_uav_barriers(uav_targets);
-                        crate::barstat::rb(list, &uav);
-                    }
-                    let differs_gpu = shared.differs.0.GetGPUVirtualAddress();
-                    let capture = plan.capture.map(|(c, _)| c);
-                    // (A plan with slots of the capture is compared in single
-                    // passes, which capture: the batched compare does not.)
-                    if card_batch() && capture.is_none() {
-                        // Group compared ranges by `(buf_gpu, before_gpu, skew, size, mode)`
-                        // for one batched dispatch per copy and mode.
-                        let batcher = &mut scratch.0.batcher;
-                        for (idx, r) in plan.ranges.iter().enumerate() {
-                            if !r.compared || r.span.pieces == 0 {
-                                continue;
-                            }
-                            let (Some(before_gpu), size) = (r.shadow.card_before_gpu(), r.shadow.card_hash_size()) else {
-                                continue;
-                            };
-                            // (What is only looked at keeps its hashes: what
-                            // changed there is the next declared range's to land.)
-                            // (`lazy`'s keep what they find: a piece left out
-                            // keeps its old hashes, one compared takes new ones.)
-                            let mode = if r.lazy || flown && !r.picked { 2 } else { 1 };
-                            let key = CardBatchKey {
-                                buf_gpu: r.shadow.buffer_gpu(),
-                                before_gpu,
-                                skew: r.span.skew,
-                                size: size as u32,
-                                mode,
-                            };
-                            batcher.push(key, idx, u64::from(r.span.pieces));
-                        }
-                        let jobs_gpu = shared.jobs.0.GetGPUVirtualAddress();
-                        let jobs_cap = (shared.jobs.2 / 8) as u32;
-                        let mut bound_batch: Option<bool> = None;
-                        let mut last_bound = (0u64, 0u64);
-                        for group in batcher.groups() {
-                            let key = group.key;
-                            let batch_pieces = (group.count > 1)
-                                .then(|| u32::try_from(group.pieces).ok())
-                                .flatten()
-                                .and_then(|t| Some((t, take_card_jobs(t, jobs_cap, &mut out_counted)?)));
-                            if let Some((total_pieces, first_job)) = batch_pieces {
-                                if bound_batch != Some(true) {
-                                    list.SetComputeRootSignature(&shared.batch_root);
-                                    list.SetPipelineState(&shared.batch_pso);
-                                    list.SetComputeRootShaderResourceView(2, jobs_gpu);
-                                    list.SetComputeRootUnorderedAccessView(4, differs_gpu);
-                                    bound_batch = Some(true);
-                                    last_bound = (0, 0);
-                                }
-                                if last_bound != (key.buf_gpu, key.before_gpu) {
-                                    list.SetComputeRootShaderResourceView(1, key.buf_gpu);
-                                    list.SetComputeRootUnorderedAccessView(3, key.before_gpu);
-                                    last_bound = (key.buf_gpu, key.before_gpu);
-                                }
-                                let mut out = (shared.jobs.1 as *mut [u32; 2]).add(first_job as usize);
-                                for idx in batcher.iter_group(group) {
-                                    let r = &plan.ranges[idx];
-                                    for p in 0..r.span.pieces {
-                                        out.write([r.span.first + p, (r.at + p) * 4]);
-                                        out = out.add(1);
-                                    }
-                                }
-                                let dispatches =
-                                    card_batch_pass(list, key.skew, key.size, first_job, total_pieces, key.mode);
-                                CARD_PASSES[2].fetch_add(dispatches, Ordering::Relaxed);
-                            } else {
-                                if bound_batch != Some(false) {
-                                    list.SetComputeRootSignature(&shared.root);
-                                    list.SetPipelineState(&shared.pso);
-                                    list.SetComputeRootUnorderedAccessView(3, differs_gpu);
-                                    shared.bind_capture(list);
-                                    bound_batch = Some(false);
-                                    last_bound = (0, 0);
-                                }
-                                if last_bound != (key.buf_gpu, key.before_gpu) {
-                                    list.SetComputeRootShaderResourceView(1, key.buf_gpu);
-                                    list.SetComputeRootUnorderedAccessView(2, key.before_gpu);
-                                    last_bound = (key.buf_gpu, key.before_gpu);
-                                }
-                                for idx in batcher.iter_group(group) {
-                                    let r = &plan.ranges[idx];
-                                    card_pass(list, &r.span, key.size, r.at, key.mode, [0; 3]);
-                                    CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
-                                }
-                            }
-                        }
-                    } else {
-                        list.SetComputeRootSignature(&shared.root);
-                        list.SetPipelineState(&shared.pso);
-                        list.SetComputeRootUnorderedAccessView(3, differs_gpu);
-                        shared.bind_capture(list);
-                        let mut last_bound = (0u64, 0u64);
-                        for r in plan.ranges.iter().filter(|r| r.compared) {
-                            let (Some(before_gpu), size) = (r.shadow.card_before_gpu(), r.shadow.card_hash_size()) else {
-                                continue;
-                            };
-                            let buf_gpu = r.shadow.buffer_gpu();
-                            if last_bound != (buf_gpu, before_gpu) {
-                                list.SetComputeRootShaderResourceView(1, buf_gpu);
-                                list.SetComputeRootUnorderedAccessView(2, before_gpu);
-                                last_bound = (buf_gpu, before_gpu);
-                            }
-                            // (`lazy`'s keep what they find: a piece left out
-                            // keeps its old hashes, one compared takes new ones.)
-                            // A flown range's pieces found differing are also
-                            // captured into the plan's slots (4), while it has any.
-                            let (mode, cap) = match (flown && !r.picked, capture) {
-                                (true, Some(c)) => (6, c.constants()),
-                                (true, None) => (2, [0; 3]),
-                                (false, _) => (if r.lazy { 2 } else { 1 }, [0; 3]),
-                            };
-                            card_pass(list, &r.span, size as u32, r.at, mode, cap);
-                            CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                    crate::cardmeter::end(list, timed);
-                    list.Close()?;
-                    list.cast()
-                })()
-            };
-            match recorded {
-                Ok(list) => plan.check = Some(list),
-                Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
+            if beside_compare {
+                // (`VICTORY_CARD_COPY_ASYNC=2`: noted here, recorded by the recording thread and
+                // put on its queue behind the submission's lists, [`card_async::Host::put_compare`].)
+                let tape = card_async::Tape::default();
+                // SAFETY: nothing reaches a list here; the tape is played into the pooled list
+                // by the recording thread while the plan holds the copies.
+                unsafe { record_card_compare(&tape, shared, &plan, &mut scratch.0.batcher, flown, &mut out_counted) };
+                plan.compare = Some(card_async::Compare::new(check.clone(), tape));
+            } else {
+                let (allocator, list) = &check;
+                // SAFETY: the list's last run finished (its submission was
+                // waited for, and it came back after that); live buffers; the
+                // compare's own root signature.
+                let recorded = unsafe {
+                    (|| -> windows::core::Result<ID3D12CommandList> {
+                        allocator.Reset()?;
+                        list.Reset(allocator, None)?;
+                        let timed = crate::cardmeter::begin(list, crate::cardmeter::Kind::Check);
+                        record_card_compare(list, shared, &plan, &mut scratch.0.batcher, flown, &mut out_counted);
+                        crate::cardmeter::end(list, timed);
+                        list.Close()?;
+                        list.cast()
+                    })()
+                };
+                match recorded {
+                    Ok(list) => plan.check = Some(list),
+                    Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
+                }
             }
             plan.lists.push((true, check));
         }
@@ -10889,6 +10986,12 @@ impl Host {
                 shadow.placed_copy(at, &bytes);
             }
         }
+        // (`VICTORY_CARD_COPY_ASYNC=2`: put on the queue behind the lists, below. Only plans of
+        // submissions sent ahead have one; any other is recorded here, in its usual place.)
+        let mut handed_compare = card.as_mut().and_then(|c| c.compare.take());
+        if !late && let Some(compare) = handed_compare.take() {
+            lists.push(Some(compare.record_here()));
+        }
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
@@ -11015,6 +11118,10 @@ impl Host {
                         publish_joined(&mut held, sent_as);
                     }
                     from = to;
+                }
+                // The compare where it would have been, last of the lists ([`card_async`]).
+                if let Some(compare) = handed_compare.take() {
+                    self.put_compare(compare);
                 }
                 self.queue.Signal(&self.fence, *submitted)
             };

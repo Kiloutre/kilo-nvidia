@@ -1,5 +1,6 @@
 //! Copies in the card's memory brought up to date beside the submitting thread
-//! (`VICTORY_CARD_COPY_ASYNC=1`; live, read once per submission; off by default).
+//! (`VICTORY_CARD_COPY_ASYNC=1`, `2` or `3`, [`level`]; live, read once per submission; off by
+//! default).
 //!
 //! What the submitting thread did for them, about 9.5 ms of a 55 ms submission in game (all on
 //! a core, `analysis/submit-frame-attribution-newbase-20261201.md`, "Card-memory copies,
@@ -11,17 +12,33 @@
 //! and hands the rest to two threads of their own:
 //!
 //! - It gathers the dirty ranges (they are numbered in the queue's order, [`QUEUE_ORDER`]),
-//!   makes the hashes' buffers, plans the hash passes (the job slots and `lazy`'s pieces, which
-//!   the compare plan behind them reads), takes a pooled list and begins its meter, and in place
-//!   of the list puts on the drawing queue a signal of fence A at the send's number and a wait
-//!   for fence B at that number. Whatever the queue held before the send runs before it, and
+//!   makes the hashes' buffers, takes a pooled list and begins its meter, and in place of the
+//!   list puts on the drawing queue a signal of fence A at the send's number and a wait for
+//!   fence B at that number. Whatever the queue held before the send runs before it, and
 //!   whatever comes after (the submission's lists, a relay fetch, the next submission) after it,
-//!   exactly as with the list itself on the queue.
+//!   exactly as with the list itself on the queue. Then it starts the take
+//!   ([`Host::card_start_take`]) and plans the hash passes (the job slots and `lazy`'s pieces,
+//!   which the compare plan behind them reads).
 //! - The taking thread takes the bytes ([`send::take`], on the kept threads as before when
 //!   large) and says so ([`Pending::wait_taken`]).
-//! - The recording thread records the list (the sends, the changed words' pass, the hash passes),
-//!   and puts it on a second drawing queue of ours behind a wait for fence A, then signals fence
-//!   B. The card thus runs it where it ran before.
+//! - The recording thread records the list (the sends, the changed words' pass, the hash passes)
+//!   once the take is done, and puts it on a second drawing queue of ours behind a wait for
+//!   fence A, then signals fence B. The card thus runs it where it ran before.
+//! - At 2, the compare of a submission sent ahead is planned on the submitting thread (its slots,
+//!   jobs and capture) but noted on a [`Tape`]; behind the submission's lists the submitting
+//!   thread puts fences A and B at the compare's own number ([`Host::put_compare`]), and the
+//!   recording thread plays the tape into the compare's list and runs it between them. Compares
+//!   go to the recording thread in the order of the numbers, with the sends, so our queue never
+//!   holds a later wait ahead of an earlier signal.
+//! - At 3, as 2, with the bytes taken on the submitting thread in the hand-over: only the
+//!   recording goes beside.
+//!
+//! What the bench found (`tests::bench_card_copies_and_compares_game_shaped`, with the lists'
+//! sending made of real `ExecuteCommandLists`): calls to the runtime made on the submitting thread
+//! while the take or the recording thread run take about twice as long. The lists' sending went
+//! from about 3 ms a frame to 5–6 (1) and 8–10 (2), and the hand-over's own fences from 0.3 to 3
+//! when the take ran under them (so the take starts behind them). What is left, card copies and
+//! sending together: about −0.3 ms a frame at 1 and −1 at 2; 3 lost (+0.8).
 //!
 //! The submitting thread meanwhile records the compare and sends the submission's lists. It
 //! waits for the take before anything writes a CPU side again: the placed copies' bytes (its
@@ -39,11 +56,24 @@ use super::*;
 use crate::shadow::{DirtyRanges, Shadow};
 use std::sync::Arc;
 
-/// `VICTORY_CARD_COPY_ASYNC=1`. Read once per submission by [`Host::card_before`].
-pub(super) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    crate::live_once!("VICTORY_CARD_COPY_ASYNC", ON, |live| crate::live::var_os(&live, "VICTORY_CARD_COPY_ASYNC")
-        .is_some_and(|v| v == "1"))
+/// `VICTORY_CARD_COPY_ASYNC`: 0 (off, the default), 1 (the sends beside the submitting thread),
+/// 2 (and the compare of a submission sent ahead, [`Compare`]), 3 (as 2, but the bytes taken on
+/// the submitting thread, in the hand-over: only the recording goes beside). Read once per
+/// submission by [`Host::card_before`].
+///
+/// Why 3: the take is bound by the bandwidth into the send memory. Beside the submitting thread
+/// it slowed that thread's own calls to the runtime about twice (the lists' sending, in the
+/// bench: 2.7 to 5.3–8.4 ms a frame), which took back most of what it saved.
+pub(super) fn level() -> u8 {
+    static LEVEL: OnceLock<u8> = OnceLock::new();
+    crate::live_once!("VICTORY_CARD_COPY_ASYNC", LEVEL, |live| {
+        match crate::live::var_os(&live, "VICTORY_CARD_COPY_ASYNC") {
+            Some(v) if v == "1" => 1,
+            Some(v) if v == "2" => 2,
+            Some(v) if v == "3" => 3,
+            _ => 0,
+        }
+    })
 }
 
 /// Whether this submission's sends can go beside the submitting thread (the switch read by the
@@ -59,26 +89,29 @@ pub(super) fn usable(host: &Host, stream_now: bool) -> bool {
 
 /// Since the last frame-rate line: sends handed over; nanoseconds of the submitting thread
 /// handing them over, and waiting for their takes; nanoseconds the taking and the recording
-/// threads worked; takes waited for at all.
-pub(super) static STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+/// threads worked; takes waited for at all; compares handed over (2), and the recording
+/// thread's nanoseconds on them (also in 4).
+pub(super) static STATS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
 /// The frame-rate line's words on it, if anything went beside the submitting thread.
 pub(super) fn line(frames: f64) {
-    let s: [u64; 6] = std::array::from_fn(|i| STATS[i].swap(0, Ordering::Relaxed));
-    if s[0] == 0 {
+    let s: [u64; 8] = std::array::from_fn(|i| STATS[i].swap(0, Ordering::Relaxed));
+    if s[0] == 0 && s[6] == 0 {
         return;
     }
     let ms = |ns: u64| ns as f64 / 1e6 / frames;
     tracing::info!(
         "copies in the card's memory beside the submitting thread (VICTORY_CARD_COPY_ASYNC), per frame: {:.1} sends, \
          {:.2} ms handing them over, {:.2} ms waiting for their takes ({:.1} waited), the taking thread {:.2} ms, \
-         the recording thread {:.2} ms",
+         the recording thread {:.2} ms ({:.1} compares behind the lists, {:.2} ms of it)",
         s[0] as f64 / frames,
         ms(s[1]),
         ms(s[2]),
         s[5] as f64 / frames,
         ms(s[3]),
         ms(s[4]),
+        s[6] as f64 / frames,
+        ms(s[7]),
     );
 }
 
@@ -90,10 +123,117 @@ pub(super) enum Pass {
     Runs { buf: u64, before: u64, size: u32, runs: Vec<crate::shadow::CardSpan> },
 }
 
-/// What a plan keeps of a send handed over: whether its bytes are taken, and, once its list is
-/// on the queue, the memory they were taken to (given back by `Host::card_done`).
+/// A command of the compare, noted on the submitting thread ([`Tape`]).
+enum Op {
+    /// The compare's root signature and pipeline (true: the batched one).
+    Root(bool),
+    Srv(u32, u64),
+    Uav(u32, u64),
+    /// Root constants (the first `n` of them) and a dispatch of `groups`.
+    Dispatch { constants: [u32; 9], n: u8, groups: u32 },
+    Barriers(Vec<ID3D12Resource>),
+}
+
+/// The compare's commands as [`record_card_compare`] makes them, played into its list by the
+/// recording thread ([`play`]): the same commands in the same order.
+#[derive(Default)]
+pub(super) struct Tape(std::cell::RefCell<Vec<Op>>);
+
+impl CardRec for Tape {
+    unsafe fn root(&self, _shared: &CardShared, batch: bool) {
+        self.0.borrow_mut().push(Op::Root(batch));
+    }
+
+    unsafe fn srv(&self, at: u32, gpu: u64) {
+        self.0.borrow_mut().push(Op::Srv(at, gpu));
+    }
+
+    unsafe fn uav(&self, at: u32, gpu: u64) {
+        self.0.borrow_mut().push(Op::Uav(at, gpu));
+    }
+
+    unsafe fn dispatch(&self, constants: &[u32], groups: u32) {
+        let mut kept = [0u32; 9];
+        assert!(constants.len() <= kept.len(), "the compare's constants are at most nine");
+        kept[..constants.len()].copy_from_slice(constants);
+        self.0.borrow_mut().push(Op::Dispatch { constants: kept, n: constants.len() as u8, groups });
+    }
+
+    unsafe fn uav_barriers(&self, targets: Vec<&ID3D12Resource>) {
+        self.0.borrow_mut().push(Op::Barriers(targets.into_iter().cloned().collect()));
+    }
+}
+
+/// Plays `tape` into `list`.
+///
+/// # Safety
+/// An open list; the buffers the tape names are live.
+unsafe fn play(tape: Tape, list: &ID3D12GraphicsCommandList, shared: &CardShared) {
+    // SAFETY: the caller's.
+    unsafe {
+        for op in tape.0.into_inner() {
+            match op {
+                Op::Root(batch) => list.root(shared, batch),
+                Op::Srv(at, gpu) => list.srv(at, gpu),
+                Op::Uav(at, gpu) => list.uav(at, gpu),
+                Op::Dispatch { constants, n, groups } => list.dispatch(&constants[..usize::from(n)], groups),
+                Op::Barriers(targets) => list.uav_barriers(targets.iter().collect()),
+            }
+        }
+    }
+}
+
+/// The compare of a submission sent ahead, noted on the submitting thread
+/// (`VICTORY_CARD_COPY_ASYNC=2`): its pooled list (the plan gives it back) and its commands.
+/// [`Host::put_compare`] puts it on the queue behind the submission's lists.
+pub(super) struct Compare {
+    list: Prelude,
+    tape: Tape,
+}
+
+// SAFETY: D3D12 objects are free-threaded; the tape is touched by one thread at a time (the
+// submitting thread notes it, the recording thread plays it).
+unsafe impl Send for Compare {}
+
+impl Compare {
+    pub(super) fn new(list: Prelude, tape: Tape) -> Compare {
+        Compare { list, tape }
+    }
+
+    /// Recorded into its list, closed (on whichever thread calls).
+    fn record(self) -> windows::core::Result<ID3D12CommandList> {
+        let Some(shared) = CARD_SHARED.get() else {
+            fail(format_args!("a compare of copies in the card's memory noted before it was made"));
+        };
+        let (allocator, list) = &self.list;
+        // SAFETY: the list's last run finished (it came back after its submission ran); the
+        // plan holds the buffers the tape names.
+        unsafe {
+            allocator.Reset()?;
+            list.Reset(allocator, None)?;
+            let timed = crate::cardmeter::begin(list, crate::cardmeter::Kind::Check);
+            play(self.tape, list, shared);
+            crate::cardmeter::end(list, timed);
+            list.Close()?;
+        }
+        list.cast()
+    }
+
+    /// Recorded here, for a submission not sent ahead (its place is in its lists' sending).
+    pub(super) fn record_here(self) -> ID3D12CommandList {
+        match self.record() {
+            Ok(list) => list,
+            Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
+        }
+    }
+}
+
+/// What a plan keeps of a send handed over: whether its bytes are taken (and, for the recording
+/// thread, what they were taken to), and, once its list is on the queue, the memory they were
+/// taken to (given back by `Host::card_done`).
 pub(super) struct Pending {
-    taken: Mutex<bool>,
+    /// Taken; what the taking thread made of the send, until the recording thread has it.
+    state: Mutex<(bool, Option<Took>)>,
     moved: std::sync::Condvar,
     kept: Mutex<(Option<send::Memory>, Vec<ID3D12Resource>)>,
 }
@@ -103,28 +243,67 @@ unsafe impl Send for Pending {}
 // SAFETY: as above.
 unsafe impl Sync for Pending {}
 
+/// What the taking thread made of a send: its memory, or, with none (none could be made), the
+/// bytes of the copies without a staging buffer snapshotted into uploads of their own.
+struct Took(Option<send::Own>, Vec<Fallback>);
+
+/// A copy's sends without send memory, as the submitting thread records them then.
+enum Fallback {
+    /// Copied from its staging buffer when the card runs the list.
+    Staging(Arc<Shadow>, DirtyRanges),
+    /// Its ranges' bytes, one after another in the upload.
+    Upload(Arc<Shadow>, DirtyRanges, ID3D12Resource),
+}
+
 impl Pending {
     fn new() -> Pending {
-        Pending { taken: Mutex::new(false), moved: std::sync::Condvar::new(), kept: Mutex::new((None, Vec::new())) }
+        Pending {
+            state: Mutex::new((false, None)),
+            moved: std::sync::Condvar::new(),
+            kept: Mutex::new((None, Vec::new())),
+        }
     }
 
     /// Waits until the send's bytes are out of the CPU sides: from then on they may be written.
     pub(super) fn wait_taken(&self) {
         let began = std::time::Instant::now();
-        let mut taken = self.taken.lock().unwrap_or_else(|e| e.into_inner());
-        if *taken {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.0 {
             return;
         }
         STATS[5].fetch_add(1, Ordering::Relaxed);
-        while !*taken {
-            taken = self.moved.wait(taken).unwrap_or_else(|e| e.into_inner());
+        while !state.0 {
+            state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
         }
         STATS[2].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
+    /// The bytes said taken before they are (mutant 1 of the tests).
+    #[cfg(test)]
     fn set_taken(&self) {
-        *self.taken.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).0 = true;
         self.moved.notify_all();
+    }
+
+    /// The taking thread's: what the bytes were taken to (and so, taken).
+    fn set_took(&self, took: Took) {
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.1 = Some(took);
+            state.0 = true;
+        }
+        self.moved.notify_all();
+    }
+
+    /// The recording thread's: waits for the take, and has what it made.
+    fn took(&self) -> Took {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(took) = state.1.take() {
+                return took;
+            }
+            state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
     }
 
     fn keep(&self, memory: Option<send::Memory>, uploads: Vec<ID3D12Resource>) {
@@ -141,7 +320,17 @@ impl Pending {
     }
 }
 
-/// One send handed over.
+/// A send's take, given to the taking thread as soon as its dirty ranges are gathered
+/// ([`Host::card_start_take`]).
+struct TakeJob {
+    dirty: Vec<(Arc<Shadow>, DirtyRanges)>,
+    pending: Arc<Pending>,
+}
+
+// SAFETY: as [`Job`].
+unsafe impl Send for TakeJob {}
+
+/// One send handed over, for the recording thread.
 struct Job {
     /// The fences' value for it.
     number: u64,
@@ -154,7 +343,7 @@ struct Job {
 }
 
 // SAFETY: D3D12 objects are free-threaded; a job is touched by one thread at a time (the
-// submitting thread, then the taking thread, then the recording thread).
+// submitting thread, then the recording thread).
 unsafe impl Send for Job {}
 
 /// The fences and the way to the threads (the recording thread holds the second queue).
@@ -163,28 +352,36 @@ struct Engine {
     a: ID3D12Fence,
     /// Signalled on our queue behind the list; the drawing queue waits for it.
     b: ID3D12Fence,
-    /// The last number given, and the way to the taking thread, together.
-    next: Mutex<(u64, std::sync::mpsc::Sender<Job>)>,
+    /// The way to the taking thread.
+    taking: Mutex<std::sync::mpsc::Sender<TakeJob>>,
+    /// The last number given, and the way to the recording thread, together: our queue gets its
+    /// waits in the order of the numbers (else a compare's wait would hold a send the drawing
+    /// queue waits for).
+    next: Mutex<(u64, std::sync::mpsc::Sender<Work>)>,
 }
 
-// SAFETY: free-threaded D3D12 objects; the sender is used under the mutex.
+// SAFETY: free-threaded D3D12 objects; the senders are used under their mutexes.
 unsafe impl Send for Engine {}
 // SAFETY: as above.
 unsafe impl Sync for Engine {}
 
-/// A job whose bytes are taken, for the recording thread: its send memory (or, with none, the
-/// uploads its copies come from).
-struct Taken(Job, Option<send::Own>, Vec<ID3D12Resource>);
+/// What the recording thread is given, in the order of the numbers.
+enum Work {
+    /// A send, recorded once its take is done.
+    Send(Job),
+    /// A compare at its number.
+    Compare(u64, Compare),
+}
 
-// SAFETY: as [`Job`]; the memory has one owner at a time.
-unsafe impl Send for Taken {}
+// SAFETY: as [`Job`] and [`Compare`].
+unsafe impl Send for Work {}
 
 /// What the recording thread holds: our queue, the fences, the way in.
 struct Ours {
     queue: ID3D12CommandQueue,
     a: ID3D12Fence,
     b: ID3D12Fence,
-    recording: std::sync::mpsc::Receiver<Taken>,
+    recording: std::sync::mpsc::Receiver<Work>,
 }
 
 // SAFETY: free-threaded D3D12 objects, used by the recording thread alone.
@@ -216,16 +413,12 @@ fn make_engine(host: &Host) -> Option<Engine> {
             return None;
         }
     };
-    let (to_taker, taking) = std::sync::mpsc::channel::<Job>();
-    let (to_recorder, recording) = std::sync::mpsc::channel::<Taken>();
+    let (to_taker, taking) = std::sync::mpsc::channel::<TakeJob>();
+    let (to_recorder, recording) = std::sync::mpsc::channel::<Work>();
     let taker = std::thread::Builder::new().name("victory-card-take".into()).spawn(move || {
         guarded("taking", || {
             for job in taking {
-                let (own, uploads) = take(job_host(), &job);
-                job.pending.set_taken();
-                if to_recorder.send(Taken(job, own, uploads)).is_err() {
-                    fail(format_args!("the thread recording copies in the card's memory is gone"));
-                }
+                take(job_host(), &job.dirty, &job.pending);
             }
         })
     });
@@ -237,8 +430,11 @@ fn make_engine(host: &Host) -> Option<Engine> {
     let recorder = std::thread::Builder::new().name("victory-card-record".into()).spawn(move || {
         let ours = ours;
         guarded("recording", || {
-            for Taken(job, own, uploads) in ours.recording.iter() {
-                record(job_host(), &ours.queue, &ours.a, &ours.b, job, own, uploads);
+            for work in ours.recording.iter() {
+                match work {
+                    Work::Send(job) => record(job_host(), &ours.queue, &ours.a, &ours.b, job),
+                    Work::Compare(number, compare) => record_compare(&ours.queue, &ours.a, &ours.b, number, compare),
+                }
             }
         })
     });
@@ -251,7 +447,7 @@ fn make_engine(host: &Host) -> Option<Engine> {
         "copies in the card's memory are taken and recorded beside the submitting thread, on a queue of their own \
          behind fences (VICTORY_CARD_COPY_ASYNC)"
     );
-    Some(Engine { a, b, next: Mutex::new((0, to_taker)) })
+    Some(Engine { a, b, taking: Mutex::new(to_taker), next: Mutex::new((0, to_recorder)) })
 }
 
 fn job_host() -> &'static Host {
@@ -274,7 +470,8 @@ fn guarded(what: &str, body: impl FnOnce()) {
 }
 
 /// For the tests: a deliberately broken engine (1: the take is said done before it is made;
-/// 2: the drawing queue does not wait for the list).
+/// 2: the drawing queue does not wait for the list; 3: nor for the compare; 4: the compare does
+/// not wait for the submission's lists).
 #[cfg(test)]
 pub(super) static MUTANT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
@@ -284,66 +481,100 @@ fn mutant() -> u8 {
 }
 
 /// The taking thread's part: the bytes out of the CPU sides. Without send memory (none could be
-/// made), the copies are recorded from the CPU sides as the submitting thread does then.
-fn take(host: &Host, job: &Job) -> (Option<send::Own>, Vec<ID3D12Resource>) {
+/// made), the copies without a staging buffer have their ranges snapshotted into uploads, as the
+/// submitting thread does then; the recording thread records their copies.
+fn take(host: &Host, dirty: &[(Arc<Shadow>, DirtyRanges)], pending: &Pending) {
     let began = std::time::Instant::now();
     #[cfg(test)]
     if mutant() == 1 {
-        job.pending.set_taken();
+        pending.set_taken();
         std::thread::sleep(std::time::Duration::from_millis(40));
     }
-    let own = send::take(host, &job.dirty, None);
+    let own = send::take(host, dirty, None);
     if let Some(own) = &own {
         own.copied();
     }
-    let mut uploads = Vec::new();
-    if own.is_none() && job.dirty.iter().any(|(_, ranges)| !ranges.is_empty()) {
-        let list = &job.list.1;
-        let mut sent = Vec::new();
-        // SAFETY: the job's open list, which only this thread touches now; live buffers, the
-        // ranges inside them.
-        unsafe {
-            for (shadow, ranges) in &job.dirty {
-                let Some((staging, before, _)) = shadow.card_sides() else {
-                    continue;
-                };
-                if ranges.is_empty() {
-                    continue;
-                }
-                if let Some(staging) = staging {
-                    for &(a, b) in ranges.iter() {
-                        list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
-                    }
-                } else {
-                    uploads.push(host.snapshot_card_ranges(list, shadow, ranges));
-                }
-                if before.is_some() && !sent.iter().any(|(raw, _)| *raw == shadow.buffer.as_raw()) {
-                    sent.push((
-                        shadow.buffer.as_raw(),
-                        transition(&shadow.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                    ));
-                }
+    let mut fallbacks = Vec::new();
+    if own.is_none() {
+        for (shadow, ranges) in dirty {
+            let Some((staging, _, _)) = shadow.card_sides() else {
+                continue;
+            };
+            if ranges.is_empty() {
+                continue;
             }
-            let sent: Vec<D3D12_RESOURCE_BARRIER> = sent.into_iter().map(|(_, b)| b).collect();
-            if !sent.is_empty() {
-                crate::barstat::rb(list, &sent);
+            if staging.is_some() {
+                fallbacks.push(Fallback::Staging(shadow.clone(), ranges.clone()));
+                continue;
             }
+            let bytes: usize = ranges.iter().map(|&(a, b)| b - a).sum();
+            let Some((upload, mapped)) = host.upload_buffer(bytes as u64) else {
+                fail(format_args!("could not snapshot {bytes} dirty bytes of a copy in the card's memory"));
+            };
+            let mut at = 0;
+            for &(a, b) in ranges.iter() {
+                // SAFETY: the ranges lie in the copy (or, without a mirror, are read from title
+                // memory); the upload has room for their sum.
+                unsafe { shadow.card_read(a, mapped.add(at), b - a) };
+                at += b - a;
+            }
+            fallbacks.push(Fallback::Upload(shadow.clone(), ranges.clone(), upload));
         }
     }
     STATS[3].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    (own, uploads)
+    pending.set_took(Took(own, fallbacks));
+}
+
+/// The copies of a send without send memory, into `list`, and the uploads they come from.
+///
+/// # Safety
+/// An open list; live buffers, the ranges inside them.
+unsafe fn record_fallbacks(list: &ID3D12GraphicsCommandList, fallbacks: Vec<Fallback>) -> Vec<ID3D12Resource> {
+    let mut uploads = Vec::new();
+    let mut sent: Vec<(*mut std::ffi::c_void, D3D12_RESOURCE_BARRIER)> = Vec::new();
+    // SAFETY: the caller's.
+    unsafe {
+        for fallback in fallbacks {
+            let shadow = match &fallback {
+                Fallback::Staging(shadow, ranges) => {
+                    let Some((Some(staging), _, _)) = shadow.card_sides() else {
+                        continue;
+                    };
+                    for &(a, b) in ranges.iter() {
+                        list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
+                    }
+                    shadow.clone()
+                }
+                Fallback::Upload(shadow, ranges, upload) => {
+                    let mut at = 0u64;
+                    for &(a, b) in ranges.iter() {
+                        list.CopyBufferRegion(&shadow.buffer, a as u64, upload, at, (b - a) as u64);
+                        at += (b - a) as u64;
+                    }
+                    uploads.push(upload.clone());
+                    shadow.clone()
+                }
+            };
+            let hashed = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
+            if hashed && !sent.iter().any(|(raw, _)| *raw == shadow.buffer.as_raw()) {
+                sent.push((
+                    shadow.buffer.as_raw(),
+                    transition(&shadow.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                ));
+            }
+        }
+        let sent: Vec<D3D12_RESOURCE_BARRIER> = sent.into_iter().map(|(_, b)| b).collect();
+        if !sent.is_empty() {
+            crate::barstat::rb(list, &sent);
+        }
+    }
+    uploads
 }
 
 /// The recording thread's part: the list recorded and put on our queue between the fences.
-fn record(
-    host: &Host,
-    queue: &ID3D12CommandQueue,
-    a: &ID3D12Fence,
-    b: &ID3D12Fence,
-    job: Job,
-    own: Option<send::Own>,
-    uploads: Vec<ID3D12Resource>,
-) {
+fn record(host: &Host, queue: &ID3D12CommandQueue, a: &ID3D12Fence, b: &ID3D12Fence, job: Job) {
+    // (The take, started before this send was handed over, is done first.)
+    let Took(own, fallbacks) = job.pending.took();
     let began = std::time::Instant::now();
     let Some(shared) = CARD_SHARED.get() else {
         fail(format_args!("copies in the card's memory handed over before their compare was made"));
@@ -353,9 +584,13 @@ fn record(
     // holds the copies, the job the memory), the ranges inside them; our queue and fences.
     let recorded = unsafe {
         (|| -> windows::core::Result<()> {
-            if let Some(own) = &own {
-                own.record(host, list, &job.dirty, |_| false, None);
-            }
+            let uploads = match &own {
+                Some(own) => {
+                    own.record(host, list, &job.dirty, |_| false, None);
+                    Vec::new()
+                }
+                None => record_fallbacks(list, fallbacks),
+            };
             let mut bound_batch: Option<bool> = None;
             let differs_gpu = shared.differs.0.GetGPUVirtualAddress();
             let jobs_gpu = shared.jobs.0.GetGPUVirtualAddress();
@@ -411,7 +646,83 @@ fn record(
     STATS[4].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
 }
 
+/// The recording thread's part of a compare: recorded, and put on our queue between the
+/// fences at `number`.
+fn record_compare(queue: &ID3D12CommandQueue, a: &ID3D12Fence, b: &ID3D12Fence, number: u64, compare: Compare) {
+    let began = std::time::Instant::now();
+    let recorded = compare.record().and_then(|list| {
+        #[cfg(test)]
+        if mutant() == 3 {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        // SAFETY: our queue and fences; a closed list whose buffers the plan holds.
+        unsafe {
+            #[cfg(test)]
+            let wait = mutant() != 4;
+            #[cfg(not(test))]
+            let wait = true;
+            if wait {
+                queue.Wait(a, number)?;
+            }
+            queue.ExecuteCommandLists(&[Some(list)]);
+            queue.Signal(b, number)
+        }
+    });
+    if let Err(e) = recorded {
+        fail(format_args!("the compare of host copies in the card's memory could not be put beside the submitting thread ({e})"));
+    }
+    let took = began.elapsed().as_nanos() as u64;
+    STATS[4].fetch_add(took, Ordering::Relaxed);
+    STATS[6].fetch_add(1, Ordering::Relaxed);
+    STATS[7].fetch_add(took, Ordering::Relaxed);
+}
+
 impl Host {
+    /// A send's take, given to the taking thread as soon as its dirty ranges are gathered (and
+    /// numbered), where `Host::card_take_prepared` would have taken it: it runs while this thread
+    /// plans the hash passes and the compare and sends the lists. The send is handed over next
+    /// ([`Host::card_hand_over`]).
+    pub(super) fn card_start_take(&self, dirty: &[(Arc<Shadow>, DirtyRanges)]) -> Arc<Pending> {
+        let Some(engine) = engine(self) else {
+            fail(format_args!("copies in the card's memory handed over with no engine"));
+        };
+        let pending = Arc::new(Pending::new());
+        let job = TakeJob { dirty: dirty.to_vec(), pending: pending.clone() };
+        if engine.taking.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_err() {
+            fail(format_args!("the thread taking copies in the card's memory is gone"));
+        }
+        pending
+    }
+
+    /// A compare noted for the recording thread (`VICTORY_CARD_COPY_ASYNC=2`), put where its
+    /// list would have gone, behind the submission's lists on the drawing queue: a signal of
+    /// fence A and a wait for fence B at its number. Called by the submitting thread after the
+    /// lists' last `ExecuteCommandLists` and before the submission's own signal.
+    pub(super) fn put_compare(&self, compare: Compare) {
+        let Some(engine) = engine(self) else {
+            fail(format_args!("a compare of copies in the card's memory handed over with no engine"));
+        };
+        let mut next = engine.next.lock().unwrap_or_else(|e| e.into_inner());
+        next.0 += 1;
+        let number = next.0;
+        // SAFETY: our fences, the host's queue.
+        let put = unsafe {
+            self.queue.Signal(&engine.a, number).and_then(|()| {
+                #[cfg(test)]
+                if mutant() == 3 {
+                    return Ok(());
+                }
+                self.queue.Wait(&engine.b, number)
+            })
+        };
+        if let Err(e) = put {
+            fail(format_args!("the queue could not be told to wait for the compare of copies in the card's memory ({e})"));
+        }
+        if next.1.send(Work::Compare(number, compare)).is_err() {
+            fail(format_args!("the thread recording copies in the card's memory is gone"));
+        }
+    }
+
     /// The submitting thread's part of a send handed over ([`card_async`]): the hash passes
     /// planned (`out_counted` as `Host::card_record` keeps it), a pooled list taken and begun,
     /// and the fences put on the drawing queue in the list's place. The caller holds the order
@@ -420,6 +731,8 @@ impl Host {
         &self,
         dirty: &[(Arc<Shadow>, DirtyRanges)],
         whole: &[Arc<Shadow>],
+        started: Option<Arc<Pending>>,
+        here: bool,
         out_counted: &mut bool,
     ) -> (Prelude, Arc<Pending>) {
         let began = std::time::Instant::now();
@@ -438,6 +751,51 @@ impl Host {
         let Some(sync) = sync else {
             fail(format_args!("no host list to bring host copies in the card's memory up to date"));
         };
+        // The calls to the runtime first: made while the take runs, they took several times as
+        // long (the bench: 0.4 ms a send, against 0.1).
+        let (allocator, list) = &sync;
+        // SAFETY: the list's last run finished (it came back after its submission ran).
+        let timed = unsafe {
+            let reset = allocator.Reset().and_then(|()| list.Reset(allocator, None));
+            if let Err(e) = reset {
+                fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
+            }
+            crate::cardmeter::begin(list, crate::cardmeter::Kind::Sync)
+        };
+        #[cfg(test)]
+        PARTS[0].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        // (Held until the job is on its way: the recording thread gets the numbers in order.)
+        let mut next = engine.next.lock().unwrap_or_else(|e| e.into_inner());
+        next.0 += 1;
+        let number = next.0;
+        // SAFETY: our fences, the host's queue.
+        let put = unsafe {
+            before_send(&self.queue);
+            self.queue.Signal(&engine.a, number).and_then(|()| {
+                #[cfg(test)]
+                if mutant() == 2 {
+                    return Ok(());
+                }
+                self.queue.Wait(&engine.b, number)
+            })
+        };
+        if let Err(e) = put {
+            fail(format_args!("the queue could not be told to wait for copies in the card's memory ({e})"));
+        }
+        #[cfg(test)]
+        PARTS[1].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        // The take, while this thread plans the hash passes (and then the compare); or here (3).
+        let pending = match started {
+            Some(pending) => pending,
+            None if here => {
+                let pending = Arc::new(Pending::new());
+                take(self, dirty, &pending);
+                pending
+            }
+            None => self.card_start_take(dirty),
+        };
+        #[cfg(test)]
+        PARTS[2].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         // The counts and the hash passes, as the list's recording makes them on this thread.
         for (_shadow, ranges) in dirty {
             let bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
@@ -487,44 +845,25 @@ impl Host {
                 passes.push(Pass::Runs { buf, before, size: size as u32, runs });
             }
         }
-        let (allocator, list) = &sync;
-        // SAFETY: the list's last run finished (it came back after its submission ran).
-        let timed = unsafe {
-            let reset = allocator.Reset().and_then(|()| list.Reset(allocator, None));
-            if let Err(e) = reset {
-                fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
-            }
-            crate::cardmeter::begin(list, crate::cardmeter::Kind::Sync)
-        };
-        let pending = Arc::new(Pending::new());
-        let job = Job { number: 0, dirty: dirty.to_vec(), list: sync.clone(), timed, passes, pending: pending.clone() };
-        {
-            let mut next = engine.next.lock().unwrap_or_else(|e| e.into_inner());
-            next.0 += 1;
-            let number = next.0;
-            // SAFETY: our fences, the host's queue.
-            let put = unsafe {
-                before_send(&self.queue);
-                self.queue.Signal(&engine.a, number).and_then(|()| {
-                    #[cfg(test)]
-                    if mutant() == 2 {
-                        return Ok(());
-                    }
-                    self.queue.Wait(&engine.b, number)
-                })
-            };
-            if let Err(e) = put {
-                fail(format_args!("the queue could not be told to wait for copies in the card's memory ({e})"));
-            }
-            if next.1.send(Job { number, ..job }).is_err() {
-                fail(format_args!("the thread taking copies in the card's memory is gone"));
-            }
+        #[cfg(test)]
+        PARTS[3].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let job = Job { number, dirty: dirty.to_vec(), list: sync.clone(), timed, passes, pending: pending.clone() };
+        if next.1.send(Work::Send(job)).is_err() {
+            fail(format_args!("the thread recording copies in the card's memory is gone"));
         }
+        drop(next);
+        #[cfg(test)]
+        PARTS[4].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         (sync, pending)
     }
 }
+
+/// Tests: the hand-over's time, cumulated at its steps (the list popped, reset and begun; the
+/// fences on the queue; the take started; the passes planned; the job sent).
+#[cfg(test)]
+pub(super) static PARTS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// The fence the drawing queue waits for, and the last value handed over (tests).
 #[cfg(test)]
