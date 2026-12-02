@@ -1624,6 +1624,7 @@ const INTEGRATION_CANDIDATES: &[(&str, &str)] = &[
     // copygap (live)
     ("VICTORY_TAKE_BLOCKS", "0"),
     ("VICTORY_TEXTURE_BACKOFF", "0"),
+    ("VICTORY_BESIDE_PARTS", "0"),
 ];
 
 /// [`INTEGRATION_CANDIDATES`] as `NAME=value` (`NAME=[default]` when unset), from `value` (an
