@@ -792,6 +792,7 @@ fn adaptive() -> Option<&'static crate::cardadmit::Settings> {
                     floor = s.floor,
                     textures_mb = s.texture_reserve >> 20,
                     yield_to_textures = s.yield_to_textures,
+                    windows_yield = s.windows_yield,
                     "card copies admitted by the card's room (VICTORY_CARD_BUFFERS_ADAPTIVE=1) instead of the fixed cap"
                 );
             }

@@ -104,9 +104,13 @@ pub(crate) struct Settings {
     /// Whether windows (`VICTORY_CARD_BUFFERS_ADAPTIVE_WINDOWS`) yield too
     /// (`VICTORY_CARD_BUFFERS_ADAPTIVE_WINDOWS_YIELD=0`: they do not, and weigh only
     /// [`Settings::texture_reserve`]; on by default, as in `fb7fdac`..`caa5360`). A window turned
-    /// down is not asked again while it is used (`card_reask` asks title buffers alone), so one
-    /// turned down in the world-load burst's few seconds of Yield can stay in the PC's memory, read
-    /// over the bus, for the whole session ([`for_windows`]).
+    /// down is not asked again while it is used (`card_reask` asks title buffers alone; only
+    /// `VICTORY_CARD_WINDOWS_LATE` gives one-sided windows a side later), so one turned down in the
+    /// world-load burst's few seconds of Yield can stay in the PC's memory, read over the bus, for
+    /// the whole session ([`for_windows`]). With it off, windows may take the room under the line
+    /// during Yield while title buffers get only the floor, so title buffers asked again after the
+    /// burst find less room: the trade is windows (larger, read more) over title buffers. It does
+    /// nothing with `VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_YIELD=0` (no Yield is ever reported).
     pub windows_yield: bool,
 }
 
@@ -1029,6 +1033,8 @@ mod tests {
         let w = Card { used: 9_000 * MIB, ..smoke_windows() };
         assert_eq!(admit(&d, Some(&w), for_windows(&d, Pressure::Yield), 64 * MIB), Verdict::Pressure);
         assert_eq!(admit(&off, Some(&w), for_windows(&off, Pressure::Yield), 64 * MIB), Verdict::Admit);
+        // The switch lives in `for_windows` alone: `admit` itself (title buffers) still yields.
+        assert_eq!(admit(&off, Some(&w), Pressure::Yield, 64 * MIB), Verdict::Pressure);
         // ...and still not into the texture reserve: at the smoke run's 04:57:28 use the line
         // (room line less targets, face margin and the 512 MiB reserve) is reached.
         let at = smoke_windows();
