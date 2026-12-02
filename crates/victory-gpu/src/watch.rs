@@ -8064,10 +8064,15 @@ mod beside_parts_tests {
                     // Put into, then opened by a fault elsewhere in it.
                     let b = next(&mut seed) % BLOCKS;
                     put(&mut seed, b, 0, 8, &mut parts);
+                    crate::titlewrite::ON_IN_TEST.set(false);
+                    // (The fault's handler reads the switch on this thread:
+                    // without the fences an optimized build may drop the
+                    // store of `false` before the store that faults.)
+                    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
                     // SAFETY: the view; the fault's handler opens the block
                     // (stores are not put beside the guard for this one).
-                    crate::titlewrite::ON_IN_TEST.set(false);
                     unsafe { ((one + b * BLOCK + BLOCK - 8) as *mut u8).write_volatile(round as u8 ^ 0x3c) };
+                    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
                     crate::titlewrite::ON_IN_TEST.set(true);
                     whole[b] = true;
                 }
