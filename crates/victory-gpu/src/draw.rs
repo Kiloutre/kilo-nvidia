@@ -5179,6 +5179,10 @@ impl State {
         }
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        if self.sky_miss_dark(list, p) {
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+        }
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on(role)
             && ![x, y, z].contains(&0)
@@ -5205,17 +5209,74 @@ impl State {
     }
 
     /// Whether this dispatch of `p` is the reflections' miss program for opaque or transparent
-    /// surfaces, which is left out (`VICTORY_RAYMISS_KEEP=1`: run, as before). Without the
-    /// ray-tracing structures nearly every ray the screen-space march does not resolve reaches it,
-    /// and it gives each the sky's light: on floors seen at a grazing angle, a white grain the
-    /// title's denoiser cannot smooth (play session 2026-11-27, the house's parquet). Left out,
-    /// those rays keep what the screen-space passes found. Water's are kept: without them its
-    /// reflections hold earlier frames' bytes.
-    fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
-        static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        !*KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
-            && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
+    /// surfaces (not water's), which [`sky_miss`] says what to do with.
+    fn sky_miss_of(&self, p: &HostPipeline) -> bool {
+        p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
             && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+    }
+
+    /// Whether this dispatch of `p` is the reflections' miss program for opaque or transparent
+    /// surfaces and is left out ([`SkyMiss::LeftOut`], the default). Water's are kept: without
+    /// them its reflections hold earlier frames' bytes.
+    fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
+        self.sky_miss_of(p) && sky_miss() == SkyMiss::LeftOut
+    }
+
+    /// After a dispatch of `p` that is the reflections' miss program for opaque or transparent
+    /// surfaces, with [`SkyMiss::Dark`]: its rays' image made black (`crate::ambient::dark_after`).
+    /// Whether it recorded anything (the list's compute root signature and pipeline are then
+    /// another's).
+    fn sky_miss_dark(&self, list: &HostList, p: &HostPipeline) -> bool {
+        if !self.sky_miss_of(p) || sky_miss() != SkyMiss::Dark {
+            return false;
+        }
+        let Some((desc, image)) = self.miss_image(p) else {
+            static MISSED: AtomicU64 = AtomicU64::new(0);
+            if MISSED.fetch_add(1, Ordering::Relaxed) == 0 {
+                tracing::info!(program = %p.name, "VICTORY_RAYMISS_DARK: a miss program whose rays' image was not found keeps the sky (counted once)");
+            }
+            return false;
+        };
+        crate::ambient::dark_after(list, &desc, image)
+    }
+
+    /// The rays' image the miss program `p` writes, as [`Self::ambient`] finds it: the view at
+    /// `crate::ambient::MISS_LIGHT`, or where that place has none, the first 2D R11G11B10 image
+    /// among its tables. Its texture's description and its view in the heap the list has set
+    /// (the tables `bind` made for it).
+    fn miss_image(&self, p: &HostPipeline) -> Option<(D3D12_RESOURCE_DESC, D3D12_GPU_DESCRIPTOR_HANDLE)> {
+        let t = p.stages.first()?.translated();
+        let heap = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This).host()).flatten()?;
+        let entry = |(slot, offset): (u8, u32)| {
+            t.used.iter().find(|u| {
+                u.kind == ResourceType::Uav
+                    && u.root == RootType::Table
+                    && (u.slot, u.table_offset_dwords) == (slot, offset)
+            })?;
+            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                return None;
+            };
+            let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+            let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+            let View::Unordered(resource, ..) = view else {
+                return None;
+            };
+            let start = match self.ambient_tables.iter().find(|m| m.0 == slot) {
+                Some(m) => m.1,
+                None => self.user_value(true, slot, RootType::Table, 0),
+            };
+            let host = crate::resource::host_resource(resource as This)?;
+            // SAFETY: a live resource.
+            let desc = unsafe { host.GetDesc() };
+            Some((desc, heap.gpu_handle((start + offset * 4) / 32)))
+        };
+        entry(crate::ambient::MISS_LIGHT).or_else(|| {
+            t.used
+                .iter()
+                .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table)
+                .filter_map(|u| entry((u.slot, u.table_offset_dwords)))
+                .find(|(d, _)| d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 26)
+        })
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
@@ -7023,7 +7084,7 @@ impl State {
             return false;
         };
         if kind == DISPATCH && self.sky_miss_left_out(p) {
-            once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_KEEP=1 runs it)");
+            once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_KEEP=1 runs it; VICTORY_RAYMISS_DARK=1 runs it and makes its image black)");
             return false;
         }
         // Indirect rectangles (the title's tiled lighting, 256
@@ -7319,7 +7380,15 @@ impl State {
         // The stand-in for reflections after the program that gives rays
         // that found nothing the sky (`crate::ambient`, `Role::Miss`): the
         // execution held back is recorded first. (Not after one joined to
-        // the run before: the tables noted are another program's.)
+        // the run before: the tables noted are another program's.) With
+        // VICTORY_RAYMISS_DARK=1 its image is made black first (`sky_miss_dark`).
+        if kind == DISPATCH && !joined && self.sky_miss_of(p) && sky_miss() == SkyMiss::Dark {
+            unsettle_indirect(list);
+            if self.sky_miss_dark(list, p) {
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+            }
+        }
         if kind == DISPATCH
             && !joined
             && let Some(role @ crate::ambient::Role::Miss) = p.stages.first().and_then(|s| s.shader.ambient)
@@ -7362,6 +7431,76 @@ fn unsettle_indirect(list: &HostList) {
 /// rehydration stage of the structure builder ran up to 64 times its threads
 /// and stored over the structures after its own (runs light-1 to light-9).
 const THREAD_DIMENSIONS: u32 = 0x20;
+
+/// What is done with the reflections' miss program (`CS_RayMiss`) for opaque and transparent
+/// surfaces. Without the ray-tracing structures nearly every ray the screen-space march does not
+/// resolve reaches it, and it gives each the sky's light.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SkyMiss {
+    /// Left out (the default): no white grain, but nothing writes those rays' texels, so they
+    /// keep what the image last held. A still camera shows earlier views on floors, an orange
+    /// smear of the opening's close-up in the kitchen (analysis/floor-reflection-bug-20261202.md).
+    LeftOut,
+    /// Run, as the title has it (`VICTORY_RAYMISS_KEEP=1`): the sky's light, on floors seen at a
+    /// grazing angle a white grain the title's denoiser cannot smooth (play session 2026-11-27,
+    /// the house's parquet).
+    Run,
+    /// Run, then its rays' image made black (`VICTORY_RAYMISS_DARK=1`): those rays reflect
+    /// nothing, every frame; the screen-space resolve after it still writes what it found.
+    Dark,
+}
+
+/// [`SkyMiss`] from its two switches: `VICTORY_RAYMISS_KEEP` wins (run as the title has it).
+fn sky_miss_from(keep: bool, dark: bool) -> SkyMiss {
+    match (keep, dark) {
+        (true, _) => SkyMiss::Run,
+        (false, true) => SkyMiss::Dark,
+        (false, false) => SkyMiss::LeftOut,
+    }
+}
+
+/// [`SkyMiss`] for this frame: both switches are live (the live file, the menu), read at the
+/// first miss dispatch of each frame and kept for the frame's others.
+fn sky_miss() -> SkyMiss {
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    sky_miss_cached(&SEEN, crate::frame::current(), sky_miss_read)
+}
+
+/// [`SkyMiss`] from the switches as they are now (start values, or the live settings').
+fn sky_miss_read() -> SkyMiss {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static DARK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let keep = crate::live_once!("VICTORY_RAYMISS_KEEP", KEEP, |live| {
+        crate::switch::value_is_on(crate::live::var_os(&live, "VICTORY_RAYMISS_KEEP").as_deref())
+    });
+    let dark = crate::live_once!("VICTORY_RAYMISS_DARK", DARK, |live| {
+        crate::switch::value_is_on(crate::live::var_os(&live, "VICTORY_RAYMISS_DARK").as_deref())
+    });
+    sky_miss_from(keep, dark)
+}
+
+/// `read()` once for `frame`, kept in `seen` (the frame, shifted, and the mode's code, 1 to 3:
+/// 0 is nothing kept yet) for that frame's other calls.
+fn sky_miss_cached(seen: &AtomicU64, frame: u64, read: impl FnOnce() -> SkyMiss) -> SkyMiss {
+    let stamp = frame << 2;
+    let was = seen.load(Ordering::Relaxed);
+    if was & !3 == stamp {
+        match was & 3 {
+            1 => return SkyMiss::LeftOut,
+            2 => return SkyMiss::Run,
+            3 => return SkyMiss::Dark,
+            _ => {}
+        }
+    }
+    let mode = read();
+    let code = match mode {
+        SkyMiss::LeftOut => 1,
+        SkyMiss::Run => 2,
+        SkyMiss::Dark => 3,
+    };
+    seen.store(stamp | code, Ordering::Relaxed);
+    mode
+}
 
 /// `VICTORY_THREAD_DIMENSIONS=0`: such counts are taken for groups, as before.
 fn thread_dimensions() -> bool {
@@ -10017,5 +10156,82 @@ void cs(uint3 tid : SV_DispatchThreadID) {
         unsafe {
             VirtualFree(base as *mut _, 0, MEM_RELEASE);
         }
+    }
+}
+
+#[cfg(test)]
+mod sky_miss_tests {
+    use super::{SkyMiss, sky_miss_cached, sky_miss_from, sky_miss_read};
+    use std::cell::Cell;
+    use std::ffi::OsStr;
+    use std::sync::atomic::AtomicU64;
+
+    /// The two switches: KEEP wins, DARK only when KEEP is off, left out by default.
+    #[test]
+    fn keep_wins_dark_second_left_out_by_default() {
+        assert_eq!(sky_miss_from(false, false), SkyMiss::LeftOut);
+        assert_eq!(sky_miss_from(false, true), SkyMiss::Dark);
+        assert_eq!(sky_miss_from(true, false), SkyMiss::Run);
+        assert_eq!(sky_miss_from(true, true), SkyMiss::Run);
+        // A switch's value as `crate::switch` takes it: set and not `0`.
+        let on = |v: Option<&str>| crate::switch::value_is_on(v.map(OsStr::new));
+        assert!(!on(None));
+        assert!(!on(Some("0")));
+        assert!(on(Some("1")));
+        assert!(on(Some("yes")));
+    }
+
+    /// Read once a frame: the frame's other miss dispatches take the same mode without reading,
+    /// and the next frame reads again (a live change takes effect at the next frame).
+    #[test]
+    fn read_once_a_frame() {
+        let seen = AtomicU64::new(0);
+        let count = Cell::new(0);
+        let reads = &count;
+        let read = |mode| {
+            move || {
+                reads.set(reads.get() + 1);
+                mode
+            }
+        };
+        // Frame 0 is a frame like any other (the cache starts empty).
+        assert_eq!(sky_miss_cached(&seen, 0, read(SkyMiss::LeftOut)), SkyMiss::LeftOut);
+        assert_eq!(sky_miss_cached(&seen, 0, read(SkyMiss::Dark)), SkyMiss::LeftOut);
+        assert_eq!(reads.get(), 1);
+        for (frame, mode) in [(1, SkyMiss::Dark), (2, SkyMiss::Run), (3, SkyMiss::LeftOut), (7, SkyMiss::Dark)] {
+            assert_eq!(sky_miss_cached(&seen, frame, read(mode)), mode, "frame {frame}");
+            for _ in 0..3 {
+                assert_eq!(sky_miss_cached(&seen, frame, read(SkyMiss::Run)), mode, "frame {frame}, again");
+            }
+        }
+        assert_eq!(reads.get(), 5);
+        // No frame looks like an empty cache (frame 0's stamp is 0, as the empty cache's).
+        let seen = AtomicU64::new(0);
+        assert_eq!(sky_miss_cached(&seen, 0, read(SkyMiss::Dark)), SkyMiss::Dark);
+        assert_eq!(sky_miss_cached(&seen, 0, read(SkyMiss::Run)), SkyMiss::Dark);
+        let seen = AtomicU64::new(0);
+        assert_eq!(sky_miss_cached(&seen, u64::MAX, read(SkyMiss::Run)), SkyMiss::Run);
+        assert_eq!(sky_miss_cached(&seen, u64::MAX, read(SkyMiss::Dark)), SkyMiss::Run);
+        assert_eq!(sky_miss_cached(&seen, 0, read(SkyMiss::Dark)), SkyMiss::Dark);
+    }
+
+    /// Both switches are read live: the menu (as the live file) turns each on and off.
+    #[test]
+    fn both_switches_are_live() {
+        if std::env::var_os("VICTORY_RAYMISS_KEEP").is_some() || std::env::var_os("VICTORY_RAYMISS_DARK").is_some() {
+            return;
+        }
+        assert_eq!(sky_miss_read(), SkyMiss::LeftOut);
+        crate::live::menu_set("VICTORY_RAYMISS_DARK", "1");
+        assert_eq!(sky_miss_read(), SkyMiss::Dark);
+        crate::live::menu_set("VICTORY_RAYMISS_KEEP", "1");
+        assert_eq!(sky_miss_read(), SkyMiss::Run);
+        crate::live::menu_set("VICTORY_RAYMISS_KEEP", "0");
+        assert_eq!(sky_miss_read(), SkyMiss::Dark);
+        crate::live::menu_set("VICTORY_RAYMISS_DARK", "0");
+        assert_eq!(sky_miss_read(), SkyMiss::LeftOut);
+        crate::live::menu_set("VICTORY_RAYMISS_DARK", "");
+        crate::live::menu_set("VICTORY_RAYMISS_KEEP", "");
+        assert_eq!(sky_miss_read(), SkyMiss::LeftOut);
     }
 }

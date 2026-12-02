@@ -902,6 +902,99 @@ pub(crate) fn neutral_after(list: &HostList, role: Role, desc: &D3D12_RESOURCE_D
     true
 }
 
+/// `VICTORY_RAYMISS_DARK=1` (`draw.rs`, `sky_miss`): every texel of the reflections' rays' image
+/// (R11G11B10, half the picture's size) black, right after the title's miss program for opaque or
+/// transparent surfaces wrote it. The screen-space resolve that comes next still writes what it
+/// found over it, as after [`after`]'s estimate (which also writes every texel there).
+const DARK_SOURCE: &str = r#"
+#define RS "DescriptorTable(UAV(u0))"
+RWTexture2D<float3> reflected : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void dark(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    reflected.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    reflected[at.xy] = float3(0, 0, 0);
+}
+"#;
+
+struct DarkPass {
+    root: ID3D12RootSignature,
+    pipeline: ID3D12PipelineState,
+}
+
+fn make_dark(device: &ID3D12Device) -> windows::core::Result<DarkPass> {
+    let code = crate::host::compile(DARK_SOURCE, s!("dark"), s!("cs_5_1"))?;
+    // SAFETY: the shader contains its root signature; the code lives through creation.
+    unsafe {
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        };
+        Ok(DarkPass { root, pipeline: device.CreateComputePipelineState(&desc)? })
+    }
+}
+
+/// Records the dark pass over `image` (a UAV of a `size` texture in the view heap `l` has set),
+/// between UAV barriers: the title's program wrote it just before, and the resolve reads it next.
+///
+/// # Safety
+/// `l` is open, with a shader-visible view heap set that holds `image`; the texture is in the
+/// unordered access state and lives until the list has run.
+unsafe fn record_dark(l: &ID3D12GraphicsCommandList, pass: &DarkPass, image: D3D12_GPU_DESCRIPTOR_HANDLE, size: [u32; 2]) {
+    // SAFETY: as the caller promises.
+    unsafe {
+        uav_barrier(l);
+        l.SetComputeRootSignature(&pass.root);
+        l.SetComputeRootDescriptorTable(0, image);
+        l.SetPipelineState(&pass.pipeline);
+        l.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
+        uav_barrier(l);
+    }
+}
+
+/// After a dispatch of the miss program for opaque or transparent surfaces with
+/// `VICTORY_RAYMISS_DARK=1`: its rays' image (`image`, of `desc`) made black, so the rays that
+/// found nothing reflect nothing, every frame. Left out instead (the default), they kept what
+/// the image last held: a still camera showed earlier views on floors
+/// (analysis/floor-reflection-bug-20261202.md); run as the title has it, the sky's white grain.
+/// Replaces the list's compute root signature and pipeline; false if it recorded nothing.
+pub(crate) fn dark_after(list: &HostList, desc: &D3D12_RESOURCE_DESC, image: D3D12_GPU_DESCRIPTOR_HANDLE) -> bool {
+    if !dark_image(desc) {
+        return false;
+    }
+    static PASS: OnceLock<Option<DarkPass>> = OnceLock::new();
+    let Some(pass) = PASS.get_or_init(|| {
+        make_dark(&host()?.device)
+            .inspect_err(|error| tracing::warn!(%error, "no dark pass for the reflections' miss (VICTORY_RAYMISS_DARK)"))
+            .ok()
+    }) else {
+        return false;
+    };
+    let size = [desc.Width as u32, desc.Height];
+    // SAFETY: the title's program has just written this view's texture through it (so it is in
+    // the unordered access state), with the list's view heap set; the title's dispatch holds it.
+    unsafe { record_dark(&list.list, pass, image, size) };
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::info!(?size, "reflections' miss image made black after the title's miss program (VICTORY_RAYMISS_DARK=1)"));
+    true
+}
+
+/// Whether `desc` is an image the dark pass may write: the rays' image's kind (2D,
+/// R11G11B10_FLOAT, one sample, one slice), of a size a dispatch can cover.
+fn dark_image(desc: &D3D12_RESOURCE_DESC) -> bool {
+    desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT
+        && desc.SampleDesc.Count == 1
+        && desc.DepthOrArraySize == 1
+        && desc.Width > 0
+        && desc.Width <= u64::from(u32::MAX)
+        && desc.Height > 0
+}
+
 /// Whether the light of a frame has been kept: the estimate has something
 /// to begin with.
 static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1348,6 +1441,104 @@ mod tests {
             for pixel in &pixels[..7] { neutral(*pixel); }
             assert_eq!(pixels[7], sentinel, "pixels outside the declared size stay intact");
             eprintln!("depth-free ambient readback: {:?}", rgb(pixels[0]));
+        }
+    }
+
+    /// `VICTORY_RAYMISS_DARK`'s pass: every texel of a rays' image that held earlier bytes (an
+    /// orange smear, and the sky's white) is black after it, the last partial groups of eight
+    /// included; only the rays' image's kind is written.
+    #[test]
+    fn dark_pass_makes_every_texel_of_the_rays_image_black() {
+        use crate::indirect::tests::WarpHarness;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_SAMPLE_DESC};
+
+        let image_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 11, Height: 3, DepthOrArraySize: 1, MipLevels: 1,
+            Format: DXGI_FORMAT_R11G11B10_FLOAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        assert!(dark_image(&image_desc));
+        for bad in [
+            D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R32_UINT, ..image_desc },
+            D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..image_desc },
+            D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..image_desc },
+            D3D12_RESOURCE_DESC { Width: 0, ..image_desc },
+            D3D12_RESOURCE_DESC { Height: 0, ..image_desc },
+        ] {
+            assert!(!dark_image(&bad));
+        }
+
+        let mut gpu = WarpHarness::new().expect("a D3D12 WARP adapter");
+        let pass = make_dark(&gpu.device).unwrap();
+        const ROW: usize = 256 / 4;
+        let (initial, initial_bytes, _) = gpu.shared_buffer(3 * 256);
+        let (before, before_bytes, _) = gpu.shared_buffer(3 * 256);
+        let (after, after_bytes, _) = gpu.shared_buffer(3 * 256);
+        // R11G11B10: orange (4, 1, 0.25) and the sky's white (16, 16, 16), by turns.
+        let orange = (17u32 << 6) | ((15u32 << 6) << 11) | ((13u32 << 5) << 22);
+        let white = (19u32 << 6) | ((19u32 << 6) << 11) | ((19u32 << 5) << 22);
+        let stale: Vec<u32> = (0..3 * ROW).map(|i| if i % 2 == 0 { orange } else { white }).collect();
+        // SAFETY: live mapped buffers and D3D12 objects, all kept until the submitted command
+        // list completes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(stale.as_ptr(), initial_bytes.cast(), stale.len());
+            let mut texture = None;
+            gpu.device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &image_desc,
+                D3D12_RESOURCE_STATE_COPY_DEST, None, &mut texture,
+            ).unwrap();
+            let texture: ID3D12Resource = texture.unwrap();
+            let heap: ID3D12DescriptorHeap = gpu.device.CreateDescriptorHeap(
+                &D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, ..Default::default()
+                },
+            ).unwrap();
+            gpu.device.CreateUnorderedAccessView(
+                &texture, None::<&ID3D12Resource>, None, heap.GetCPUDescriptorHandleForHeapStart(),
+            );
+            let placed = |r: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(r),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R11G11B10_FLOAT, Width: 11, Height: 3, Depth: 1, RowPitch: 256,
+                        },
+                    },
+                },
+            };
+            let image = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&texture),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let to = |from, to| crate::host::transition(&texture, from, to);
+            let l = &gpu.list;
+            l.CopyTextureRegion(&image, 0, 0, 0, &placed(&initial), None);
+            crate::barstat::rb(l, &[to(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            l.CopyTextureRegion(&placed(&before), 0, 0, 0, &image, None);
+            crate::barstat::rb(l, &[to(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            l.SetDescriptorHeaps(&[Some(heap.clone())]);
+            record_dark(l, &pass, heap.GetGPUDescriptorHandleForHeapStart(), [11, 3]);
+            crate::barstat::rb(l, &[to(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            l.CopyTextureRegion(&placed(&after), 0, 0, 0, &image, None);
+            gpu.submit_and_wait();
+            let before = std::slice::from_raw_parts(before_bytes.cast::<u32>(), 3 * ROW);
+            let after = std::slice::from_raw_parts(after_bytes.cast::<u32>(), 3 * ROW);
+            for y in 0..3 {
+                for x in 0..11 {
+                    let i = y * ROW + x;
+                    assert_eq!(before[i], stale[i], "the earlier bytes were there at ({x}, {y})");
+                    assert_eq!(after[i], 0, "black at ({x}, {y})");
+                }
+            }
         }
     }
 

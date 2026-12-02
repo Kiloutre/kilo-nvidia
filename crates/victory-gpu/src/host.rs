@@ -1631,6 +1631,9 @@ const INTEGRATION_CANDIDATES: &[(&str, &str)] = &[
     ("VICTORY_HEAP_DIRECT_MB", "0"),
     // copygap (live)
     ("VICTORY_TEXTURE_BACKOFF", "0"),
+    // floorfix (live): the reflections' miss program for opaque and transparent surfaces
+    ("VICTORY_RAYMISS_KEEP", "0"),
+    ("VICTORY_RAYMISS_DARK", "0"),
 ];
 
 /// [`INTEGRATION_CANDIDATES`] as `NAME=value` (`NAME=[default]` when unset), from `value` (an
