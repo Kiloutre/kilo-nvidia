@@ -71,6 +71,8 @@ mod heapcount;
 #[cfg(windows)]
 #[cfg_attr(feature = "diagnostics", allow(dead_code))]
 mod heapsites;
+#[cfg(windows)]
+pub mod titlepages;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod memprobe;
 #[cfg(all(windows, feature = "diagnostics"))]

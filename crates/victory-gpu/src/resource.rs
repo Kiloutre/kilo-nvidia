@@ -1216,6 +1216,10 @@ pub(crate) struct Memory {
     /// Set when the memory came from the title's allocator, with these
     /// allocation attributes (it goes back there).
     attributes: Option<u64>,
+    /// Nonzero when the memory came from the system's pages
+    /// (`VICTORY_TITLE_PAGES=1`, [`crate::titlepages`]): the reservation to
+    /// give back.
+    reservation: usize,
 }
 
 pub type AllocRoutine = extern "system" fn(usize, u64) -> *mut c_void;
@@ -1293,6 +1297,7 @@ impl Memory {
             ptr,
             layout,
             attributes: Some(attributes),
+            reservation: 0,
         })
     }
 
@@ -1312,13 +1317,22 @@ impl Memory {
             .filter(|&(size, _)| size > 0)
             .and_then(|(size, align)| Layout::from_size_align(size, align).ok())
             .ok_or(E_INVALIDARG)?;
-        // SAFETY: the size is non-zero.
-        let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(E_OUTOFMEMORY)?;
+        // Big blocks from the system's demand-zero pages with `VICTORY_TITLE_PAGES=1`: mimalloc
+        // would zero them itself in arena slices used before (every page in memory), and keep
+        // them committed once freed.
+        let system = (layout.size() >= crate::titlepages::MIN && crate::titlepages::on())
+            .then(|| crate::titlepages::take(layout.size(), layout.align()))
+            .flatten();
+        let (ptr, reservation) = match system {
+            Some(block) => (block.at, block.reservation),
+            // SAFETY: the size is non-zero.
+            None => (NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(E_OUTOFMEMORY)?, 0),
+        };
         // The big ones are named in the log: the memory line counts our own
         // allocations by size, and these are the title's memory given out
         // of ours (a heap it made through the device, a descriptor heap).
         if info.size >= 32 << 20 {
-            tracing::info!(mb = info.size >> 20, at = ?ptr, "memory for the title from our allocator (a heap or a descriptor heap)");
+            tracing::info!(mb = info.size >> 20, at = ?ptr, system_pages = reservation != 0, "memory for the title from our allocator (a heap or a descriptor heap)");
         }
         FROM_OURS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         FROM_OURS[1].fetch_add(layout.size() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -1326,6 +1340,7 @@ impl Memory {
             ptr,
             layout,
             attributes: None,
+            reservation,
         })
     }
 }
@@ -1337,8 +1352,13 @@ impl Drop for Memory {
             _ => {
                 FROM_OURS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                 FROM_OURS[1].fetch_sub(self.layout.size() as u64, std::sync::atomic::Ordering::Relaxed);
-                // SAFETY: allocated in `new` with this layout.
-                unsafe { dealloc(self.ptr.as_ptr(), self.layout) }
+                if self.reservation != 0 {
+                    // SAFETY: taken in `new` with this size; the memory goes with `self`.
+                    unsafe { crate::titlepages::give_back(self.reservation, self.layout.size()) }
+                } else {
+                    // SAFETY: allocated in `new` with this layout.
+                    unsafe { dealloc(self.ptr.as_ptr(), self.layout) }
+                }
             }
         }
     }

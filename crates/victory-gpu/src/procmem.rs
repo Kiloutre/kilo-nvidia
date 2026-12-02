@@ -454,6 +454,14 @@ fn log() {
         crate::shadow::snapshot_pool(),
         crate::heapcount::live(),
     );
+    // With `VICTORY_TITLE_PAGES=1`: the part of that title memory in the system's pages, not the arenas.
+    let title_pages = match crate::titlepages::live() {
+        [0, _] => String::new(),
+        [blocks, bytes] => format!(
+            "; of the title memory given out, from the system's demand-zero pages instead of the arenas (VICTORY_TITLE_PAGES): {blocks} blocks, {} MB",
+            mb(bytes)
+        ),
+    };
     let biggest: Vec<String> = census
         .biggest
         .iter()
@@ -470,7 +478,7 @@ fn log() {
          mirrors, {} MB sides the card reads in system memory, of them {} MB second sides beside a mirror, {} MB \
          ray-tracing sides spilled], XMem heap blocks {} ({} MB); the pipeline library file {} MB, last save {} MB, {} MB let go from memory | in the \
          PC's memory shared with the card: staging of textures {} MB, upload buffers held by lists {} ({} MB) | named \
-         {} MB, unnamed {} MB of the private bytes; largest at host addresses: {}{heaps}{zero_skip}{wc_left}{rust_heap}",
+         {} MB, unnamed {} MB of the private bytes; largest at host addresses: {}{heaps}{zero_skip}{wc_left}{rust_heap}{title_pages}",
         mb(private),
         mb(working),
         mb(seen),

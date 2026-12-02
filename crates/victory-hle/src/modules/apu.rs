@@ -184,8 +184,9 @@ pub extern "system" fn XApuConnect(
     let Ok(layout) = Layout::from_size_align(input.memory as usize, 16) else {
         return E_INVALIDARG;
     };
-    // SAFETY: non-zero size.
-    let memory = unsafe { std::alloc::alloc_zeroed(layout) };
+    // SAFETY: non-zero size. With `VICTORY_TITLE_PAGES=1`, a big one from the system's
+    // demand-zero pages (`victory_gpu::titlepages`).
+    let memory = unsafe { victory_gpu::titlepages::alloc_zeroed(layout) };
     if memory.is_null() {
         return E_OUTOFMEMORY;
     }
@@ -194,7 +195,7 @@ pub extern "system" fn XApuConnect(
         let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
         if event.is_null() {
             // SAFETY: allocated above with `layout`.
-            unsafe { std::alloc::dealloc(memory, layout) };
+            unsafe { victory_gpu::titlepages::dealloc(memory, layout) };
             return E_OUTOFMEMORY;
         }
         event
@@ -248,7 +249,7 @@ pub extern "system" fn XApuDisconnect(handle: *mut Connection) -> HRESULT {
     }
     victory_gpu::procmem::audio_block(connection.layout.size(), false);
     // SAFETY: allocated in `XApuConnect` with this layout.
-    unsafe { std::alloc::dealloc(connection.memory, connection.layout) };
+    unsafe { victory_gpu::titlepages::dealloc(connection.memory, connection.layout) };
     S_OK
 }
 

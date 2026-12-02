@@ -145,7 +145,12 @@ fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u
     let Some((layout, apu)) = fit else {
         return Err(HeapRefusal::NoDeviceRange { size, align });
     };
+    // SAFETY: non-zero size. With `VICTORY_TITLE_PAGES=1`, big blocks from the system's
+    // demand-zero pages (`victory_gpu::titlepages`).
+    #[cfg(windows)]
+    let ptr = unsafe { victory_gpu::titlepages::alloc_zeroed(layout) };
     // SAFETY: non-zero size.
+    #[cfg(not(windows))]
     let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
     if ptr.is_null() {
         heap.give_back(apu, apu + layout.size() as u32);
@@ -177,7 +182,15 @@ fn heap_free(ptr: *mut u8) {
     #[cfg(windows)]
     victory_gpu::procmem::audio_block(block.layout.size(), false);
     // SAFETY: allocated by `heap_alloc` with this layout.
-    unsafe { std::alloc::dealloc(ptr, block.layout) };
+    #[cfg(windows)]
+    unsafe {
+        victory_gpu::titlepages::dealloc(ptr, block.layout)
+    };
+    // SAFETY: allocated by `heap_alloc` with this layout.
+    #[cfg(not(windows))]
+    unsafe {
+        std::alloc::dealloc(ptr, block.layout)
+    };
 }
 
 /// Sizes the heap once, before anything is allocated from it. The console
