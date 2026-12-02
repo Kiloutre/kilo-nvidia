@@ -538,9 +538,10 @@ fn parts() -> Vec<(Owner, u64)> {
                 Owner::TileHeapsFree => crate::tiles::STATS[3].load(Relaxed).saturating_sub(tiles),
                 Owner::Buffers => buffers,
                 // A sparse card window (`VICTORY_SPARSE_CARD_WINDOWS`) is in `windows` by its
-                // whole size; the card holds its pool's heaps instead (given tiles and slack).
+                // whole size, while its copy lives; the card holds its pool's heaps instead
+                // (given tiles and slack, until the last reference to its buffer goes).
                 Owner::Windows => windows
-                    .saturating_sub(crate::sparse::kind_bytes(crate::sparse::Kind::CardWindow).0)
+                    .saturating_sub(crate::shadow::sparse_card_window_bytes())
                     .saturating_add(crate::sparse::card_pool_bytes()),
                 Owner::WindowsMapped => mapped,
                 Owner::Arenas => arenas,

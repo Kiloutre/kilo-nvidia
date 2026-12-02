@@ -215,6 +215,13 @@ pub(crate) fn card_pool_bytes() -> u64 {
     CARD_POOL_STATS[0].load(Ordering::Relaxed)
 }
 
+/// [`CARD_POOL`]'s heaps' bytes past the tiles given from them: card memory the sparse card
+/// windows hold but do not use (a heap goes only when none of its tiles is given). Weighed by
+/// the windows' caps (`shadow::window_card_weight`), over and above their whole sizes.
+pub(crate) fn card_pool_slack() -> u64 {
+    card_pool_bytes().saturating_sub(kind_bytes(Kind::CardWindow).1)
+}
+
 /// Of sides of `kind` alive: their bytes (the address ranges) and their tiles given, in bytes.
 pub(crate) fn kind_bytes(kind: Kind) -> (u64, u64) {
     let b = &BY_KIND[kind as usize];

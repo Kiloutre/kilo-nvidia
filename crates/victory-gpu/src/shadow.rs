@@ -841,7 +841,7 @@ fn adaptive_window_card(memory: Option<[u64; 4]>) -> Option<crate::cardadmit::Ca
     let [budget, ..] = memory?;
     let mut c = adaptive_card(memory)?;
     c.targets_kept = c.targets_kept.saturating_add(card_room_kept());
-    c.copies = WINDOW_CARD_BYTES.load(Ordering::Relaxed);
+    c.copies = window_card_weight();
     let room_line = crate::resource::room_line(budget);
     c.floor_line = window_line(budget, window_card_percent(budget), c.targets_kept, room_line).min(room_line);
     c.floor_most = window_card_most();
@@ -915,7 +915,7 @@ fn held_of(shadow: &Arc<Shadow>, moves: u8) -> crate::cardadmit::Held {
     crate::cardadmit::Held {
         by_lists: Arc::strong_count(shadow) > 1
             || shadow.card.as_ref().is_some_and(|c| c.staging.shared().is_some_and(|b| crate::host::references(b) > 1)),
-        by_slots: crate::host::references(&shadow.buffer) > 1,
+        by_slots: shadow.buffer_refs() > 1,
         pending: shadow.has_pending.load(Ordering::Acquire),
         written: shadow.written.load(Ordering::Relaxed),
         moves,
@@ -998,7 +998,7 @@ fn turned_down_for_room(shadow: &Shadow) -> bool {
 /// for it waits to be copied back (title memory then holds all the copy holds).
 fn unheld(shadow: &Arc<Shadow>) -> bool {
     Arc::strong_count(shadow) == 1
-        && crate::host::references(&shadow.buffer) == 1
+        && shadow.buffer_refs() == 1
         && shadow.card.as_ref().is_none_or(|c| c.staging.shared().is_none_or(|b| crate::host::references(b) == 1))
         && !shadow.has_pending.load(Ordering::Acquire)
 }
@@ -2287,7 +2287,7 @@ fn window_admission(size: u64) -> Result<(), crate::residency::Fallback> {
     {
         return Err(Fallback::Budget);
     }
-    if WINDOW_CARD_BYTES.load(Ordering::Relaxed) + size > most {
+    if window_card_weight() + size > most {
         return Err(Fallback::Cap);
     }
     Ok(())
@@ -2295,6 +2295,24 @@ fn window_admission(size: u64) -> Result<(), crate::residency::Fallback> {
 
 /// Bytes alive of windows' card sides ([`window_card_most`]).
 static WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// What the windows' caps weigh: [`WINDOW_CARD_BYTES`] (sparse card windows by their whole
+/// size) plus the card memory `VICTORY_SPARSE_CARD_WINDOWS`'s pool holds past the tiles it
+/// gives ([`crate::sparse::card_pool_slack`]: heaps kept by a few tiles, as tiles given back are
+/// never reused). 0 more with the switch off.
+fn window_card_weight() -> u64 {
+    WINDOW_CARD_BYTES.load(Ordering::Relaxed) + crate::sparse::card_pool_slack()
+}
+
+/// Of [`WINDOW_CARD_BYTES`], the whole sizes of sparse card windows (`VICTORY_SPARSE_CARD_WINDOWS`),
+/// added and taken off with the copy, as [`WINDOW_CARD_BYTES`] is: for the census, which counts
+/// the pool's heaps for them instead.
+static SPARSE_CARD_WINDOW_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// [`SPARSE_CARD_WINDOW_BYTES`].
+pub(crate) fn sparse_card_window_bytes() -> u64 {
+    SPARSE_CARD_WINDOW_BYTES.load(Ordering::Relaxed)
+}
 
 /// Bytes alive of the card sides of ray-tracing arenas of title memory by address
 /// ([`by_address`]), held to their own most, not to [`window_card_most`]: they once were added to
@@ -2571,7 +2589,7 @@ fn window_room_for(size: u64, sparse: bool) -> Option<ID3D12Resource> {
         WINDOW_ROOM_REFUSED[1].fetch_add(size, Ordering::Relaxed);
         return None;
     }
-    if WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
+    if WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed) + size + crate::sparse::card_pool_slack() > most {
         WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
         WINDOW_ROOM_REFUSED[0].fetch_add(1, Ordering::Relaxed);
         WINDOW_ROOM_REFUSED[1].fetch_add(size, Ordering::Relaxed);
@@ -2622,7 +2640,7 @@ fn card_late_windows() {
     let late = card_late();
     if late == 0
         || !cards()
-        || (adaptive_windows().is_none() && WINDOW_CARD_BYTES.load(Ordering::Relaxed) >= window_card_most())
+        || (adaptive_windows().is_none() && window_card_weight() >= window_card_most())
     {
         return;
     }
@@ -2920,7 +2938,7 @@ pub(crate) fn windows_by_use() -> [u64; 10] {
         for s in loose.values().filter(|s| seen.insert(Arc::as_ptr(s) as usize)) {
             let idle = crate::host::long_ago(s.used.load(Ordering::Relaxed), 10_000, 4)
                 && Arc::strong_count(s) == 1
-                && crate::host::references(&s.buffer) == 1;
+                && s.buffer_refs() == 1;
             let at = (if s.card.is_some() || s.mapped { 0 } else { 4 }) + if idle { 2 } else { 0 };
             out[at] += 1;
             out[at + 1] += s.len;
@@ -6867,6 +6885,9 @@ impl Drop for Shadow {
                 // Only a device-local side is charged to the windows' budget: a window whose
                 // second side is system memory is in the placement ledger instead.
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                if self.sparse.as_ref().is_some_and(|s| s.kind() == crate::sparse::Kind::CardWindow) {
+                    SPARSE_CARD_WINDOW_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                }
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
                 if !window && self.fallback.0 == 0 {
@@ -7258,7 +7279,7 @@ pub(crate) fn window_use() -> [u64; 8] {
     for s in loose.values() {
         let pages = s.copied.iter().filter(|at| at.load(Ordering::Relaxed) != 0).count() as u64;
         out[0] += (pages * PAGE as u64).min(s.len);
-        if crate::host::references(&s.buffer) > 1 {
+        if s.buffer_refs() > 1 {
             out[1] += 1;
             out[2] += s.len;
         }
@@ -7309,7 +7330,7 @@ pub(crate) fn let_go_idle() {
                 let ms = if card_ms > 0 && s.card.is_some() { idle_ms.min(card_ms) } else { idle_ms };
                 Arc::strong_count(s) == 1
                     && crate::host::long_ago(s.used.load(Ordering::Relaxed), ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
+                    && s.buffer_refs() == 1
                     // Slots made before a window went to the card late
                     // show its CPU's side ([`card_late_windows`]).
                     && s.card.as_ref().is_none_or(|c| c.staging.shared().is_none_or(|b| crate::host::references(b) == 1))
@@ -7636,7 +7657,7 @@ impl Shadow {
             before
                 .iter()
                 .filter_map(std::sync::Weak::upgrade)
-                .filter(|s| crate::host::references(&s.buffer) > 1)
+                .filter(|s| s.buffer_refs() > 1)
                 .collect()
         };
         for shadow in before {
@@ -7655,7 +7676,7 @@ impl Shadow {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .iter()
-                .any(|w| w.upgrade().is_some_and(|s| crate::host::references(&s.buffer) > 1))
+                .any(|w| w.upgrade().is_some_and(|s| s.buffer_refs() > 1))
     }
 
     /// With [`grow`]: whether a longer window took this one's place.
@@ -9614,6 +9635,21 @@ impl Shadow {
             self.unzero(0, self.len as usize);
         }
         self.sparse_dense();
+    }
+
+    /// References to [`Shadow::buffer`] other than this copy's own: the descriptor slots that view
+    /// it, the lists and passes that keep it. A sparse side ([`Shadow::sparse`]) holds one of its
+    /// own (`sparse::Side`'s buffer, to map tiles), not counted here: without that, a sparse copy
+    /// looked held by a slot for good, and was never let go idle ([`let_go_idle`],
+    /// [`unheld`], [`held_of`], [`Shadow::forward`]).
+    ///
+    /// `VICTORY_SPARSE_LET_GO=0` (read once) counts it as before: sparse copies are never let go.
+    /// That rolls back a change of default behaviour, since `VICTORY_SPARSE_WINDOWS` is on by
+    /// default: the windows the card refused are now let go idle, like other windows.
+    pub(crate) fn buffer_refs(&self) -> u32 {
+        static LET_GO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let let_go = *LET_GO.get_or_init(|| std::env::var_os("VICTORY_SPARSE_LET_GO").is_none_or(|v| v != "0"));
+        crate::host::references(&self.buffer).saturating_sub(u32::from(let_go && self.sparse.is_some()))
     }
 
     /// The memory class of the side shaders read. A reserved buffer has no heap of its own
@@ -12320,7 +12356,7 @@ fn let_go_taken_over() {
         let mut map = TAKEN_OVER.write().unwrap_or_else(|e| e.into_inner());
         let free: Vec<usize> = map
             .iter()
-            .filter(|(_, s)| Arc::strong_count(s) == 1 && crate::host::references(&s.buffer) == 1)
+            .filter(|(_, s)| Arc::strong_count(s) == 1 && s.buffer_refs() == 1)
             .map(|(&key, _)| key)
             .collect();
         let gone: Vec<Arc<Shadow>> = free.into_iter().filter_map(|key| map.remove(&key)).collect();
@@ -12626,6 +12662,12 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     shadow.window = true;
     shadow.card = card;
     shadow.sparse = sparse;
+    if let (Some(card), Some(side)) = (&shadow.card, &shadow.sparse)
+        && side.kind() == crate::sparse::Kind::CardWindow
+    {
+        // (Device-local, [`Shadow::side_class`]: no fallback, so `Drop` takes it off.)
+        SPARSE_CARD_WINDOW_BYTES.fetch_add(card.size, Ordering::Relaxed);
+    }
     // Both sides were just made, as zeros, as a title buffer's are (`buffer_sides`: a fresh
     // temporary file, private pages or a shared buffer beside a `uav_buffer` on the card, or a
     // shared buffer with `VICTORY_WINDOWS_OWN`). A grown window too ([`grown`]): it is made here,
@@ -12980,7 +13022,7 @@ impl ExactStore {
                         >= last_frame.load(Ordering::Relaxed).saturating_add(EXACT_IDLE_FRAMES);
                     (idle
                         && Arc::strong_count(shadow) == 1
-                        && crate::host::references(&shadow.buffer) == 1)
+                        && shadow.buffer_refs() == 1)
                         .then_some(key)
                 })
                 .collect();
