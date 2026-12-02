@@ -24,7 +24,10 @@
 //! too large ([`Policy::largest`]). So the pool follows the number of heavy
 //! recordings actually in flight (unknown before Bench) instead of a fixed
 //! size: a fixed size smaller than that number would free buffers at every
-//! frame's quiet moment and make them again at its busy one.
+//! frame's quiet moment and make them again at its busy one. The host's
+//! once-a-second sweep does the same trim when nothing is given back (the
+//! heavy recordings stopped), and under memory pressure with a window of a
+//! second ([`Spares::tick`]).
 //!
 //! Pure `std` (tests: `rustc --edition 2024 --test deflist.rs`).
 
@@ -129,6 +132,11 @@ pub(crate) const STEPS_MOST_MIB: usize = 256;
 /// that a burst's buffers go soon after it.
 pub(crate) const IDLE_WINDOW: Duration = Duration::from_secs(10);
 
+/// The window under memory pressure ([`Spares::tick`]): the host's sweep's
+/// period. Even then only buffers no recording took for that long go, so a
+/// steady frame, which takes all of them, still makes none again.
+pub(crate) const PRESSED_WINDOW: Duration = Duration::from_secs(1);
+
 /// The policies for the switch's value, or `None` (off): unset, empty, `0`
 /// or not a number. `1` is the default pool ([`STEPS_MOST_MIB`]); a larger
 /// number is the steps' pool in MiB (to 4096), the ranges' being 3/8 of it.
@@ -231,29 +239,49 @@ impl<B: Buffer> Spares<B> {
             self.counts.pooled += 1;
             self.counts.pooled_bytes += bytes;
         }
-        match self.since {
-            None => {
-                self.since = Some(now);
-                self.low = self.kept.len();
-            }
-            Some(since) if now.saturating_duration_since(since) >= policy.window => {
-                // The smallest go: `take` hands out the largest, so the
-                // smallest are the ones the window did not need.
-                for _ in 0..self.low {
-                    if !self.free_smallest(&mut freed) {
-                        break;
-                    }
-                    self.counts.trimmed += 1;
-                }
-                self.since = Some(now);
-                self.low = self.kept.len();
-            }
-            Some(_) => {}
+        if self.since.is_none() {
+            self.since = Some(now);
+            self.low = self.kept.len();
         }
+        self.trim_due(policy.window, now, &mut freed);
         while self.counts.pooled_bytes > policy.most && self.free_smallest(&mut freed) {
             self.counts.freed += 1;
         }
         self.low = self.low.min(self.kept.len());
+        freed
+    }
+
+    /// Once `window` has passed since the window began: frees as many of the
+    /// smallest buffers as stayed pooled through all of it, into `freed`, and
+    /// begins the next window.
+    fn trim_due(&mut self, window: Duration, now: Instant, freed: &mut Vec<B>) {
+        let Some(since) = self.since else { return };
+        if now.saturating_duration_since(since) < window {
+            return;
+        }
+        // The smallest go: `take` hands out the largest, so the smallest are
+        // the ones the window did not need.
+        for _ in 0..self.low {
+            if !self.free_smallest(freed) {
+                break;
+            }
+            self.counts.trimmed += 1;
+        }
+        self.since = Some(now);
+        self.low = self.kept.len();
+    }
+
+    /// From a periodic task (the host's sweep, once a second): the trim
+    /// [`Spares::give`] does, for a pool nothing is given back to (the heavy
+    /// recordings stopped: a menu, a loading screen), whose buffers would
+    /// otherwise stay; under memory pressure (`pressed`) with
+    /// [`PRESSED_WINDOW`] instead of [`Policy::window`]. Gives back what is
+    /// to be freed, outside the pool's lock.
+    #[must_use]
+    pub(crate) fn tick(&mut self, policy: &Policy, now: Instant, pressed: bool) -> Vec<B> {
+        let mut freed = Vec::new();
+        let window = if pressed { policy.window.min(PRESSED_WINDOW) } else { policy.window };
+        self.trim_due(window, now, &mut freed);
         freed
     }
 }
@@ -572,6 +600,19 @@ mod tests {
     /// `frames` frames, a second apart on a made-up clock: `heavy(frame)`
     /// lists record `n` steps each, then all are reset. The pool's counts.
     fn frames(policy: &Policy, lists: usize, n: usize, count: usize, heavy: impl Fn(usize) -> usize) -> Counts {
+        ticked(policy, lists, n, count, heavy, |_| None)
+    }
+
+    /// [`frames`], with the sweep's [`Spares::tick`] after each frame's
+    /// resets when `tick(frame)` is `Some(pressed)`.
+    fn ticked(
+        policy: &Policy,
+        lists: usize,
+        n: usize,
+        count: usize,
+        heavy: impl Fn(usize) -> usize,
+        tick: impl Fn(usize) -> Option<bool>,
+    ) -> Counts {
         let spares = Mutex::new(Spares::new());
         let t0 = Instant::now();
         let mut all: Vec<Kept<Steps>> = (0..lists).map(|_| Kept::default()).collect();
@@ -582,6 +623,10 @@ mod tests {
             }
             for list in &mut all {
                 list.reset_at(&spares, policy, || now);
+            }
+            if let Some(pressed) = tick(frame) {
+                let freed = spares.lock().unwrap().tick(policy, now, pressed);
+                drop(freed);
             }
         }
         spares.lock().unwrap().counts()
@@ -614,5 +659,37 @@ mod tests {
         // A pool every frame drains to nothing frees nothing, however long.
         let c = frames(&policy, 10, 5_000, 60, |_| 10);
         assert_eq!((c.made, c.trimmed, c.freed, c.pooled), (10, 0, 0, 10), "{c:?}");
+    }
+
+    #[test]
+    fn the_sweep_empties_a_pool_nothing_is_given_back_to() {
+        // 20 heavy lists for 5 frames (a second each), then none (a menu)
+        // for 30 s. Without the sweep the pool keeps all 20 for good: only a
+        // buffer given back trims it. With it they go after a window unused.
+        let policy = steps_policy();
+        let heavy = |frame| if frame < 5 { 20 } else { 0 };
+        let c = frames(&policy, 20, 5_000, 35, heavy);
+        assert_eq!((c.made, c.trimmed, c.freed, c.pooled), (20, 0, 0, 20), "{c:?}");
+        let c = ticked(&policy, 20, 5_000, 35, heavy, |_| Some(false));
+        assert_eq!((c.made, c.trimmed, c.freed, c.pooled), (20, 20, 0, 0), "{c:?}");
+        // Steady frames that take every buffer lose none to the sweep.
+        let c = ticked(&policy, 10, 5_000, 60, |_| 10, |_| Some(false));
+        assert_eq!((c.made, c.trimmed, c.freed, c.pooled), (10, 0, 0, 10), "{c:?}");
+    }
+
+    #[test]
+    fn under_pressure_the_sweep_frees_only_the_last_second_s_surplus() {
+        // A burst of 50, then 10 a frame, the sweep under pressure every
+        // frame: the 40 go at once, not a window later, and the 10 the
+        // frames take stay, made once.
+        let policy = steps_policy();
+        let heavy = |frame| if frame < 5 { 50 } else { 10 };
+        let c = ticked(&policy, 50, 5_000, 7, heavy, |_| Some(true));
+        assert_eq!((c.made, c.trimmed, c.freed, c.pooled), (50, 40, 0, 10), "{c:?}");
+        let c = ticked(&policy, 50, 5_000, 60, heavy, |_| Some(true));
+        assert_eq!((c.made, c.trimmed, c.freed, c.pooled), (50, 40, 0, 10), "{c:?}");
+        // Without pressure the same 7 frames keep them (the window is 10 s).
+        let c = ticked(&policy, 50, 5_000, 7, heavy, |_| Some(false));
+        assert_eq!((c.made, c.trimmed, c.pooled), (50, 0, 50), "{c:?}");
     }
 }
