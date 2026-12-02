@@ -979,7 +979,7 @@ pub(crate) fn dark_after(list: &HostList, desc: &D3D12_RESOURCE_DESC, image: D3D
     // the unordered access state), with the list's view heap set; the title's dispatch holds it.
     unsafe { record_dark(&list.list, pass, image, size) };
     static SAID: std::sync::Once = std::sync::Once::new();
-    SAID.call_once(|| tracing::info!(?size, "reflections' miss image made black after the title's miss program (VICTORY_RAYMISS_DARK=1)"));
+    SAID.call_once(|| tracing::info!(?size, "reflections' miss image made black after the title's miss program (VICTORY_RAYMISS_DARK, on by default in landing3; =0 rolls back)"));
     true
 }
 

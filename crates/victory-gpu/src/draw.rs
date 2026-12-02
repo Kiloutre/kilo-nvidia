@@ -7474,7 +7474,8 @@ fn sky_miss_read() -> SkyMiss {
         crate::switch::value_is_on(crate::live::var_os(&live, "VICTORY_RAYMISS_KEEP").as_deref())
     });
     let dark = crate::live_once!("VICTORY_RAYMISS_DARK", DARK, |live| {
-        crate::switch::value_is_on(crate::live::var_os(&live, "VICTORY_RAYMISS_DARK").as_deref())
+        // On unless `=0` (landing3; KEEP=1 still wins over it).
+        crate::live::var_os(&live, "VICTORY_RAYMISS_DARK").is_none_or(|v| v != "0")
     });
     sky_miss_from(keep, dark)
 }
@@ -10221,7 +10222,7 @@ mod sky_miss_tests {
         if std::env::var_os("VICTORY_RAYMISS_KEEP").is_some() || std::env::var_os("VICTORY_RAYMISS_DARK").is_some() {
             return;
         }
-        assert_eq!(sky_miss_read(), SkyMiss::LeftOut);
+        assert_eq!(sky_miss_read(), SkyMiss::Dark);
         crate::live::menu_set("VICTORY_RAYMISS_DARK", "1");
         assert_eq!(sky_miss_read(), SkyMiss::Dark);
         crate::live::menu_set("VICTORY_RAYMISS_KEEP", "1");
@@ -10232,6 +10233,6 @@ mod sky_miss_tests {
         assert_eq!(sky_miss_read(), SkyMiss::LeftOut);
         crate::live::menu_set("VICTORY_RAYMISS_DARK", "");
         crate::live::menu_set("VICTORY_RAYMISS_KEEP", "");
-        assert_eq!(sky_miss_read(), SkyMiss::LeftOut);
+        assert_eq!(sky_miss_read(), SkyMiss::Dark);
     }
 }

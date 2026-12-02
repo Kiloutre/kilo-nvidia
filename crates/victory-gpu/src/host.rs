@@ -1636,7 +1636,7 @@ const INTEGRATION_CANDIDATES: &[(&str, &str)] = &[
     ("VICTORY_HEAP_DIRECT_MB", "0"),
     // floorfix (live): the reflections' miss program for opaque and transparent surfaces
     ("VICTORY_RAYMISS_KEEP", "0"),
-    ("VICTORY_RAYMISS_DARK", "0"),
+    ("VICTORY_RAYMISS_DARK", "1"),
 ];
 
 /// [`INTEGRATION_CANDIDATES`] as `NAME=value` (`NAME=[default]` when unset), from `value` (an
@@ -2028,7 +2028,7 @@ mod tests {
         assert!(line.contains("VICTORY_REFRESH_ASYNC=2 "), "{line}");
         assert!(line.contains("VICTORY_TITLE_PAGES=1 "), "{line}");
         assert!(line.contains("VICTORY_VRAM_CENSUS=[0]"), "{line}");
-        assert!(line.contains("VICTORY_RAYMISS_DARK=[0]"), "{line}");
+        assert!(line.contains("VICTORY_RAYMISS_DARK=[1]"), "{line}");
         // The s20 winners: on by default (the windows' yield follows sparse card windows to 0).
         assert!(line.contains("VICTORY_NOTE_BLOCKS=[1]"), "{line}");
         assert!(line.contains("VICTORY_TEXTURE_BACKOFF=[1]"), "{line}");
