@@ -5184,6 +5184,13 @@ impl Drop for Deferred {
         uav_pool::retire_uavs(uavs);
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+        // A list dropped while it holds a big buffer (no reset since its
+        // recording): back to the pool, so the pool's `lent` gauge stays
+        // what lists hold (review 6, R1).
+        if let Some(policies) = deflist_pool() {
+            self.copies.0.reset(&STEP_SPARES.0, &policies.steps);
+            self.refreshed.reset(&RANGE_SPARES, &policies.ranges);
+        }
         deflist::retally(&deflist::KEPT[0], &mut self.kept_bytes[0], 0);
         deflist::retally(&deflist::KEPT[1], &mut self.kept_bytes[1], 0);
     }
