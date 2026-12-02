@@ -19,6 +19,14 @@
 //!   windows and ray-tracing arenas (a walk over the copies in the card's memory, as
 //!   `shadow::carded_copies`, every ten seconds).
 //!
+//! A second line under the same target measures waste: what windows' card sides hold that nothing
+//! reads (never copied from title memory, below the lowest ask, past 1 MiB above the highest:
+//! what `VICTORY_WINDOW_TAILS=1` and `VICTORY_WINDOW_KB=1024` would not make), from the same walk;
+//! and once a minute, the host copies of title textures whose title memory another copy's
+//! overlaps (aliased targets, views of one memory with another description), from a walk of the
+//! texture table on a thread of its own (`resource::census_copies`: about a millisecond per 20,000
+//! textures under the table's lock), a third line.
+//!
 //! Off, it costs one load of a `OnceLock` where a host texture is made or let go.
 #![cfg_attr(not(windows), allow(dead_code))]
 
@@ -191,6 +199,131 @@ pub(crate) fn texture_what(flags: u32, width: u64, height: u32, depth: u16, leve
     format!("{kind} {width}x{height}x{depth} {levels} levels format {format}")
 }
 
+/// What windows' card sides hold that nothing reads, from the same walk as the largest list
+/// (`shadow::census_sides`): the measure of the window grid's waste (results of job `vramcensus`
+/// §3 #1, estimated before from runs 60 and 65 only).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WindowWaste {
+    /// Windows with a card side in the card's memory, and those sides' bytes.
+    pub windows: u64,
+    pub bytes: u64,
+    /// Of windows shaders were never declared to write: bytes of their 64 KiB pages never copied
+    /// from title memory (zeros the host made, read by nothing).
+    pub never_copied: u64,
+    /// Bytes below the 256 KiB step of the lowest address asked for (`shadow::trim`), and of
+    /// those, the bytes in windows asked for without a length: what `VICTORY_WINDOW_TAILS=1` would
+    /// not make.
+    pub below_ask: u64,
+    pub below_unsized: u64,
+    /// Bytes past the 1 MiB line above the highest address asked for, in windows only asked for
+    /// with a length: what `VICTORY_WINDOW_KB=1024` would not make.
+    pub above_ask: u64,
+}
+
+/// Host copies of title textures whose title memory another copy's overlaps: for each run of
+/// overlapping title ranges, every copy but the largest (aliased targets the console reuses, and
+/// views of one texture's memory with another description).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SharedMemory {
+    /// Copies counted (all of each run but its largest) and their bytes: of textures the title
+    /// fills, and of textures the host writes (targets, depth, UAV).
+    pub copies: u64,
+    pub filled: u64,
+    pub written: u64,
+    /// Runs of overlapping title ranges with two copies or more.
+    pub runs: u64,
+}
+
+/// [`SharedMemory`] of `copies`: (title address, title bytes, host copy bytes, whether the host
+/// writes it). Copies of no title bytes or no host bytes are left out.
+pub(crate) fn shared_memory(mut copies: Vec<(u64, u64, u64, bool)>) -> SharedMemory {
+    copies.retain(|&(_, len, bytes, _)| len > 0 && bytes > 0);
+    copies.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    let mut out = SharedMemory::default();
+    let mut i = 0;
+    while i < copies.len() {
+        // One run: copies whose title range begins before the run's end so far.
+        let mut end = copies[i].0.saturating_add(copies[i].1);
+        let mut j = i + 1;
+        while j < copies.len() && copies[j].0 < end {
+            end = end.max(copies[j].0.saturating_add(copies[j].1));
+            j += 1;
+        }
+        if j - i > 1 {
+            let run = &copies[i..j];
+            // The largest stays (the first of equals, so the count is stable).
+            let keep = run.iter().enumerate().max_by(|a, b| a.1.2.cmp(&b.1.2).then(b.0.cmp(&a.0))).map_or(0, |(k, _)| k);
+            out.runs += 1;
+            for (k, &(_, _, bytes, written)) in run.iter().enumerate() {
+                if k == keep {
+                    continue;
+                }
+                out.copies += 1;
+                if written {
+                    out.written += bytes;
+                } else {
+                    out.filled += bytes;
+                }
+            }
+        }
+        i = j;
+    }
+    out
+}
+
+/// The window waste line: what windows' card sides hold that nothing reads.
+pub(crate) fn waste_line(w: &WindowWaste) -> String {
+    format!(
+        "VRAM census, waste (MB): windows on the card {} ({} MB): never copied from title memory {}, below the lowest ask {} \
+         (of which asked without a length {}: VICTORY_WINDOW_TAILS=1), past the 1 MiB line above the highest ask {} (VICTORY_WINDOW_KB=1024)",
+        w.windows,
+        mb(w.bytes),
+        mb(w.never_copied),
+        mb(w.below_ask),
+        mb(w.below_unsized),
+        mb(w.above_ask),
+    )
+}
+
+/// The shared title memory line: host texture copies over title memory another copy holds.
+pub(crate) fn shared_line(m: &SharedMemory, copies: usize, took_ms: u64) -> String {
+    format!(
+        "VRAM census, shared title memory (MB): of {} host texture copies, {} lie over title memory a larger copy's overlaps \
+         ({} runs): {} MB of textures the title fills, {} MB of textures the host writes (walk {} ms)",
+        copies,
+        m.copies,
+        m.runs,
+        mb(m.filled),
+        mb(m.written),
+        took_ms,
+    )
+}
+
+/// One walk of the texture table for [`shared_line`] at a time.
+#[cfg(windows)]
+static WALKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// [`shared_line`], on a thread of its own: the walk holds the texture table's lock (about a
+/// millisecond per 20,000 textures) and works out every copy's console layout after.
+#[cfg(windows)]
+fn shared_walk() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if WALKING.swap(true, Relaxed) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("vram census".into()).spawn(|| {
+        let began = std::time::Instant::now();
+        let copies = crate::resource::census_copies();
+        let n = copies.len();
+        let m = shared_memory(copies);
+        tracing::info!("{}", shared_line(&m, n, began.elapsed().as_millis() as u64));
+        WALKING.store(false, Relaxed);
+    });
+    if spawned.is_err() {
+        WALKING.store(false, Relaxed);
+    }
+}
+
 /// The owners counted only here: the swap chain, the view heaps.
 static OWN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
@@ -294,12 +427,20 @@ pub(crate) fn tick() {
     let parts = parts();
     let mut all: Vec<Big> =
         TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).values().map(|(bytes, what)| Big { bytes: *bytes, what: what.clone() }).collect();
-    all.extend(crate::shadow::census_sides(NOTED_LEAST));
+    let (sides, windows) = crate::shadow::census_sides(NOTED_LEAST);
+    all.extend(sides);
     let swap = OWN[0].load(Relaxed);
     if swap > 0 {
         all.push(Big { bytes: swap, what: "swap chain (all buffers)".into() });
     }
     tracing::info!("{}", line(&parts, budget, used, shared_used, &largest(all, 20)));
+    tracing::info!("{}", waste_line(&windows));
+    // Host texture copies over shared title memory: a walk of every title texture, so once a
+    // minute (every sixth line), on a thread of its own.
+    static LINES: AtomicU64 = AtomicU64::new(0);
+    if LINES.fetch_add(1, Relaxed).is_multiple_of(6) {
+        shared_walk();
+    }
 }
 
 #[cfg(test)]
@@ -383,6 +524,56 @@ mod tests {
         assert_eq!(texture_what(0x2 | 0x4, 2560, 1440, 1, 1, 40), "depth texture 2560x1440x1 1 levels format 40");
         assert_eq!(texture_what(0x4, 512, 512, 6, 10, 2), "UAV texture 512x512x6 10 levels format 2");
         assert_eq!(texture_what(0, 4096, 4096, 1, 13, 98), "texture 4096x4096x1 13 levels format 98");
+    }
+
+    #[test]
+    fn copies_over_shared_title_memory_count_all_but_the_largest_of_each_run() {
+        // (title address, title bytes, host bytes, written by the host)
+        let copies = vec![
+            // Two targets the console puts in one place, and a third over the second's end.
+            (0x1000_0000, 16 * MIB, 16 * MIB, true),
+            (0x1000_0000, 8 * MIB, 8 * MIB, true),
+            (0x1080_0000, 16 * MIB, 32 * MIB, true),
+            // A texture alone.
+            (0x2000_0000, 4 * MIB, 4 * MIB, false),
+            // One texture's memory with two descriptions: the larger copy stays.
+            (0x3000_0000, 2 * MIB, 2 * MIB, false),
+            (0x3000_0000, 2 * MIB, 3 * MIB, false),
+            // Touching, not overlapping: no run.
+            (0x3020_0000, MIB, MIB, false),
+            // No host bytes (an alias) or no title bytes: left out.
+            (0x3020_0000, MIB, 0, false),
+            (0x4000_0000, 0, MIB, false),
+        ];
+        let m = shared_memory(copies);
+        assert_eq!(m, SharedMemory { copies: 3, filled: 2 * MIB, written: 24 * MIB, runs: 2 });
+        // Equal copies: one stays, whichever order they come in.
+        let twins = vec![(0x5000_0000, MIB, MIB, false), (0x5000_0000, MIB, MIB, false)];
+        assert_eq!(shared_memory(twins), SharedMemory { copies: 1, filled: MIB, written: 0, runs: 1 });
+        assert_eq!(shared_memory(Vec::new()), SharedMemory::default());
+    }
+
+    #[test]
+    fn the_waste_lines_say_what_each_switch_would_not_make() {
+        let w = WindowWaste {
+            windows: 900,
+            bytes: 4_064 * MIB,
+            never_copied: 1_500 * MIB,
+            below_ask: 1_200 * MIB,
+            below_unsized: 1_000 * MIB,
+            above_ask: 300 * MIB,
+        };
+        assert_eq!(
+            waste_line(&w),
+            "VRAM census, waste (MB): windows on the card 900 (4064 MB): never copied from title memory 1500, below the lowest ask 1200 \
+             (of which asked without a length 1000: VICTORY_WINDOW_TAILS=1), past the 1 MiB line above the highest ask 300 (VICTORY_WINDOW_KB=1024)"
+        );
+        let m = SharedMemory { copies: 3, filled: 2 * MIB, written: 24 * MIB, runs: 2 };
+        assert_eq!(
+            shared_line(&m, 41_826, 7),
+            "VRAM census, shared title memory (MB): of 41826 host texture copies, 3 lie over title memory a larger copy's overlaps \
+             (2 runs): 2 MB of textures the title fills, 24 MB of textures the host writes (walk 7 ms)"
+        );
     }
 
     #[test]

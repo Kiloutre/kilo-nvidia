@@ -2933,14 +2933,18 @@ pub(crate) fn census_bytes() -> [u64; 5] {
 
 /// For `crate::vramcensus`'s largest list: the copies in the card's memory whose card side is
 /// device-local and `least` bytes or more, each as what it is and its card bytes. The sides are
-/// told apart as `Drop for Shadow` counts them off.
-pub(crate) fn census_sides(least: u64) -> Vec<crate::vramcensus::Big> {
+/// told apart as `Drop for Shadow` counts them off. With them, what the windows' card sides of
+/// every size hold that nothing reads ([`crate::vramcensus::WindowWaste`]; [`trim`]'s figures, as
+/// the diagnostics memory line gives them for all windows).
+pub(crate) fn census_sides(least: u64) -> (Vec<crate::vramcensus::Big>, crate::vramcensus::WindowWaste) {
     let mut out = Vec::new();
+    let mut waste = crate::vramcensus::WindowWaste::default();
+    let mut asked = Vec::new();
     for shadow in carded_copies() {
         let Some(card) = &shadow.card else {
             continue;
         };
-        if card.size < least || shadow.sparse.as_ref().is_some_and(|s| s.kind() != crate::sparse::Kind::CardAll) {
+        if shadow.sparse.as_ref().is_some_and(|s| s.kind() != crate::sparse::Kind::CardAll) {
             continue;
         }
         let kind = if card.arena == Arena::OnCard {
@@ -2952,12 +2956,30 @@ pub(crate) fn census_sides(least: u64) -> Vec<crate::vramcensus::Big> {
         } else {
             "title buffer"
         };
+        if shadow.window && card.arena == Arena::No {
+            waste.windows += 1;
+            waste.bytes += card.size;
+            if !shadow.written.load(Ordering::Relaxed) {
+                let pages = shadow.copied.iter().filter(|at| at.load(Ordering::Relaxed) != 0).count() as u64;
+                waste.never_copied += shadow.len.saturating_sub(pages * PAGE as u64);
+            }
+            asked.push((
+                shadow.start,
+                shadow.len,
+                [shadow.asked[0].load(Ordering::Relaxed), shadow.asked[1].load(Ordering::Relaxed)],
+                shadow.unsized_asks.load(Ordering::Relaxed) > 0,
+            ));
+        }
+        if card.size < least {
+            continue;
+        }
         out.push(crate::vramcensus::Big {
             bytes: card.size,
             what: format!("{kind} at {:#x} of {:.1} MB of title memory", shadow.start, shadow.len as f64 / (1u64 << 20) as f64),
         });
     }
-    out
+    [waste.below_ask, waste.below_unsized, waste.above_ask] = trim(asked.into_iter());
+    (out, waste)
 }
 
 /// Ranges in order, those that overlap or touch as one.
@@ -7156,7 +7178,6 @@ pub(crate) fn window_trim() -> [u64; 5] {
 /// in windows only asked for with a length, which `VICTORY_WINDOW_KB=1024`
 /// would not make. Root views read to their cell's end, so nothing is cut
 /// above theirs.
-#[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
 fn trim(windows: impl Iterator<Item = (u64, u64, [u64; 2], bool)>) -> [u64; 3] {
     let mut out = [0u64; 3];
     for (start, bytes, [low, high], unsized_ask) in windows {

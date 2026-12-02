@@ -3120,6 +3120,32 @@ pub(crate) fn placed_known(address: u64, desc: &[u32; 14]) -> Option<This> {
     map.get(&(address, key)).or_else(|| map.get(&(address, *desc))).map(|&r| r as This)
 }
 
+/// For `crate::vramcensus`: the host copies of title textures alive, each as (title address,
+/// title bytes of its console layout, host copy bytes, whether the host writes it), for
+/// [`crate::vramcensus::shared_memory`]. The copies are noted under the table's lock, as
+/// [`card_accounting`] notes them (a copy whose lock another thread holds is left out); their
+/// console layouts are worked out after the table is given back. For a thread of its own.
+#[cfg(windows)]
+pub(crate) fn census_copies() -> Vec<(u64, u64, u64, bool)> {
+    let mut noted: Vec<(u64, ResourceDesc, u64)> = Vec::new();
+    {
+        let all = textures();
+        noted.reserve(all.len());
+        for &at in all.iter() {
+            // SAFETY: as in `let_go_idle`: a texture leaves the table before it is freed.
+            let r = unsafe { &*(at as *const Resource) };
+            let Ok(made) = r.host.made.try_lock() else {
+                continue;
+            };
+            if let Some((host, _)) = made.as_ref() {
+                let bytes = host.tiled.as_ref().map_or(host.bytes, |t| t.given_bytes());
+                noted.push((r.data() as u64, r.desc, bytes));
+            }
+        }
+    }
+    noted.into_iter().map(|(address, desc, bytes)| (address, footprint(&desc).map_or(0, |f| f.size), bytes, !fills(&desc))).collect()
+}
+
 /// For the card accounting line: whether title texture `this` has a host
 /// copy now (2), had one that was let go and not made again (1), or never
 /// had one (0); the bytes (its host copy's on the card, or without one
