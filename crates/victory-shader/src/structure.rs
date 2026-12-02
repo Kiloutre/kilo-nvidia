@@ -58,7 +58,10 @@ pub struct Bools {
     /// (variable, low, high); nodes 0 and 1 are the constants.
     nodes: Vec<(u32, Bool, Bool)>,
     unique: Map<(u32, Bool, Bool), Bool>,
+    /// `ite`'s results; emptied when it holds [`memo_cap`] of them.
     memo: Map<(Bool, Bool, Bool), Bool>,
+    /// [`memo_cap`], read when the diagram is made.
+    memo_cap: usize,
     atoms: Vec<Atom>,
     /// Reverse-postorder index of the block that defines each atom.
     born: Vec<usize>,
@@ -99,6 +102,26 @@ impl Hasher for Fx {
 
 const TERMINAL: u32 = u32::MAX;
 const MAX_NODES: usize = 1 << 21;
+
+/// `VICTORY_BDD_MEMO=<entries>` (read once; unset, `0` or not a number: no limit, as before):
+/// [`Bools::ite`]'s memo is emptied whenever it holds that many results, so it never grows past
+/// one table of that size. The memo is a cache of a pure function: the diagram's nodes are
+/// hash-consed ([`Bools::mk`]), so an `ite` worked out again returns the very same node, and no
+/// result, node count or overflow changes; only the time can. Shaders near [`MAX_NODES`] made
+/// memos of 2-4 million entries (68-136 MiB a translating thread; the heap sites of a native
+/// translation of 15,000 real containers: the largest of our heap's sites with the unique table).
+/// `262144` caps it at 8.5 MiB.
+pub fn memo_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| parse_memo_cap(std::env::var("VICTORY_BDD_MEMO").ok().as_deref()))
+}
+
+fn parse_memo_cap(value: Option<&str>) -> usize {
+    value
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(usize::MAX)
+}
 /// Case splits [`Bools::meet`] makes before it gives up.
 const MAX_MEET: usize = 1 << 16;
 /// Conditions [`Meets`] keeps; past that, they are searched anew.
@@ -121,6 +144,7 @@ impl Bools {
             ],
             unique: Map::default(),
             memo: Map::default(),
+            memo_cap: memo_cap(),
             atoms: Vec::new(),
             born: Vec::new(),
             ids: Map::default(),
@@ -237,6 +261,10 @@ impl Bools {
             while let Some(branch) = pending.last_mut() {
                 if let Some(low) = branch.low_result {
                     result = self.mk(branch.variable, low, result);
+                    if self.memo.len() >= self.memo_cap {
+                        // Emptied, its table kept: see `memo_cap`.
+                        self.memo.clear();
+                    }
                     self.memo.insert(branch.key, result);
                     pending.pop();
                 } else {
@@ -1567,6 +1595,50 @@ mod tests {
             }
             let output = if (bits & 63).count_ones() % 2 == 1 { 6 } else { 7 };
             assert_eq!(node == Bool::TRUE, bits & (1 << output) != 0);
+        }
+    }
+
+    #[test]
+    fn the_memo_switch_is_a_positive_count_or_no_limit() {
+        assert_eq!(parse_memo_cap(None), usize::MAX);
+        assert_eq!(parse_memo_cap(Some("0")), usize::MAX);
+        assert_eq!(parse_memo_cap(Some("x")), usize::MAX);
+        assert_eq!(parse_memo_cap(Some(" 262144 ")), 262_144);
+    }
+
+    /// `VICTORY_BDD_MEMO`: the same operations on a diagram whose memo is emptied every few
+    /// results give the very same nodes, node for node, as on one that keeps them all.
+    #[test]
+    fn a_capped_memo_makes_the_same_nodes() {
+        let run = |cap: usize| {
+            let mut b = Bools::new();
+            b.memo_cap = cap;
+            let mut state = 0x2545_F491_4F6C_DD1D_u64;
+            let mut random = move |n: usize| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state % n as u64) as usize
+            };
+            let mut f: Vec<Bool> = (0..14).map(|i| b.atom(Atom::Constant(i + 2), 0)).collect();
+            f.extend([Bool::FALSE, Bool::TRUE]);
+            for _ in 0..600 {
+                let (x, y, z) = (f[random(f.len())], f[random(f.len())], f[random(f.len())]);
+                let made = match random(5) {
+                    0 => b.and(x, y),
+                    1 => b.or(x, y),
+                    2 => b.xor(x, y),
+                    3 => b.ite(x, y, z),
+                    _ => b.not(x),
+                };
+                f.push(made);
+            }
+            assert!(b.memo.len() <= cap.max(1));
+            (f, b.nodes.clone())
+        };
+        let whole = run(usize::MAX);
+        for cap in [1, 7, 64, 1000] {
+            assert_eq!(run(cap), whole, "memo emptied every {cap} results");
         }
     }
 
