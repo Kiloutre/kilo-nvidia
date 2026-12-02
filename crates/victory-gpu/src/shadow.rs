@@ -750,7 +750,7 @@ pub(crate) fn sides_line() -> String {
 }
 
 /// Card copies admitted by the card's room instead of the fixed cap
-/// (`VICTORY_CARD_BUFFERS_ADAPTIVE=1`; off by default, read at launch): [`crate::cardadmit`].
+/// (on by default, `VICTORY_CARD_BUFFERS_ADAPTIVE=0` turns it off; read at launch): [`crate::cardadmit`].
 fn adaptive() -> Option<&'static crate::cardadmit::Settings> {
     static SETTINGS: std::sync::OnceLock<Option<crate::cardadmit::Settings>> = std::sync::OnceLock::new();
     SETTINGS

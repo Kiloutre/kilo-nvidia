@@ -1,5 +1,5 @@
 //! Card copies of title buffers admitted by the card's room instead of by a fixed cap
-//! (`VICTORY_CARD_BUFFERS_ADAPTIVE=1`; off by default). Only decisions live here, with no
+//! (on by default; `VICTORY_CARD_BUFFERS_ADAPTIVE=0` turns it off). Only decisions live here, with no
 //! D3D12 and no globals, so that they can be tested anywhere: `crate::shadow` feeds them the
 //! card's numbers and does what they say.
 //!
@@ -103,10 +103,10 @@ impl Default for Settings {
     }
 }
 
-/// The settings when `VICTORY_CARD_BUFFERS_ADAPTIVE=1`, from `get` (an environment lookup);
-/// `None` with the switch off or unset.
+/// The settings, from `get` (an environment lookup): on unless `VICTORY_CARD_BUFFERS_ADAPTIVE=0`;
+/// `None` with the switch at `0`.
 pub(crate) fn settings_from(get: impl Fn(&str) -> Option<String>) -> Option<Settings> {
-    if get("VICTORY_CARD_BUFFERS_ADAPTIVE").is_none_or(|v| v.trim() != "1") {
+    if get("VICTORY_CARD_BUFFERS_ADAPTIVE").is_some_and(|v| v.trim() == "0") {
         return None;
     }
     let num = |name: &str| get(name).and_then(|v| v.trim().parse::<u64>().ok());
@@ -459,8 +459,8 @@ mod tests {
     }
 
     #[test]
-    fn off_unless_asked_for() {
-        assert_eq!(settings_from(env(&[])), None);
+    fn on_unless_turned_off() {
+        assert_eq!(settings_from(env(&[])), Some(Settings::default()));
         assert_eq!(settings_from(env(&[("VICTORY_CARD_BUFFERS_ADAPTIVE", "0")])), None);
         assert_eq!(settings_from(env(&[("VICTORY_CARD_BUFFERS_ADAPTIVE", "1")])), Some(Settings::default()));
         assert_eq!(settings_from(env(&[("VICTORY_CARD_BUFFERS_ADAPTIVE", " 1 ")])), Some(Settings::default()));
@@ -786,8 +786,8 @@ mod tests {
         let on = settings_from(env(&[("VICTORY_CARD_BUFFERS_ADAPTIVE", "1"), ("VICTORY_CARD_BUFFERS_ADAPTIVE_MOVE", "1")])).unwrap();
         assert!(on.move_held);
         assert_eq!(on, Settings { move_held: true, ..Settings::default() });
-        // Not without the switch itself.
-        assert_eq!(settings_from(env(&[("VICTORY_CARD_BUFFERS_ADAPTIVE_MOVE", "1")])), None);
+        // Not with the switch itself turned off.
+        assert_eq!(settings_from(env(&[("VICTORY_CARD_BUFFERS_ADAPTIVE", "0"), ("VICTORY_CARD_BUFFERS_ADAPTIVE_MOVE", "1")])), None);
     }
 
     #[test]
