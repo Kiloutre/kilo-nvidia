@@ -14022,6 +14022,22 @@ fn submit_split_line(frames: f64) {
         ms[15],
     );
     refresh_async_line(frames);
+    let g = crate::watch::guard_parts();
+    if g[0] > 0 {
+        tracing::info!(
+            "the guards' main take per frame (asking of view memory): {:.0} takes, {:.0} of them clean; the others {:.2} ms to              their end ({:.0} protect calls, {:.2} ms); settled at any take: {:.0} blocks, {:.2} ms; cover: {:.0} calls, {:.0}              blocks shown elsewhere, {:.2} ms",
+            g[0] as f64 / frames,
+            g[1] as f64 / frames,
+            g[2] as f64 / 1e6 / frames,
+            g[8] as f64 / frames,
+            g[9] as f64 / 1e6 / frames,
+            g[3] as f64 / frames,
+            g[4] as f64 / 1e6 / frames,
+            g[5] as f64 / frames,
+            g[6] as f64 / frames,
+            g[7] as f64 / 1e6 / frames,
+        );
+    }
     let [begun, made_again, more] = [0, 1, 2].map(|i| ASKED_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if begun > 0.0 {
         tracing::info!(

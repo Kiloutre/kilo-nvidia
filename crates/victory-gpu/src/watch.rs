@@ -2261,11 +2261,14 @@ fn settle(g: &mut Guards) {
     if TO_SETTLE.load(SeqCst) == 0 {
         return;
     }
+    let settling = std::time::Instant::now();
     let opened = {
         let mut opened = OPENED.lock().unwrap_or_else(|e| e.into_inner());
         TO_SETTLE.store(0, SeqCst);
         std::mem::take(&mut *opened)
     };
+    GUARD_PARTS[3].fetch_add(opened.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    let _settled = PartNs(4, settling);
     for Opened { block, at, mut others, hot, took } in opened {
         if !took {
             // Another fault opened this block and was settled in between, so
@@ -3001,6 +3004,30 @@ impl Guards {
     }
 }
 
+/// Since the last frame-rate line, in every build, of [`guard`]'s main take
+/// of the guards' lock (the asking of a refresh of view memory): 0 such
+/// takes, 1 of them clean (the fast return); 2 nanoseconds from the take to
+/// the end for the others (with what they do with the lock let go); of
+/// [`settle`], at every take of the lock by anyone: 3 blocks brought in, 4
+/// nanoseconds; of [`cover`]: 5 calls, 6 blocks found shown elsewhere too,
+/// 7 nanoseconds; of [`protect`]: 8 calls, 9 nanoseconds. For the question
+/// of what the ~32 us a take on a core is (`guards-lean-ingame`).
+pub(crate) static GUARD_PARTS: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+
+/// [`GUARD_PARTS`], taken.
+pub(crate) fn guard_parts() -> [u64; 10] {
+    std::array::from_fn(|i| GUARD_PARTS[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Adds the nanoseconds since its start to `GUARD_PARTS[.0]` when dropped.
+struct PartNs(usize, std::time::Instant);
+
+impl Drop for PartNs {
+    fn drop(&mut self) {
+        GUARD_PARTS[self.0].fetch_add(self.1.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     protected: Blocks::new(),
     soft: Blocks::new(),
@@ -3275,7 +3302,9 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // other thread asks about it: `ASKING`); what the runtime tells meanwhile
     // takes the block out of the set, and it is looked at as any other.
     let mut g = guards_timed();
+    GUARD_PARTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if clean_or_held(&g, first, last) && !unsettled(first, last) {
+        GUARD_PARTS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if !BESIDE.any(first, last) {
             // Nothing written, mapped or new since the range was last taken.
             #[cfg(feature = "diagnostics")]
@@ -3305,6 +3334,8 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         }
         return Some(written);
     }
+    // The rest of the asking, timed to its end ([`GUARD_PARTS`]).
+    let _rest = PartNs(2, std::time::Instant::now());
     let unsure: Vec<_> = g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect();
     let mut came: Vec<(usize, bool)> = Vec::new();
     if !unsure.is_empty() {
@@ -3456,6 +3487,8 @@ fn is_view(start: usize, end: usize) -> bool {
 /// one of those is this memory written, and only a fault can say so.
 /// `VICTORY_VIEW_GUARD=0` leaves the other views as they are, as before.
 fn protect(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)]) {
+    let _protected = PartNs(9, std::time::Instant::now());
+    GUARD_PARTS[8].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Taken, from, to, 0);
     protect_here(g, from, to, soft);
@@ -3484,8 +3517,12 @@ pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 3] = [const { std::syn
 /// it), a write through it would not be seen: that block is not clean, and
 /// told as written at every asking, until it can. Whether all are covered.
 fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
+    let _covered = PartNs(7, std::time::Instant::now());
     let mut all = true;
-    for (page, others) in elsewhere(from * BLOCK, (to - from) * BLOCK) {
+    let shown = elsewhere(from * BLOCK, (to - from) * BLOCK);
+    GUARD_PARTS[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    GUARD_PARTS[6].fetch_add(shown.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    for (page, others) in shown {
         let block = page / BLOCK;
         if !g.protected.contains(block) {
             continue; // not there, or not ours to guard
