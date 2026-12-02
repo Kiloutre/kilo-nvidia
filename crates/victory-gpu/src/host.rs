@@ -1621,6 +1621,9 @@ const INTEGRATION_CANDIDATES: &[(&str, &str)] = &[
     ("VICTORY_HEAP_DIRECT_MB", "0"),
     ("VICTORY_WORKER_COLLECT", "0"),
     ("VICTORY_BDD_MEMO", "0"),
+    // copygap (live)
+    ("VICTORY_TAKE_BLOCKS", "0"),
+    ("VICTORY_TEXTURE_BACKOFF", "0"),
 ];
 
 /// [`INTEGRATION_CANDIDATES`] as `NAME=value` (`NAME=[default]` when unset), from `value` (an
