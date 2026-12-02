@@ -426,8 +426,8 @@ fn pools() -> bool {
 }
 
 /// Whether a submitted list is left without a host list until the title
-/// resets it (`VICTORY_LIST_LAZY=1`; off: it gets a new one at once, as
-/// before). Every title list held one at all times, recording or not, each
+/// resets it (`VICTORY_LIST_LAZY`, on unless `=0` since landing5; off: it
+/// gets a new one at once, as before). Every title list held one at all times, recording or not, each
 /// with two command allocators that keep their largest recording over a
 /// reset. Left without one, the lists the title keeps and does not reset
 /// for a while hold nothing, and the pool ([`IDLE_MOST`]) caps the rest.
@@ -435,7 +435,7 @@ fn pools() -> bool {
 fn lazy() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     crate::live_once!("VICTORY_LIST_LAZY", ON, |live| {
-        let on = crate::live::var_os(&live, "VICTORY_LIST_LAZY").is_some_and(|v| v == "1");
+        let on = crate::live::var_os(&live, "VICTORY_LIST_LAZY").is_none_or(|v| v != "0");
         if on {
             tracing::info!("submitted lists keep no host list until their reset (VICTORY_LIST_LAZY)");
         }
