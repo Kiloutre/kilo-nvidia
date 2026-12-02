@@ -1598,10 +1598,11 @@ fn say_separation_switches() {
         tracing::info!("memory separation: placement switches set: {}", set.join(", "));
     }
     tracing::info!(
-        "memory separation: effective defaults: VICTORY_SPARSE_WINDOWS={} VICTORY_MIRROR_LAZY={} VICTORY_CARD_BUFFERS_ADAPTIVE={} (=0 turns each off; lazy also needs file mirrors, own sends, no VICTORY_SEND_CHANGED, which the copies line reports)",
+        "memory separation: effective defaults: VICTORY_SPARSE_WINDOWS={} VICTORY_MIRROR_LAZY={} VICTORY_CARD_BUFFERS_ADAPTIVE={} VICTORY_CARD_SYNC_JOIN={} (=0 turns each off; lazy also needs file mirrors, own sends, no VICTORY_SEND_CHANGED, which the copies line reports)",
         crate::sparse::windows_on(),
         std::env::var_os("VICTORY_MIRROR_LAZY").is_none_or(|v| v != "0"),
-        value("VICTORY_CARD_BUFFERS_ADAPTIVE").is_none_or(|v| v.trim() != "0")
+        value("VICTORY_CARD_BUFFERS_ADAPTIVE").is_none_or(|v| v.trim() != "0"),
+        card_sync_join()
     );
     let (inplace, unsupported_late) = inplace_notes(crate::inplace::level(), late_stage() > 0);
     if inplace {
@@ -4515,8 +4516,8 @@ impl CardPlan {
 /// Whether the list that brings copies in the card's memory up to date goes
 /// to the queue in the same `ExecuteCommandLists` as the submission's own
 /// lists, at their head, instead of in a call of its own
-/// (`VICTORY_CARD_SYNC_JOIN=1`; off by default; live, read once per
-/// submission). Only for submissions sent ahead (`late`) without bounded
+/// (on by default; `VICTORY_CARD_SYNC_JOIN=0` sends it in a call of its own
+/// again; live, read once per submission). Only for submissions sent ahead (`late`) without bounded
 /// streaming, the upload queue or the copy check.
 ///
 /// Each call costs the submitting thread time: the card copies' upload-list
@@ -4529,7 +4530,7 @@ impl CardPlan {
 /// list is on the queue, so a fetch in between counts the send as later.
 fn card_sync_join() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    crate::live_once!("VICTORY_CARD_SYNC_JOIN", ON, |live| crate::live::var_os(&live, "VICTORY_CARD_SYNC_JOIN").is_some_and(|v| v == "1"))
+    crate::live_once!("VICTORY_CARD_SYNC_JOIN", ON, |live| crate::live::var_os(&live, "VICTORY_CARD_SYNC_JOIN").is_none_or(|v| v != "0"))
 }
 
 /// [`card_sync_join`]: upload lists joined to their submission's call, and
