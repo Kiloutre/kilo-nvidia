@@ -5245,8 +5245,10 @@ static RANGE_SPARES: Mutex<deflist::Spares<Ranges>> = Mutex::new(deflist::Spares
 
 /// Whether host lists keep only a small buffer of steps and of refreshed
 /// ranges over a reset, a recording that needs more taking a big one from a
-/// pool all lists share (`VICTORY_DEFLIST_POOL=1`, or the steps' pool in MiB;
-/// off by default). Read once, when a list first needs it.
+/// pool all lists share (`VICTORY_DEFLIST_POOL=1`, or the steps' pool's
+/// ceiling in MiB; off by default). The pool keeps what the recordings in
+/// flight need: buffers untaken for 10 s are freed. Read once, when a list
+/// first needs it.
 ///
 /// Each list kept the capacity of the largest recording it ever served, and
 /// the idle pool hands every list to light and heavy title lists in turn:
@@ -5264,8 +5266,9 @@ fn deflist_pool() -> Option<&'static deflist::Policies> {
         if let Some(p) = &policies {
             tracing::info!(
                 small_steps_kib = p.steps.small >> 10,
-                steps_pool_mib = p.steps.most >> 20,
-                ranges_pool_mib = p.ranges.most >> 20,
+                steps_pool_ceiling_mib = p.steps.most >> 20,
+                ranges_pool_ceiling_mib = p.ranges.most >> 20,
+                unused_freed_after_s = p.steps.window.as_secs(),
                 "host lists keep small deferred buffers over a reset, big ones pooled (VICTORY_DEFLIST_POOL)"
             );
         }
