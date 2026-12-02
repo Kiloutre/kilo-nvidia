@@ -537,7 +537,11 @@ fn parts() -> Vec<(Owner, u64)> {
                 Owner::TextureBlocksFree => crate::pool::texture_room(),
                 Owner::TileHeapsFree => crate::tiles::STATS[3].load(Relaxed).saturating_sub(tiles),
                 Owner::Buffers => buffers,
-                Owner::Windows => windows,
+                // A sparse card window (`VICTORY_SPARSE_CARD_WINDOWS`) is in `windows` by its
+                // whole size; the card holds its pool's heaps instead (given tiles and slack).
+                Owner::Windows => windows
+                    .saturating_sub(crate::sparse::kind_bytes(crate::sparse::Kind::CardWindow).0)
+                    .saturating_add(crate::sparse::card_pool_bytes()),
                 Owner::WindowsMapped => mapped,
                 Owner::Arenas => arenas,
                 Owner::HashTwins => twins,

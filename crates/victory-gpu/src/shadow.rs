@@ -1491,10 +1491,10 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     // copy holds bytes other than zeros ([`crate::sparse`]; the caller finds its side with
     // `sparse::side_of`). Counted in the card's bytes as the write-back side it replaces.
     let buffer = match crate::sparse::wanted(crate::sparse::card_all_on(), size, crate::sparse::least())
-        .then(|| crate::sparse::make(&host.device, size, crate::sparse::Kind::CardAll))
+        .then(|| crate::sparse::make_handed(&host.device, size, crate::sparse::Kind::CardAll))
         .flatten()
     {
-        Some((buffer, _side)) => buffer,
+        Some(buffer) => buffer,
         None => host.shared_buffer(size)?.0,
     };
     CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
@@ -2330,7 +2330,7 @@ fn take_under(counter: &AtomicU64, len: u64, most: u64) -> bool {
 /// A buffer in the card's memory for a window of `size` bytes, if it is to
 /// be there ([`window_card_most`]).
 fn window_card_for(size: u64) -> Option<ID3D12Resource> {
-    let there = window_room_for(size);
+    let there = window_room_for(size, true);
     if there.is_some() || !windows_own() || !cards() {
         return there;
     }
@@ -2342,7 +2342,7 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
     // The second side is system memory: it is counted in the placement ledger, not against
     // the windows' device-local budget. Sparse with `VICTORY_SPARSE_WINDOWS=1` ([`crate::sparse`]).
     if crate::sparse::wanted(crate::sparse::windows_on(), size, crate::sparse::least())
-        && let Some((buffer, _side)) = crate::sparse::make(&host.device, size, crate::sparse::Kind::WindowOwn)
+        && let Some(buffer) = crate::sparse::make_handed(&host.device, size, crate::sparse::Kind::WindowOwn)
     {
         return Some(buffer);
     }
@@ -2497,8 +2497,26 @@ fn windows_own() -> bool {
     crate::live_once!("VICTORY_WINDOWS_OWN", ON, |live| crate::live::var_os(&live, "VICTORY_WINDOWS_OWN").is_some_and(|v| v == "1"))
 }
 
-/// [`window_card_for`] in the card's own memory.
-fn window_room_for(size: u64) -> Option<ID3D12Resource> {
+/// The buffer of a window's side in the card's own memory: with `VICTORY_SPARSE_CARD_WINDOWS=1`
+/// and `sparse` (the caller finds the side with `sparse::side_of`, as `buffer_sides_fresh`
+/// does), a reserved buffer whose tiles get card memory only as the window needs them
+/// ([`crate::sparse::Kind::CardWindow`]); else a whole buffer, as before.
+fn card_window_buffer(host: &crate::host::Host, size: u64, sparse: bool) -> Option<ID3D12Resource> {
+    if sparse
+        && crate::sparse::wanted(true, size, crate::sparse::least())
+        && crate::sparse::card_windows_ready(&host.device)
+        && let Some(buffer) = crate::sparse::make_handed(&host.device, size, crate::sparse::Kind::CardWindow)
+    {
+        return Some(buffer);
+    }
+    host.uav_buffer(size)
+}
+
+/// [`window_card_for`] in the card's own memory. `sparse`: the caller takes the side
+/// [`card_window_buffer`] may make (not [`card_late_windows`], which makes its copy by hand).
+/// Counted in [`WINDOW_CARD_BYTES`] by the whole size, sparse or not (admission stays as it
+/// was; the texture queue weighs DXGI's use, so textures gain from the tiles never given).
+fn window_room_for(size: u64, sparse: bool) -> Option<ID3D12Resource> {
     let most = window_card_most();
     if most == 0 || !cards() {
         return None;
@@ -2530,7 +2548,7 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
             return None;
         }
         WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed);
-        let buffer = host.uav_buffer(size);
+        let buffer = card_window_buffer(host, size, sparse);
         if buffer.is_none() {
             WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
         } else if card.is_some_and(|c| !crate::cardadmit::floor_admits(settings, &c, size)) {
@@ -2559,7 +2577,7 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
         WINDOW_ROOM_REFUSED[1].fetch_add(size, Ordering::Relaxed);
         return None;
     }
-    let buffer = host.uav_buffer(size);
+    let buffer = card_window_buffer(host, size, sparse);
     if buffer.is_none() {
         WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
     }
@@ -2632,7 +2650,7 @@ fn card_late_windows() {
     due.truncate(LATE_AT_ONCE);
     let mut made = Vec::new();
     for (key, old) in due {
-        let Some(on_card) = window_room_for(old.len) else {
+        let Some(on_card) = window_room_for(old.len, false) else {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::CardLateRefused, 1);
             break;
@@ -2948,9 +2966,14 @@ pub(crate) fn census_sides(
         let Some(card) = &shadow.card else {
             continue;
         };
-        if shadow.sparse.as_ref().is_some_and(|s| s.kind() != crate::sparse::Kind::CardAll) {
+        if shadow.sparse.as_ref().is_some_and(|s| !crate::sparse::counted_whole(s.kind())) {
             continue;
         }
+        // A sparse card window (`VICTORY_SPARSE_CARD_WINDOWS`) holds only its given tiles.
+        let card_bytes = match &shadow.sparse {
+            Some(side) if side.kind() == crate::sparse::Kind::CardWindow => u64::from(side.mapped_tiles()) * crate::sparse::TILE as u64,
+            _ => card.size,
+        };
         let kind = if card.arena == Arena::OnCard {
             "ray-tracing arena"
         } else if card.arena == Arena::Spilled || shadow.fallback.0 != 0 {
@@ -2962,7 +2985,7 @@ pub(crate) fn census_sides(
         };
         if shadow.window && card.arena == Arena::No {
             waste.windows += 1;
-            waste.bytes += card.size;
+            waste.bytes += card_bytes;
             if !shadow.written.load(Ordering::Relaxed) {
                 let pages = shadow.copied.iter().filter(|at| at.load(Ordering::Relaxed) != 0).count() as u64;
                 waste.never_copied += shadow.len.saturating_sub(pages * PAGE as u64);
@@ -2976,11 +2999,11 @@ pub(crate) fn census_sides(
         } else if !shadow.window && card.arena == Arena::No {
             buffers.add(card.size, shadow.len);
         }
-        if card.size < least {
+        if card_bytes < least {
             continue;
         }
         out.push(crate::vramcensus::Big {
-            bytes: card.size,
+            bytes: card_bytes,
             what: format!("{kind} at {:#x} of {:.1} MB of title memory", shadow.start, shadow.len as f64 / (1u64 << 20) as f64),
         });
     }
@@ -6833,7 +6856,7 @@ impl Drop for Shadow {
             CARD_BYTES[0].fetch_sub(self.width(), Ordering::Relaxed);
         }
         if let Some(card) = &mut self.card {
-            if self.sparse.as_ref().is_some_and(|s| s.kind() != crate::sparse::Kind::CardAll) {
+            if self.sparse.as_ref().is_some_and(|s| !crate::sparse::counted_whole(s.kind())) {
                 // Never counted in the card's bytes ([`buffer_sides_fresh`], [`window_card_for`]).
                 // (`VICTORY_SPARSE_CARD_ALL`'s are, by [`card_for`], as the side they replace.)
             } else if card.arena == Arena::OnCard {
@@ -9593,6 +9616,17 @@ impl Shadow {
         self.sparse_dense();
     }
 
+    /// The memory class of the side shaders read. A reserved buffer has no heap of its own
+    /// (`GetHeapProperties` fails: `Other`); a sparse card window's tiles are in the card's
+    /// memory ([`crate::sparse::Kind::CardWindow`]), so it is device-local, and is counted as
+    /// the whole side it replaces ([`window_room_for`]; given back in `Drop`).
+    fn side_class(&self) -> crate::residency::HeapClass {
+        if self.sparse.as_ref().is_some_and(|s| s.kind() == crate::sparse::Kind::CardWindow) {
+            return crate::residency::HeapClass::DeviceLocal;
+        }
+        crate::residency::class_of(&self.buffer)
+    }
+
     /// Whether this copy's GPU side is a second copy of its bytes in system memory
     /// ([`SYSTEM_SECOND_SIDE_BYTES`]): it has a CPU side and its GPU side is not the card's own
     /// memory. Not for a sparse side: what it takes is the pool's heaps
@@ -12006,7 +12040,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
         // Both sides were just made, as zeros (a committed buffer, a pool's piece zeroed before
         // it is handed out, a fresh temporary file or private pages).
         shadow.know_zeros_as_made();
-        if crate::residency::class_of(&shadow.buffer) != crate::residency::HeapClass::DeviceLocal {
+        if shadow.side_class() != crate::residency::HeapClass::DeviceLocal {
             shadow.fallback = (size, admission.err().unwrap_or(crate::residency::Fallback::AllocationFailed));
             crate::residency::fallback_add(shadow.fallback.0, shadow.fallback.1);
             sys_side(false, shadow.card.is_some(), shadow.fallback.0, shadow.fallback.1, true);
@@ -12599,7 +12633,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // reaches it only through title memory (copy back, then refresh), as any title byte does.
     shadow.know_zeros_as_made();
     if let Some(admission) = admission
-        && crate::residency::class_of(&shadow.buffer) != crate::residency::HeapClass::DeviceLocal
+        && shadow.side_class() != crate::residency::HeapClass::DeviceLocal
     {
         shadow.fallback = (len, admission.err().unwrap_or(crate::residency::Fallback::AllocationFailed));
         crate::residency::fallback_add(shadow.fallback.0, shadow.fallback.1);
