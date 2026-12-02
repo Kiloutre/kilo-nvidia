@@ -4597,6 +4597,8 @@ mod backoff_tests {
         staging: Vec<u8>,
         seen: bool,
         phase: u64,
+        /// [`super::hot_textures`] (the rule before has it on).
+        hot_on: bool,
         rule: Rule,
         /// The first frame its staging differed from title memory.
         stale_since: Option<u64>,
@@ -4610,7 +4612,7 @@ mod backoff_tests {
             let read = match &mut self.rule {
                 Rule::Now { last, on } => {
                     let on = *on;
-                    last.guarded_check(exact, changed, now, frame, self.phase, true, || on(frame))
+                    last.guarded_check(exact, changed, now, frame, self.phase, self.hot_on, || on(frame))
                 }
                 Rule::Before(b) => {
                     let unwritten = b.asked != 0 && !changed;
@@ -4634,7 +4636,7 @@ mod backoff_tests {
                 self.staging.copy_from_slice(&self.memory);
                 match &mut self.rule {
                     Rule::Now { last, .. } => {
-                        last.found_blind(blind, frame, true);
+                        last.found_blind(blind, frame, self.hot_on);
                     }
                     Rule::Before(b) => {
                         if blind {
@@ -4670,13 +4672,15 @@ mod backoff_tests {
     /// Runs the model with `rule` for every texture and asserts what holds
     /// under any rule: a write the guard saw is in the staging buffer after
     /// the frame's checks, byte for byte; a write it did not see is there
-    /// within `stale_frames`; a video, once caught, is there every frame.
-    fn run(rule: impl Fn() -> Rule, stale_frames: u64) -> Ran {
+    /// within `stale_frames`; a video, once caught, is there every frame
+    /// (with `hot_on`), or within a turn (without: each read finds it
+    /// changed, so it is never quiet).
+    fn run(rule: impl Fn() -> Rule, stale_frames: u64, hot_on: bool) -> Ran {
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
         let mut textures: Vec<Tex> = (0..TEXTURES)
             .map(|i| {
                 let memory: Vec<u8> = (0..4096).map(|b| (b * 31 + i * 7) as u8).collect();
-                Tex { staging: vec![0; memory.len()], memory, seen: false, phase: (i as u64 * 5) % 13, rule: rule(), stale_since: None }
+                Tex { staging: vec![0; memory.len()], memory, seen: false, phase: (i as u64 * 5) % 13, hot_on, rule: rule(), stale_since: None }
             })
             .collect();
         let mut ran = Ran { read: 0, read_still: 0, stagings: Vec::new() };
@@ -4737,7 +4741,13 @@ mod backoff_tests {
                         frame - since < stale_frames,
                         "frame {frame}, texture {i}: an unseen write stayed out of the staging buffer since frame {since}"
                     );
-                    if i < VIDEOS && frame < VIDEO_TO {
+                    if i < VIDEOS && frame < VIDEO_TO && !hot_on {
+                        assert!(
+                            caught[i].is_none() || frame - since < TURN,
+                            "frame {frame}, video {i} (not hot): caught in frame {:?}, then out of date since {since}",
+                            caught[i]
+                        );
+                    } else if i < VIDEOS && frame < VIDEO_TO {
                         assert!(
                             caught[i].is_none(),
                             "frame {frame}, video {i}: caught in frame {:?}, then left out while it played",
@@ -4762,12 +4772,15 @@ mod backoff_tests {
     /// turns). The switch also flips while it runs (live).
     #[test]
     fn texture_backoff_reads_less_and_misses_only_unseen_writes_for_a_bounded_time() {
-        let before = run(|| Rule::Before(Before::default()), TURN);
-        let off = run(|| Rule::Now { last: Last::default(), on: |_| false }, TURN);
+        let before = run(|| Rule::Before(Before::default()), TURN, true);
+        let off = run(|| Rule::Now { last: Last::default(), on: |_| false }, TURN, true);
         assert_eq!(off.read, before.read, "off: the bytes read differ from the rule before the switch");
         assert!(off.stagings == before.stagings, "off: a staging buffer differs from the rule before the switch");
-        let on = run(|| Rule::Now { last: Last::default(), on: |_| true }, BACKOFF_EVERY * TURN);
-        let flipping = run(|| Rule::Now { last: Last::default(), on: |frame| (frame / 250).is_multiple_of(2) }, BACKOFF_EVERY * TURN);
+        let on = run(|| Rule::Now { last: Last::default(), on: |_| true }, BACKOFF_EVERY * TURN, true);
+        let flipping = run(|| Rule::Now { last: Last::default(), on: |frame| (frame / 250).is_multiple_of(2) }, BACKOFF_EVERY * TURN, true);
+        // `VICTORY_TEXTURE_HOT=0`: a change found does not make a texture
+        // hot, so only the quiet count keeps a changing texture read.
+        run(|| Rule::Now { last: Last::default(), on: |_| true }, BACKOFF_EVERY * TURN, false);
         eprintln!(
             "texture backoff model: read off {} KB, on {} KB, flipping {} KB; of them textures seldom written, late: off {} KB, on {} KB",
             off.read >> 10,
@@ -4780,5 +4793,95 @@ mod backoff_tests {
         // model's rate those reads outweigh the turns that are left out.)
         assert!(on.read_still * 3 < off.read_still, "on: textures seldom written read {} of {} bytes", on.read_still, off.read_still);
         assert!(on.read < flipping.read && flipping.read < off.read);
+    }
+}
+
+/// `VICTORY_TEXTURE_BACKOFF` replayed natively at the dev box's scale: the
+/// real [`Last::guarded_check`], [`turn_phase`] and [`digest`] over
+/// textures in real memory, the switch flipped live A B B A.
+#[cfg(test)]
+mod backoff_bench {
+    use super::{Last, digest, turn_phase};
+
+    /// Run with `cargo test --release -p victory-gpu --lib -- --ignored
+    /// --nocapture texture_backoff_replay_bench`. `BENCH_TEX_MB` (224): the
+    /// guarded textures' memory. Each texture is 64 KiB to 512 KiB. Per
+    /// frame, 2 % of them are written through the guard every second frame
+    /// (the textures the title draws into memory); the rest get a write the
+    /// guard sees once in 5,000 frames and one it cannot see once in 50,000.
+    /// Every texture is checked once a frame. A change is "detiled" by a copy
+    /// into its staging buffer.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn texture_backoff_replay_bench() {
+        let total: usize = std::env::var("BENCH_TEX_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(224) << 20;
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        struct Tex {
+            memory: Vec<u8>,
+            staging: Vec<u8>,
+            last: Last,
+            seen: bool,
+            busy: bool,
+        }
+        let mut textures = Vec::new();
+        let mut made = 0;
+        while made < total {
+            let size = (1 + (next() % 8) as usize) << 16;
+            let memory: Vec<u8> = (0..size).map(|b| (b as u64 ^ next()) as u8).collect();
+            made += size;
+            textures.push(Tex { staging: vec![0; size], memory, last: Last::default(), seen: false, busy: next().is_multiple_of(50) });
+        }
+        let mut frame = 0u64;
+        let mut phase = |on: bool, frames: u64, label: &str, textures: &mut Vec<Tex>, next: &mut dyn FnMut() -> u64| {
+            let (mut read, mut changed, mut took) = (0u64, 0u64, std::time::Duration::ZERO);
+            for _ in 0..frames {
+                for t in textures.iter_mut() {
+                    let at = (next() as usize) % t.memory.len();
+                    if t.busy && frame.is_multiple_of(2) || next().is_multiple_of(5000) {
+                        t.memory[at] = t.memory[at].wrapping_add(1);
+                        t.seen = true;
+                    } else if next().is_multiple_of(50_000) {
+                        t.memory[at] = t.memory[at].wrapping_add(1);
+                    }
+                }
+                let started = std::time::Instant::now();
+                for t in textures.iter_mut() {
+                    let start = t.memory.as_ptr() as usize;
+                    let seen = std::mem::take(&mut t.seen);
+                    let Some(blind) = t.last.guarded_check(false, seen, frame + 1, frame, turn_phase(start), true, || on) else {
+                        continue;
+                    };
+                    read += t.memory.len() as u64;
+                    let hash = Some(digest(&t.memory));
+                    if t.last.hash != hash {
+                        t.last.hash = hash;
+                        t.staging.copy_from_slice(&t.memory);
+                        t.last.found_blind(blind, frame, true);
+                        changed += t.memory.len() as u64;
+                    }
+                }
+                took += started.elapsed();
+                frame += 1;
+            }
+            let f = frames as f64;
+            eprintln!(
+                "{label} VICTORY_TEXTURE_BACKOFF={}: {:.1} MB/frame read and hashed, {:.2} MB/frame changed, {:.2} ms/frame",
+                u8::from(on),
+                read as f64 / f / 1e6,
+                changed as f64 / f / 1e6,
+                took.as_secs_f64() * 1e3 / f
+            );
+        };
+        eprintln!("{} textures, {} MB", textures.len(), made >> 20);
+        phase(false, 192, "warm-up", &mut textures, &mut next);
+        for (on, label) in [(false, "A"), (true, "B"), (true, "B"), (false, "A")] {
+            phase(on, 256, label, &mut textures, &mut next);
+        }
     }
 }
