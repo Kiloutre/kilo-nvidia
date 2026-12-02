@@ -23,6 +23,12 @@
 //!   Under sustained pressure the coldest card copies may go back to the PC ([`Pressure::Shed`]).
 //! - [`pick`]: copies that were turned down, and that nothing holds now, are let go a few at a
 //!   time while the card has room for them. The next ask makes them again, through [`admit`].
+//! - Textures first ([`Settings::texture_reserve`], [`Settings::yield_to_textures`], on by
+//!   default): copies past today's rule leave `VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_MB` (512)
+//!   under the texture queue's line to textures, and none are admitted while the queue has no room
+//!   or makes textures from their small levels ([`Pressure::Yield`]). What today's rule admits is
+//!   still admitted. `VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_MB=0` with `..._TEXTURES_YIELD=0` is
+//!   `7ed2584`'s rule.
 //! - [`way`], [`pick_both`]: with `VICTORY_CARD_BUFFERS_ADAPTIVE_MOVE=1`, turned-down copies a
 //!   descriptor slot or a list holds are moved as well: taken over, as `grow` takes over windows,
 //!   and kept until nothing shows them, while the next ask makes the new copy.
@@ -81,6 +87,20 @@ pub(crate) struct Settings {
     /// admits still fits once the budget is cut (`VICTORY_CARD_BUFFERS_ADAPTIVE_CUT_MB`, 1,792 by
     /// default; 0: the budget as it is).
     pub cut_reserve: u64,
+    /// Room under the texture queue's line that copies past today's rule (the floor) leave to
+    /// textures (`VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_MB`, 512 by default; 0: none, as in
+    /// `7ed2584`). Copies and textures weigh the card's use against the same line (`line` here is
+    /// the queue's line less targets and a margin as large as the queue's face headroom), so
+    /// without it the first to ask wins: in the S14 landing smoke run (2026-12-02 05:55) windows
+    /// went 1,902 MB past their fixed cap in the world-load burst, the texture queue reached "no
+    /// room, new textures wait" 23 s later with 4,258 MB of windows on the card, and 911 textures
+    /// were made from their small levels within five seconds.
+    pub texture_reserve: u64,
+    /// Whether copies past the floor stop while textures are short of room
+    /// ([`Pressure::Yield`]): the texture queue says no room, or textures were made from their
+    /// small levels since the last look (`VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_YIELD=0`: they do
+    /// not, as in `7ed2584`). What today's rule admits is still admitted.
+    pub yield_to_textures: bool,
 }
 
 impl Default for Settings {
@@ -99,6 +119,8 @@ impl Default for Settings {
             move_held: false,
             windows: true,
             cut_reserve: 1792 * MIB,
+            texture_reserve: 512 * MIB,
+            yield_to_textures: true,
         }
     }
 }
@@ -125,6 +147,8 @@ pub(crate) fn settings_from(get: impl Fn(&str) -> Option<String>) -> Option<Sett
         move_held: get("VICTORY_CARD_BUFFERS_ADAPTIVE_MOVE").is_some_and(|v| v.trim() == "1"),
         windows: get("VICTORY_CARD_BUFFERS_ADAPTIVE_WINDOWS").is_none_or(|v| v.trim() != "0"),
         cut_reserve: num("VICTORY_CARD_BUFFERS_ADAPTIVE_CUT_MB").map_or(d.cut_reserve, |mb| mb.min(8192) * MIB),
+        texture_reserve: num("VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_MB").map_or(d.texture_reserve, |mb| mb.min(8192) * MIB),
+        yield_to_textures: get("VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_YIELD").is_none_or(|v| v.trim() != "0"),
     })
 }
 
@@ -170,9 +194,11 @@ pub(crate) fn planned_budget(s: &Settings, budget: u64, first: u64, cut_seen: bo
     budget.min(first.saturating_sub(s.cut_reserve))
 }
 
-/// The card's use, with a new copy, may come up to this ([`admit`]).
+/// The card's use, with a new copy, may come up to this ([`admit`]): the texture queue's line
+/// less the room kept for targets, the margin, and the room left to textures
+/// ([`Settings::texture_reserve`]).
 pub(crate) fn line(s: &Settings, c: &Card) -> u64 {
-    c.room_line.saturating_sub(c.targets_kept).saturating_sub(s.margin)
+    c.room_line.saturating_sub(c.targets_kept).saturating_sub(s.margin).saturating_sub(s.texture_reserve)
 }
 
 /// The most bytes of device-local card copies: the setting, or half the budget.
@@ -196,8 +222,9 @@ pub(crate) enum Verdict {
 /// Whether a copy of `size` bytes goes to the card: what the floor admits ([`floor_admits`]),
 /// and what fits under [`line`] and [`most`]. Nothing under pressure, nor without the card's
 /// numbers (`None`, e.g. no adapter).
+/// While textures are short of room ([`Pressure::Yield`]) only what the floor admits is.
 pub(crate) fn admit(s: &Settings, card: Option<&Card>, pressure: Pressure, size: u64) -> Verdict {
-    if pressure != Pressure::Calm {
+    if pressure != Pressure::Calm && pressure != Pressure::Yield {
         return Verdict::Pressure;
     }
     let Some(c) = card else {
@@ -205,6 +232,9 @@ pub(crate) fn admit(s: &Settings, card: Option<&Card>, pressure: Pressure, size:
     };
     if floor_admits(s, c, size) {
         return Verdict::Admit;
+    }
+    if pressure == Pressure::Yield {
+        return Verdict::Pressure;
     }
     if c.copies.saturating_add(size) > most(s, c.budget) {
         return Verdict::Cap;
@@ -224,11 +254,17 @@ pub(crate) fn floor_admits(s: &Settings, c: &Card, size: u64) -> bool {
 /// The room left for copies now, in bytes (0 under pressure): under [`line`] and [`most`], or
 /// under the floor's line and cap if that is more. What turned-down copies may be let go for in
 /// one pass ([`pick`]).
+///
+/// While textures are short of room ([`Pressure::Yield`]): the floor's room alone.
 pub(crate) fn room(s: &Settings, c: &Card, pressure: Pressure) -> u64 {
-    if pressure != Pressure::Calm {
+    if pressure != Pressure::Calm && pressure != Pressure::Yield {
         return 0;
     }
-    let adaptive = line(s, c).saturating_sub(c.used).min(most(s, c.budget).saturating_sub(c.copies));
+    let adaptive = if pressure == Pressure::Yield {
+        0
+    } else {
+        line(s, c).saturating_sub(c.used).min(most(s, c.budget).saturating_sub(c.copies))
+    };
     let floor = if s.floor { c.floor_line.saturating_sub(c.used).min(c.floor_most.saturating_sub(c.copies)) } else { 0 };
     adaptive.max(floor)
 }
@@ -243,6 +279,9 @@ pub(crate) enum Pressure {
     Hold,
     /// None are admitted, and with `demote_bytes` the coldest card copies go back to the PC.
     Shed,
+    /// Textures are short of room ([`Settings::yield_to_textures`]): only what the floor, today's
+    /// rule, admits is admitted; nothing past it.
+    Yield,
 }
 
 impl Pressure {
@@ -251,6 +290,7 @@ impl Pressure {
             Pressure::Calm => 0,
             Pressure::Hold => 1,
             Pressure::Shed => 2,
+            Pressure::Yield => 3,
         }
     }
 
@@ -258,6 +298,7 @@ impl Pressure {
         match n {
             1 => Pressure::Hold,
             2 => Pressure::Shed,
+            3 => Pressure::Yield,
             _ => Pressure::Calm,
         }
     }
@@ -267,6 +308,7 @@ impl Pressure {
             Pressure::Calm => "calm",
             Pressure::Hold => "hold",
             Pressure::Shed => "shed",
+            Pressure::Yield => "yield to textures",
         }
     }
 }
@@ -282,6 +324,12 @@ pub(crate) struct Signals {
     /// Textures slot eviction let go that were made again within its "too soon" time, since the
     /// start (`resource::SLOT_EVICT[4]`): a count that only grows.
     pub back_too_soon: u64,
+    /// Whether the texture queue says there is no room for new textures now
+    /// (`resource::room_lately`).
+    pub textures_short: bool,
+    /// Textures made from their small levels for want of room, since the start
+    /// (`resource::SMALL_COUNTS[0]`): a count that only grows.
+    pub small_made: u64,
 }
 
 /// Pressure judged from one look to the next, with a hold that lasts `hold_ms` after the last
@@ -296,6 +344,10 @@ pub(crate) struct Gauge {
     hold_until: u64,
     /// Looks in a row that saw shedding pressure.
     shed_looks: u32,
+    /// `small_made` at the last look.
+    last_small: u64,
+    /// Until when copies past the floor stay stopped for textures, in the caller's milliseconds.
+    yield_until: u64,
     /// What the last look said.
     pub now: Pressure,
 }
@@ -312,14 +364,24 @@ impl Gauge {
     /// - Hold: the use is within `hold_margin` of the budget; any texture came back too soon; or,
     ///   with `yield_to_eviction`, slot eviction is on. Admissions then stay stopped `hold_ms`
     ///   after the last such look.
+    /// - Yield, with `yield_to_textures`: the texture queue has no room, or textures were made
+    ///   from their small levels since the last look. Copies past the floor then stay stopped
+    ///   `hold_ms` after the last such look; Hold and Shed come first.
     /// - Calm otherwise. A budget cut alone does not hold: the system cuts it with the world's
     ///   first frame (15,229 to 13,389 MB in the owner's warm run), the very frame the copies are
     ///   made in, and [`line`] follows the budget each admission reads.
     pub(crate) fn look(&mut self, s: &Settings, sig: &Signals, now_ms: u64) -> Pressure {
-        // The first look has no "before": what came back before it is not counted as new.
+        // The first look has no "before": what came back, or was made small, before it is not
+        // counted as new.
         let back = if self.looked { sig.back_too_soon.saturating_sub(self.last_back) } else { 0 };
+        let small = if self.looked { sig.small_made.saturating_sub(self.last_small) } else { 0 };
         self.looked = true;
         self.last_back = sig.back_too_soon;
+        self.last_small = sig.small_made;
+        let short = s.yield_to_textures && (sig.textures_short || small > 0);
+        if short {
+            self.yield_until = now_ms.saturating_add(s.hold_ms);
+        }
         let over = sig.used > sig.budget;
         let thrash = sig.evicting && back >= s.thrash;
         if over || thrash {
@@ -336,6 +398,8 @@ impl Gauge {
             Pressure::Shed
         } else if held || now_ms < self.hold_until {
             Pressure::Hold
+        } else if short || now_ms < self.yield_until {
+            Pressure::Yield
         } else {
             Pressure::Calm
         };
@@ -453,9 +517,15 @@ mod tests {
         }
     }
 
+    /// The rule as it was before textures came first (`7ed2584`): no room left to textures, no
+    /// yielding. The tests below that pin that rule's numbers use it.
+    fn before() -> Settings {
+        Settings { texture_reserve: 0, yield_to_textures: false, ..Settings::default() }
+    }
+
     /// The line alone, without today's rule as a floor.
     fn no_floor() -> Settings {
-        Settings { floor: false, ..Settings::default() }
+        Settings { floor: false, ..before() }
     }
 
     #[test]
@@ -465,7 +535,7 @@ mod tests {
         assert_eq!(settings_from(env(&[("VICTORY_CARD_BUFFERS_ADAPTIVE", "1")])), Some(Settings::default()));
         assert_eq!(settings_from(env(&[("VICTORY_CARD_BUFFERS_ADAPTIVE", " 1 ")])), Some(Settings::default()));
         let floorless = settings_from(env(&[("VICTORY_CARD_BUFFERS_ADAPTIVE", "1"), ("VICTORY_CARD_BUFFERS_ADAPTIVE_FLOOR", "0")]));
-        assert_eq!(floorless, Some(no_floor()));
+        assert_eq!(floorless, Some(Settings { floor: false, ..Settings::default() }));
     }
 
     #[test]
@@ -515,7 +585,7 @@ mod tests {
         assert_eq!(admit(&s, Some(&c), Pressure::Calm, 1_095 * MIB), Verdict::Budget);
         // The floor: 97 % of 13,552 MB (13,142.x MB) less the use is more room, but its cap,
         // 2,048 MB less the 1,035 MB of device-local copies, is 1,013 MB: the line's 1,094 stays.
-        let f = Settings::default();
+        let f = before();
         assert_eq!(room(&f, &c, Pressure::Calm), 1_094 * MIB);
         // With fewer copies on the card the floor gives more, up to its 97 % line.
         let few = Card { copies: 0, ..c };
@@ -594,7 +664,7 @@ mod tests {
     }
 
     fn sig(budget_mb: u64, used_mb: u64, evicting: bool, back: u64) -> Signals {
-        Signals { budget: budget_mb * MIB, used: used_mb * MIB, evicting, back_too_soon: back }
+        Signals { budget: budget_mb * MIB, used: used_mb * MIB, evicting, back_too_soon: back, textures_short: false, small_made: 0 }
     }
 
     #[test]
@@ -667,7 +737,7 @@ mod tests {
 
     #[test]
     fn pressure_survives_its_byte() {
-        for p in [Pressure::Calm, Pressure::Hold, Pressure::Shed] {
+        for p in [Pressure::Calm, Pressure::Hold, Pressure::Shed, Pressure::Yield] {
             assert_eq!(Pressure::from_u8(p.as_u8()), p);
         }
         assert_eq!(Pressure::from_u8(9), Pressure::Calm);
@@ -739,7 +809,7 @@ mod tests {
 
     #[test]
     fn windows_past_their_fixed_cap_go_to_the_card_while_the_burst_has_room() {
-        let s = Settings::default();
+        let s = before();
         // Under today's cap: today's rule admits, as before.
         assert_eq!(admit(&s, Some(&burst_windows(9_500, 2_000)), Pressure::Calm, 64 * MIB), Verdict::Admit);
         // At today's cap: the line, drawn from 15,229 - 1,792 MB, less 768 MiB, targets and margin:
@@ -754,7 +824,7 @@ mod tests {
 
     #[test]
     fn windows_in_gameplay_get_the_room_the_cut_budget_leaves() {
-        let s = Settings::default();
+        let s = before();
         // After the cut: budget 13,429 MB, 11,300 in use. By default the texture queue keeps half
         // the targets' peak for them in gameplay too (`resource::targets_kept_from_peak`: about
         // 800 MiB of a 1.6 GB peak), so today's line for windows is 89 % of the budget less that
@@ -828,5 +898,93 @@ mod tests {
         assert_eq!(pick_both(reask.clone(), moved.clone(), 2_000, 0), (vec![], vec![]));
         // Room for the re-ask alone.
         assert_eq!(pick_both(reask, moved, 2_000, 100 * MIB), (vec![1], vec![]));
+    }
+    #[test]
+    fn textures_first_is_on_by_default_and_both_switches_roll_it_back() {
+        let d = Settings::default();
+        assert_eq!(d.texture_reserve, 512 * MIB);
+        assert!(d.yield_to_textures);
+        let off = settings_from(env(&[
+            ("VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_MB", "0"),
+            ("VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_YIELD", "0"),
+        ]));
+        assert_eq!(off, Some(before()));
+        let big = settings_from(env(&[("VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_MB", "99999")])).unwrap();
+        assert_eq!(big.texture_reserve, 8192 * MIB);
+        assert!(big.yield_to_textures);
+    }
+
+    /// Windows in the S14 landing smoke run at 04:57:28, after the budget cut: 14,473 MB budget,
+    /// 12,239 MB in use, the texture queue's line 13,705 MB, 885 MB kept for targets, 4,162 MB of
+    /// windows on the card (today's cap 2,560 MiB, so only the adaptive line admits them).
+    fn smoke_windows() -> Card {
+        Card {
+            budget: 14_473 * MIB,
+            used: 12_239 * MIB,
+            room_line: 13_705 * MIB,
+            targets_kept: 885 * MIB,
+            copies: 4_162 * MIB,
+            floor_line: 13_705 * MIB,
+            floor_most: 2560 * MIB,
+        }
+    }
+
+    #[test]
+    fn copies_past_the_floor_leave_room_to_textures() {
+        let c = smoke_windows();
+        // 7ed2584: the line is 13,705 - 885 - 256 = 12,564 MB, so windows kept coming (they were
+        // 4,258 MB five seconds later, when the queue said "no room").
+        assert_eq!(line(&before(), &c), 12_564 * MIB);
+        assert_eq!(admit(&before(), Some(&c), Pressure::Calm, 64 * MIB), Verdict::Admit);
+        // Now 512 MiB under it stays the textures': 12,052 MB, under the use already.
+        let s = Settings::default();
+        assert_eq!(line(&s, &c), 12_052 * MIB);
+        assert_eq!(admit(&s, Some(&c), Pressure::Calm, 64 * MIB), Verdict::Budget);
+        assert_eq!(room(&s, &c, Pressure::Calm), 0);
+        // What today's rule admits is admitted still: windows under their 2,560 MiB cap.
+        let few = Card { copies: 1_000 * MIB, ..c };
+        assert_eq!(admit(&s, Some(&few), Pressure::Calm, 64 * MIB), Verdict::Admit);
+    }
+
+    fn short(budget_mb: u64, used_mb: u64, textures_short: bool, small_made: u64) -> Signals {
+        Signals { textures_short, small_made, ..sig(budget_mb, used_mb, false, 0) }
+    }
+
+    #[test]
+    fn textures_short_of_room_stop_copies_past_the_floor() {
+        let s = Settings::default();
+        let mut g = Gauge::default();
+        // Small textures made before the first look are not new.
+        assert_eq!(g.look(&s, &short(14_473, 12_000, false, 50), 0), Pressure::Calm);
+        // The queue says no room: yield, for `hold_ms` after the last such look.
+        assert_eq!(g.look(&s, &short(14_473, 12_760, true, 50), 1_000), Pressure::Yield);
+        assert_eq!(g.look(&s, &short(14_473, 12_760, false, 50), 10_999), Pressure::Yield);
+        assert_eq!(g.look(&s, &short(14_473, 12_760, false, 50), 11_000), Pressure::Calm);
+        // Textures made small since the last look: yield too.
+        assert_eq!(g.look(&s, &short(14_473, 12_760, false, 961), 12_000), Pressure::Yield);
+        // Near the budget, holding comes first.
+        assert_eq!(g.look(&s, &short(14_473, 14_300, true, 961), 13_000), Pressure::Hold);
+        // Switched off: textures do not stop copies.
+        let off = Settings { yield_to_textures: false, ..s };
+        let mut g = Gauge::default();
+        assert_eq!(g.look(&off, &short(14_473, 12_000, false, 0), 0), Pressure::Calm);
+        assert_eq!(g.look(&off, &short(14_473, 12_000, true, 900), 1_000), Pressure::Calm);
+    }
+
+    #[test]
+    fn yielding_admits_what_the_floor_does_and_nothing_past_it() {
+        let s = Settings::default();
+        // Title buffers in gameplay: the floor (97 % and 2,048 MiB) admits 1,013 MB more.
+        let c = gameplay();
+        assert_eq!(admit(&s, Some(&c), Pressure::Yield, 1_013 * MIB), Verdict::Admit);
+        assert_eq!(admit(&s, Some(&c), Pressure::Yield, 1_014 * MIB), Verdict::Pressure);
+        assert_eq!(room(&s, &c, Pressure::Yield), 1_013 * MIB);
+        // Windows past their cap: nothing while yielding, even where the line has room.
+        let w = Card { used: 9_000 * MIB, ..smoke_windows() };
+        assert_eq!(admit(&s, Some(&w), Pressure::Calm, 64 * MIB), Verdict::Admit);
+        assert_eq!(admit(&s, Some(&w), Pressure::Yield, 64 * MIB), Verdict::Pressure);
+        assert_eq!(room(&s, &w, Pressure::Yield), 0);
+        // Without a floor, yielding admits nothing.
+        assert_eq!(admit(&Settings { floor: false, ..s }, Some(&c), Pressure::Yield, MIB), Verdict::Pressure);
     }
 }

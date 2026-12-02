@@ -774,6 +774,8 @@ fn adaptive() -> Option<&'static crate::cardadmit::Settings> {
                     retry_idle_ms = s.retry_idle_ms,
                     demote_mb = s.demote_bytes >> 20,
                     floor = s.floor,
+                    textures_mb = s.texture_reserve >> 20,
+                    yield_to_textures = s.yield_to_textures,
                     "card copies admitted by the card's room (VICTORY_CARD_BUFFERS_ADAPTIVE=1) instead of the fixed cap"
                 );
             }
@@ -1186,8 +1188,9 @@ pub(crate) fn card_reask() {
 static GAUGE: Mutex<Option<crate::cardadmit::Gauge>> = Mutex::new(None);
 
 /// Since the start: card copies let go under pressure to be made again in the PC's memory
-/// ([`card_demote`]) and their bytes; looks that found the card held, and shedding.
-static DEMOTED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// ([`card_demote`]) and their bytes; looks that found the card held, and shedding; looks that
+/// found textures short of room ([`crate::cardadmit::Pressure::Yield`]).
+static DEMOTED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// A look at the card for [`adaptive`] admissions, once a second ([`card_reask`]): its use and
 /// budget, and slot eviction's (`crate::resource::SLOT_STATE`, `SLOT_EVICT`: whether it is
@@ -1203,6 +1206,10 @@ fn card_pressure_look(settings: &crate::cardadmit::Settings, memory: Option<[u64
         used,
         evicting: crate::resource::SLOT_STATE[0].load(Ordering::Relaxed) != 0,
         back_too_soon: crate::resource::SLOT_EVICT[4].load(Ordering::Relaxed),
+        // Textures short of room (`cardadmit::Settings::yield_to_textures`): the queue's own
+        // answer of the last tenth of a second, and textures made from their small levels.
+        textures_short: settings.yield_to_textures && !crate::resource::room_lately(),
+        small_made: crate::resource::SMALL_COUNTS[0].load(Ordering::Relaxed),
     };
     let (was, now) = {
         let mut gauge = GAUGE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1214,6 +1221,7 @@ fn card_pressure_look(settings: &crate::cardadmit::Settings, memory: Option<[u64
     match now {
         Pressure::Hold => DEMOTED[2].fetch_add(1, Ordering::Relaxed),
         Pressure::Shed => DEMOTED[3].fetch_add(1, Ordering::Relaxed),
+        Pressure::Yield => DEMOTED[4].fetch_add(1, Ordering::Relaxed),
         Pressure::Calm => 0,
     };
     if now != was {
@@ -1308,7 +1316,8 @@ fn reask_line(settings: &crate::cardadmit::Settings, card: Option<&crate::cardad
          asked again since the start: {} let go or moved ({} MB), made again on the card {} ({} MB), in the PC's memory {} ({} MB), not asked for within {} s {}; \
          turned down and held by a list or a slot now: {} ({} MB); moved while held (VICTORY_CARD_BUFFERS_ADAPTIVE_MOVE) since the start: \
          {} ({} MB), their old copies let go once nothing showed them {} ({} MB); under pressure since the start: {} looks held, {} shedding, \
-         {} copies let go from the card ({} MB)",
+         {} copies let go from the card ({} MB); {} looks yielding to textures short of room, {} MB of the line left to textures \
+         (VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_MB/_YIELD)",
         pressure.name(),
         card.map_or(0, |c| mb(c.used)),
         card.map_or(0, |c| mb(c.budget)),
@@ -1342,6 +1351,8 @@ fn reask_line(settings: &crate::cardadmit::Settings, card: Option<&crate::cardad
         DEMOTED[3].load(Ordering::Relaxed),
         DEMOTED[0].load(Ordering::Relaxed),
         mb(DEMOTED[1].load(Ordering::Relaxed)),
+        DEMOTED[4].load(Ordering::Relaxed),
+        mb(settings.texture_reserve),
     );
 }
 
