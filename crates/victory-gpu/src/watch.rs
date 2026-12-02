@@ -7989,8 +7989,8 @@ mod beside_parts_tests {
     /// The oracle. A copy of four guarded blocks of view memory, refreshed
     /// (`Shadow::update`, through the real guards and journal) after each
     /// round of the title's copies put beside the guards (some across a
-    /// 4 KiB edge), bytes streamed in beside a guard, and faults that open a
-    /// block something was put into. Off, on, and flipped every 8 rounds:
+    /// 4 KiB edge), bytes streamed in beside a guard, and faults (and opens
+    /// under the lock) of a block something was put into. Off, on, and flipped every 8 rounds:
     /// after every refresh the copy is title memory, byte for byte; the bytes
     /// taken are exactly the 4 KiB parts put into blocks nothing else wrote
     /// (on), or their 64 KiB blocks (off, and for every other block).
@@ -8071,6 +8071,16 @@ mod beside_parts_tests {
                     crate::titlewrite::ON_IN_TEST.set(true);
                     whole[b] = true;
                 }
+                if round % 11 == 6 {
+                    // Put into, then opened under the guards' lock (as for a
+                    // block that has had its share) and written there.
+                    let b = next(&mut seed) % BLOCKS;
+                    put(&mut seed, b, 4 * KERNEL_PAGE, 8, &mut parts);
+                    opened_for_writing(one + b * BLOCK);
+                    // SAFETY: the view, opened just now.
+                    unsafe { ((one + b * BLOCK + 9 * KERNEL_PAGE) as *mut u8).write_volatile(round as u8 ^ 0x5c) };
+                    whole[b] = true;
+                }
                 for (b, whole) in whole.iter_mut().enumerate() {
                     // Opened (a put that could not go beside the guard).
                     *whole |= writable(one + b * BLOCK);
@@ -8094,5 +8104,83 @@ mod beside_parts_tests {
         eprintln!("beside parts oracle: taken off {} KB, on {} KB, flipping {} KB", taken[0] >> 10, taken[1] >> 10, taken[2] >> 10);
         assert!(taken[1] * 3 < taken[0], "on: {} bytes taken against {} off", taken[1], taken[0]);
         assert!(taken[1] < taken[2] && taken[2] < taken[0]);
+    }
+
+    /// `VICTORY_BESIDE_PARTS` native replay, sized to the dev box's "guarded,
+    /// a block unpublished" refreshes: 75 copies of 448 KiB (7 blocks) of
+    /// guarded view memory, each block given `stores` of the title's copies
+    /// put beside its guard a frame (8 to 64 bytes, anywhere in it), then
+    /// every copy refreshed (`Shadow::update`: the guards' asking, the
+    /// journal, the copy). The switch is flipped live, A B B A, for 1, 4 and
+    /// 16 stores a block; per frame: MB taken, ms of the refreshes. Ignored:
+    /// `cargo test --release -p victory-gpu --lib -- --ignored beside_parts_replay_bench --nocapture`.
+    #[test]
+    #[ignore]
+    fn beside_parts_replay_bench() {
+        const COPIES: usize = 75;
+        const BLOCKS: usize = 7;
+        const SIZE: usize = BLOCKS * BLOCK;
+        const FRAMES: usize = 60;
+        let _one = one_view_test();
+        let _copies = Copies(crate::titlewrite::ON_IN_TEST.replace(true));
+        let mut sides: Vec<Vec<u8>> = (0..COPIES).map(|_| vec![0u8; SIZE]).collect();
+        let views: Vec<(usize, usize)> = (0..COPIES).map(|_| view(SIZE)).collect();
+        let copies: Vec<_> = views
+            .iter()
+            .zip(sides.iter_mut())
+            .map(|(&(_, at), side)| crate::shadow::Shadow::unbacked(at as u64, side.as_mut_ptr(), SIZE as u64, false))
+            .collect();
+        for (copy, &(_, at)) in copies.iter().zip(&views) {
+            copy.update(at, SIZE);
+            copy.update(at, SIZE);
+        }
+        let mut seed = 0x5eed_0000_beef_0001u64;
+        let bytes = [0x5au8; 64];
+        for stores in [1usize, 4, 16] {
+            for on in [false, true, true, false] {
+                let _on = On::set(on);
+                let (mut taken, mut put_ns, mut refresh_ns, mut opened) = (0usize, 0u128, 0u128, 0usize);
+                for frame in 0..FRAMES {
+                    let started = std::time::Instant::now();
+                    for &(_, at) in &views {
+                        for b in 0..BLOCKS {
+                            for _ in 0..stores {
+                                let len = 8 + next(&mut seed) % 57;
+                                let off = next(&mut seed) % (BLOCK - len);
+                                let mut these = bytes;
+                                these[0] = frame as u8 ^ next(&mut seed) as u8;
+                                // SAFETY: inside the view; our own bytes.
+                                unsafe { crate::titlewrite::put((at + b * BLOCK + off) as *mut u8, these.as_ptr(), len) };
+                            }
+                            opened += usize::from(writable(at + b * BLOCK));
+                        }
+                    }
+                    let refreshing = std::time::Instant::now();
+                    put_ns += (refreshing - started).as_nanos();
+                    for (copy, &(_, at)) in copies.iter().zip(&views) {
+                        taken += copy.update(at, SIZE);
+                    }
+                    refresh_ns += refreshing.elapsed().as_nanos();
+                }
+                let f = FRAMES as f64;
+                eprintln!(
+                    "beside parts replay: {stores:>2} stores a block, VICTORY_BESIDE_PARTS={}: {:6.2} MB taken a frame, refreshes {:6.3} ms a frame (puts {:6.3} ms), {:.1} blocks opened a frame",
+                    u8::from(on),
+                    taken as f64 / 1e6 / f,
+                    refresh_ns as f64 / 1e6 / f,
+                    put_ns as f64 / 1e6 / f,
+                    opened as f64 / f
+                );
+            }
+        }
+        for (copy, (side, &(_, at))) in copies.iter().zip(sides.iter().zip(&views)) {
+            copy.update(at, SIZE);
+            // SAFETY: the view, readable.
+            assert!(side[..] == *unsafe { std::slice::from_raw_parts(at as *const u8, SIZE) }, "a copy is not title memory");
+        }
+        drop(copies);
+        for (section, at) in views {
+            view_gone(section, at, SIZE);
+        }
     }
 }
