@@ -11314,7 +11314,8 @@ impl Host {
             let uploads = list.prelude_uploads(&mut batch);
             if let Some(plan) = list.prepare_prelude(uploads, this_submission) {
                 let job = PreludeJob { list: *list, plan };
-                match &mut preludes {
+                // (One that detiles on the card: by this thread, in its turn.)
+                match preludes.as_mut().filter(|_| !prelude_beside::detiles(&job.plan)) {
                     Some(preludes) => {
                         if preludes.put(run_idx, job) {
                             preludes.hand_over();
@@ -11326,6 +11327,7 @@ impl Host {
         }
         let recorded = record_preludes(&pending_preludes);
         if let Some(preludes) = &mut preludes {
+            preludes.detiling(pending_preludes.len());
             preludes.hand_over();
         }
         let mut recorded_iter = pending_preludes.into_iter().zip(recorded).peekable();

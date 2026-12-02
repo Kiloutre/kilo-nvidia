@@ -14,6 +14,8 @@ thread_local! {
     /// This thread's submissions kept serial with it on, and its preludes joined.
     pub(super) static KEPT: Cell<usize> = const { Cell::new(0) };
     pub(super) static JOINED: Cell<usize> = const { Cell::new(0) };
+    /// And those it recorded itself as they detile.
+    pub(super) static DETILING: Cell<usize> = const { Cell::new(0) };
     /// What its submissions sent ([`sent`]), while something looks.
     static SENT: RefCell<Option<Vec<Vec<usize>>>> = const { RefCell::new(None) };
 }
@@ -158,7 +160,8 @@ struct Left {
 type Submission = (Vec<HostList>, Vec<usize>, Vec<usize>);
 
 /// 3 submissions of 12 lists over 8 textures, 2 twins and 2 aliases of one
-/// piece of memory, 1 that names a list twice, and 1 with an upload on a prelude.
+/// piece of memory, 1 that names a list twice, 1 with an upload on a prelude
+/// that the PC detiles, and 1 with lists of one that the card detiles.
 fn scene(host: &Host, seed: u64, on: bool, sending: Sending) -> Left {
     let mut random = Random(seed | 1);
     let textures: Vec<Arc<HostTexture>> = (0..8).map(|_| texture(host)).collect();
@@ -259,19 +262,23 @@ fn scene(host: &Host, seed: u64, on: bool, sending: Sending) -> Left {
         })
         .collect();
     submissions.push((lists, vec![0, 1, 2, 3, 2, 4, 5], Vec::new()));
-    // One with an upload on a prelude.
+    // One with an upload on a prelude, detiled on the PC: it goes beside.
     let words = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
     let bytes = crate::resource::placed_bytes(&words).expect("a size") as usize;
-    // SAFETY: an allocation of the test's own, which stays (the texture does).
-    let title = unsafe {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
-        let title = VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast::<u8>();
-        assert!(!title.is_null());
-        (0..bytes).for_each(|i| title.add(i).write((i * 31 + i / 251) as u8));
-        title
+    // A texture of the title's and its host copy.
+    let title = |salt: usize| {
+        // SAFETY: an allocation of the test's own, which stays (the texture does).
+        let at = unsafe {
+            use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+            let at = VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast::<u8>();
+            assert!(!at.is_null());
+            (0..bytes).for_each(|i| at.add(i).write((i * 31 + i / 251 + salt) as u8));
+            at
+        };
+        let resource = crate::resource::texture_at(at as u64, &words).expect("a placed texture");
+        (resource, crate::resource::host_copy(resource).expect("its host copy"))
     };
-    let resource = crate::resource::texture_at(title as u64, &words).expect("a placed texture");
-    let uploaded = crate::resource::host_copy(resource).expect("its host copy");
+    let (resource, uploaded) = title(0);
     let lists: Vec<HostList> = (0..5)
         .map(|n| {
             let list = host.new_list().expect("a list");
@@ -285,16 +292,44 @@ fn scene(host: &Host, seed: u64, on: bool, sending: Sending) -> Left {
         })
         .collect();
     submissions.push((lists, (0..5).collect(), Vec::new()));
+    // One with lists of one that the card detiles: list 1 uploads it on its
+    // prelude, 2 and 4 name its detiling, which is claimed by the first of
+    // them that records it, in the order they run. The other lists go beside.
+    let detiled = crate::gpudetile::detiler().is_some().then(|| title(7));
+    if let Some((resource, copy)) = &detiled {
+        crate::gpudetile::FOR_TEST.set(Some(true));
+        let upload = crate::texture::PreludeUpload::for_test(*resource, copy.clone()).expect("its staging");
+        crate::gpudetile::FOR_TEST.set(None);
+        assert!(upload.staging().is_gpu(), "detiled on the card");
+        let lists: Vec<HostList> = (0..6)
+            .map(|n| {
+                let list = host.new_list().expect("a list");
+                write(&list, &textures[n], &mut patterns);
+                match n {
+                    1 => {
+                        list.settle(copy, 0x40);
+                        list.defer_prelude_upload(upload.clone());
+                    }
+                    2 | 4 => list.detile_first(upload.staging()),
+                    _ => {}
+                }
+                list.close();
+                list
+            })
+            .collect();
+        submissions.push((lists, (0..6).collect(), Vec::new()));
+    }
 
     let indices: std::collections::HashMap<usize, usize> = textures
         .iter()
         .chain(pairs.iter().flat_map(|(depth, twin)| [depth, &twin.colour]))
         .chain(&aliased)
         .chain([&repeated, &uploaded])
+        .chain(detiled.iter().map(|(_, copy)| copy))
         .enumerate()
         .map(|(i, t)| (t.texture.as_raw() as usize, i + 1))
         .collect();
-    let before = (KEPT.get(), JOINED.get());
+    let before = (KEPT.get(), JOINED.get(), DETILING.get());
     let mut barriers = Vec::new();
     let mut preludes = 0;
     *SEEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Default::default());
@@ -327,16 +362,17 @@ fn scene(host: &Host, seed: u64, on: bool, sending: Sending) -> Left {
         );
     }
     ON.set(Some(false));
-    let (kept, joined) = (KEPT.get() - before.0, JOINED.get() - before.1);
+    let (kept, joined, detiling) = (KEPT.get() - before.0, JOINED.get() - before.1, DETILING.get() - before.2);
     let of = |from: &[Vec<Vec<Vec<Barrier>>>], s: &[Submission]| -> usize { from.iter().zip(s).map(|(b, s)| b.len() - s.1.len()).sum() };
     if on {
-        // The repeated list's and, where the card detiles, the upload's.
-        let detiles = crate::gpudetile::detiler().is_some();
-        assert_eq!(kept, 1 + usize::from(detiles), "{sending:?}: submissions kept serial");
-        let upload = if detiles { 0 } else { of(&barriers[regular + 1..], &submissions[regular + 1..]) };
-        assert_eq!(joined, of(&barriers[..regular], &submissions) + upload, "{sending:?}: preludes recorded beside");
+        // The repeated list's alone is serial whole; of the last one, the
+        // three that detile are recorded here and the rest beside.
+        assert_eq!(kept, 1, "{sending:?}: submissions kept serial");
+        assert_eq!(detiling, if detiled.is_some() { 3 } else { 0 }, "{sending:?}: preludes that detile");
+        let beside = of(&barriers[..regular], &submissions) + of(&barriers[regular + 1..], &submissions[regular + 1..]);
+        assert_eq!(joined + detiling, beside, "{sending:?}: preludes recorded beside");
     } else {
-        assert_eq!((kept, joined), (0, 0));
+        assert_eq!((kept, joined, detiling), (0, 0, 0));
     }
 
     // Every texture read back (not the aliases).
@@ -349,7 +385,7 @@ fn scene(host: &Host, seed: u64, on: bool, sending: Sending) -> Left {
         unsafe { list.list.CopyTextureRegion(&within(&back, 0), 0, 0, 0, &at(&texture.texture), None) };
         backs.push((back, BYTES));
     }
-    {
+    for uploaded in std::iter::once(&uploaded).chain(detiled.iter().map(|(_, copy)| copy)) {
         let (mut total, mut feet) = (0u64, [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default()]);
         // SAFETY: a live texture; plain queries.
         unsafe {
@@ -384,7 +420,8 @@ fn scene(host: &Host, seed: u64, on: bool, sending: Sending) -> Left {
         })
         .collect();
     assert_eq!(host.log_messages(), None, "{sending:?}: the debug layer");
-    assert!(texels.last().is_some_and(|t| t.iter().any(|&t| t != 0)), "the upload arrived");
+    let arrived = texels.iter().rev().take(1 + usize::from(detiled.is_some()));
+    assert!(arrived.into_iter().all(|t| t.iter().any(|&t| t != 0)), "the uploads arrived");
     Left { barriers, texels, preludes }
 }
 

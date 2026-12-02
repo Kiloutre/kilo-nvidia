@@ -36,6 +36,10 @@ use windows::Win32::Graphics::Direct3D12::*;
 /// twenty without, in turn, each change said in the log. Asked when a
 /// texture's staging is made: a texture keeps the way it was made with.
 pub(crate) fn on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = FOR_TEST.get() {
+        return on;
+    }
     /// 0 off, 1 on, 2 in turn.
     static MODE: OnceLock<u8> = OnceLock::new();
     match crate::live_once!("VICTORY_GPU_DETILE", MODE, |live| match crate::live::var(&live, "VICTORY_GPU_DETILE").as_deref() {
@@ -58,6 +62,12 @@ pub(crate) fn on() -> bool {
             on
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The switch, for stagings this thread makes.
+    pub(crate) static FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// The root constants of one dispatch (see [`SOURCE`]'s cbuffer).
