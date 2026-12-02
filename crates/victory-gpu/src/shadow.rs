@@ -15302,7 +15302,14 @@ mod unwatched_tests {
         if title(t, LEN, true) != t {
             return; // something else took the address
         }
-        assert_eq!(copy.ask_again(t, LEN), Some(LEN), "taken whole");
+        // (Windows counts the first read of a fresh page as a write: read
+        // them once and forget that, as the memory the asking finds is not
+        // written, and the copy's own reads would be written pages at the
+        // next refresh.)
+        let _ = bytes(t, LEN);
+        // SAFETY: committed write-watched pages of ours.
+        assert_eq!(unsafe { windows_sys::Win32::System::Memory::ResetWriteWatch(t as *const _, LEN) }, 0);
+        assert_eq!(copy.ask_again(t, t + LEN), Some(LEN), "taken whole");
         assert!(!copy.unwatched());
         assert!(held() == bytes(t, LEN), "the bytes of the memory that was there");
         assert_eq!(copy.update(t, LEN), 0, "nothing was written since");
@@ -15319,7 +15326,7 @@ mod unwatched_tests {
         let copy = Shadow::unbacked(plain as u64, data, LEN as u64, false);
         assert_eq!(copy.update(plain, LEN), LEN);
         assert!(copy.unwatched());
-        assert_eq!(copy.ask_again(plain, LEN), None);
+        assert_eq!(copy.ask_again(plain, plain + LEN), None);
         assert!(copy.unwatched());
         assert_eq!(copy.update(plain, LEN), LEN);
         assert!(bytes(data as usize, LEN) == bytes(plain, LEN));
@@ -15361,7 +15368,14 @@ mod unwatched_tests {
         if title(t, LEN, true) != t {
             return; // something else took the address
         }
-        assert_eq!(copy.ask_again(t, LEN), Some(LEN), "taken whole");
+        // (Windows counts the first read of a fresh page as a write: read
+        // them once and forget that, as the memory the asking finds is not
+        // written, and the copy's own reads would be written pages at the
+        // next refresh.)
+        let _ = bytes(t, LEN);
+        // SAFETY: committed write-watched pages of ours.
+        assert_eq!(unsafe { windows_sys::Win32::System::Memory::ResetWriteWatch(t as *const _, LEN) }, 0);
+        assert_eq!(copy.ask_again(t, t + LEN), Some(LEN), "taken whole");
         assert!(!copy.unwatched());
         assert_eq!(send(&copy, &mut card), LEN);
         assert!(card == bytes(t, LEN), "the bytes of the memory that was there");
@@ -15446,7 +15460,7 @@ mod unwatched_tests {
                     copy.update(t, LEN);
                 });
                 go.wait();
-                assert!(copy.ask_again(t, LEN).is_some());
+                assert!(copy.ask_again(t, t + LEN).is_some());
                 stop.store(true, Ordering::Relaxed);
             });
             copy.update(t, LEN);
