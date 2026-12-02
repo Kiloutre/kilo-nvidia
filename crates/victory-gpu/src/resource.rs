@@ -2037,11 +2037,16 @@ fn shrink_pick(cold: Vec<(usize, usize, Vec<u32>)>, copies: &[(usize, u64, u64)]
 #[cfg(windows)]
 fn shrink_plan(cold: Vec<(usize, usize, Vec<u32>)>, warm: Vec<usize>, copies: &[(usize, u64, u64)], need: u64, cutoff: u64) {
     use std::sync::atomic::Ordering::Relaxed;
-    let warm: Vec<usize> = if SHRUNK_ANY.load(Relaxed) {
+    // Textures small already stay out of the pick: they would be refused at
+    // the pass and take the place of real candidates behind them.
+    let (warm, cold): (Vec<usize>, Vec<(usize, usize, Vec<u32>)>) = if SHRUNK_ANY.load(Relaxed) {
         let shrunk = SHRUNK.lock().unwrap_or_else(|e| e.into_inner());
-        warm.into_iter().filter(|at| shrunk.contains_key(at)).collect()
+        (
+            warm.into_iter().filter(|at| shrunk.contains_key(at)).collect(),
+            cold.into_iter().filter(|c| !shrunk.contains_key(&c.0)).collect(),
+        )
     } else {
-        Vec::new()
+        (Vec::new(), cold)
     };
     let pick = shrink_pick(cold, copies, need, cutoff);
     if pick.is_empty() && warm.is_empty() {
@@ -2176,7 +2181,15 @@ pub(crate) fn shrink_cold() -> usize {
                         && std::sync::Arc::strong_count(host) == 1
                         && host.tiled.is_none()
                         && host.base < base
-                });
+                })
+                // Not within `PROTECT_MS` of growing back (`slot_returned`),
+                // whatever slot eviction's own protection is over budget
+                // (10 s): a texture read every ten-odd seconds would go small
+                // and whole by turns.
+                && {
+                    let back = r.host.slot_returned.load(Relaxed);
+                    back == 0 || crate::host::long_ago(back, PROTECT_MS, 0)
+                };
             if !fits {
                 SHRINK[6].fetch_add(1, Relaxed);
                 continue;

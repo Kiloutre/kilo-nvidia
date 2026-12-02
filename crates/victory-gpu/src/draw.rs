@@ -4300,16 +4300,23 @@ impl State {
                 // next pass; the queue asks for room every 32 MiB).
                 // So do those made small for being cold that a shader read
                 // again (`VICTORY_SAMPLED_SHRINK=1`), within the same part.
-                if crate::resource::grow_small(GROW_PER_PASS) == 0 {
-                    crate::resource::grow_shrunk(GROW_PER_PASS);
+                // Those a shader read again first, within a quarter of the
+                // part: textures made small for room keep streaming in, and
+                // would hold them back for good (nothing is due with the
+                // switch off: 0 bytes, and the part is as before).
+                let rest = GROW_PER_PASS.saturating_sub(crate::resource::grow_shrunk(GROW_PER_PASS / 4));
+                if crate::resource::grow_small(rest) == 0 {
+                    crate::resource::grow_shrunk(rest);
                 }
             } else if let Some(free) = crate::pool::texture_room().checked_sub(GROW_KEEP_FREE).filter(|&f| f > 0) {
                 // No room on the card, but blocks of the texture pool that
                 // are already the card's stand partly free (run lt6: 1.5 GB
                 // of 4.5 GB, for minutes): copies grown there take no more
                 // of it, and the small ones they replace go back there.
-                if crate::resource::grow_small(free.min(GROW_PER_PASS)) == 0 {
-                    crate::resource::grow_shrunk(free.min(GROW_PER_PASS));
+                let part = free.min(GROW_PER_PASS);
+                let rest = part.saturating_sub(crate::resource::grow_shrunk(part / 4));
+                if crate::resource::grow_small(rest) == 0 {
+                    crate::resource::grow_shrunk(rest);
                 }
             }
             // Textures slot eviction found cold but may not take, made
