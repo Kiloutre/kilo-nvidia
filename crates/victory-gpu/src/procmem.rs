@@ -598,10 +598,10 @@ pub(crate) fn arena_owners_text(owners: &[(Option<(bool, String)>, u64)], mine: 
             Some((false, file)) => file.clone(),
             None => "no arena header read".to_owned(),
         };
-        match by.iter_mut().find(|(n, _, _)| *n == name) {
-            Some((_, count, bytes)) => {
-                *count += 1;
-                *bytes += held;
+        match by.iter().position(|(n, _, _)| *n == name) {
+            Some(i) => {
+                by[i].1 += 1;
+                by[i].2 += *held;
             }
             None => by.push((name, 1, *held)),
         }
