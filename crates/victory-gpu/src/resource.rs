@@ -3437,13 +3437,13 @@ pub(crate) fn targets_room_kept_for_copies(memory: Option<[u64; 4]>) -> u64 {
 
 /// Whether the texture queue's share of the targets' room sized by their
 /// peak settles ([`targets_kept_from_peak_settled`]):
-/// `VICTORY_CARD_ROOM_FOR_TARGETS_PEAK_SETTLE=0` keeps it whole, as in
-/// `7ed2584`. On by default.
+/// `VICTORY_CARD_ROOM_FOR_TARGETS_PEAK_SETTLE=1` lets it settle; unset or
+/// `0` keeps it whole, as in `7ed2584` (opt-in in the integration build).
 #[cfg(windows)]
 fn peak_settles() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     crate::live_once!("VICTORY_CARD_ROOM_FOR_TARGETS_PEAK_SETTLE", ON, |live| {
-        crate::live::var_os(&live, "VICTORY_CARD_ROOM_FOR_TARGETS_PEAK_SETTLE").is_none_or(|v| v != "0")
+        crate::live::var_os(&live, "VICTORY_CARD_ROOM_FOR_TARGETS_PEAK_SETTLE").is_some_and(|v| v == "1")
     })
 }
 

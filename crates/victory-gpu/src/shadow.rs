@@ -9783,12 +9783,13 @@ impl Shadow {
     /// looked held by a slot for good, and was never let go idle ([`let_go_idle`],
     /// [`unheld`], [`held_of`], [`Shadow::forward`]).
     ///
-    /// `VICTORY_SPARSE_LET_GO=0` (read once) counts it as before: sparse copies are never let go.
-    /// That rolls back a change of default behaviour, since `VICTORY_SPARSE_WINDOWS` is on by
-    /// default: the windows the card refused are now let go idle, like other windows.
+    /// `VICTORY_SPARSE_LET_GO=1` (read once) does not count it, so the windows the card refused
+    /// are let go idle, like other windows. Opt-in in the integration build: unset or `0` counts
+    /// it as before (sparse copies are never let go), since `VICTORY_SPARSE_WINDOWS` is on by
+    /// default and the landing candidate keeps them.
     pub(crate) fn buffer_refs(&self) -> u32 {
         static LET_GO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let let_go = *LET_GO.get_or_init(|| std::env::var_os("VICTORY_SPARSE_LET_GO").is_none_or(|v| v != "0"));
+        let let_go = *LET_GO.get_or_init(|| std::env::var_os("VICTORY_SPARSE_LET_GO").is_some_and(|v| v == "1"));
         crate::host::references(&self.buffer).saturating_sub(u32::from(let_go && self.sparse.is_some()))
     }
 

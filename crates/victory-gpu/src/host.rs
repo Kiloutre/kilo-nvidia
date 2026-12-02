@@ -1595,6 +1595,47 @@ fn inplace_notes(level: u8, late: bool) -> (bool, bool) {
     (level >= 1, level >= 2 && late)
 }
 
+/// The integration build's candidate switches with the value each has at launch (unset: the
+/// default in brackets, which is the landing candidate's behaviour). Live ones (`live`) can be
+/// changed later from the live file or menu; their own lines say so.
+const INTEGRATION_CANDIDATES: &[(&str, &str)] = &[
+    // refreshoff (live)
+    ("VICTORY_REFRESH_ASYNC", "0"),
+    ("VICTORY_NOTE_BLOCKS", "0"),
+    // vramcensus: the census and the five default changes made opt-in
+    ("VICTORY_VRAM_CENSUS", "0"),
+    ("VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_MB", "0"),
+    ("VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_YIELD", "0"),
+    ("VICTORY_CARD_BUFFERS_ADAPTIVE_WINDOWS_YIELD", "1"),
+    ("VICTORY_CARD_ROOM_FOR_TARGETS_PEAK_SETTLE", "0"),
+    ("VICTORY_SHARED_ZEROS_LET_GO", "0"),
+    ("VICTORY_SPARSE_LET_GO", "0"),
+    ("VICTORY_SAMPLED_SHRINK", "0"),
+    ("VICTORY_SPARSE_CARD_WINDOWS", "0"),
+    ("VICTORY_SPARSE_CARD_WEIGH_TILES", "0"),
+    ("VICTORY_SPARSE_CARD_CLEAR", "1"),
+    // heapowners (launch-time)
+    ("VICTORY_HEAP_SITES", "0"),
+    ("VICTORY_HEAP_COUNT", "0"),
+    ("VICTORY_TITLE_PAGES", "0"),
+    ("VICTORY_HEAP_DIRECT_MB", "0"),
+    ("VICTORY_WORKER_COLLECT", "0"),
+    ("VICTORY_BDD_MEMO", "0"),
+];
+
+/// [`INTEGRATION_CANDIDATES`] as `NAME=value` (`NAME=[default]` when unset), from `value` (an
+/// environment lookup).
+fn integration_candidates(value: impl Fn(&str) -> Option<String>) -> String {
+    INTEGRATION_CANDIDATES
+        .iter()
+        .map(|(name, default)| match value(name) {
+            Some(v) => format!("{name}={}", v.trim()),
+            None => format!("{name}=[{default}]"),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Names the separation-relevant switches this run has set, and warns once for each combination
 /// the code documents as unsupported or as placement weakening. A run's log then says which
 /// exceptions are in force, instead of the switches being invisible unless the reader knows them.
@@ -1633,7 +1674,7 @@ fn say_separation_switches() {
     }
     let adaptive_textures = crate::cardadmit::settings_from(|name| std::env::var(name).ok());
     tracing::info!(
-        "memory separation: effective defaults: VICTORY_SPARSE_WINDOWS={} VICTORY_MIRROR_LAZY={} VICTORY_CARD_BUFFERS_ADAPTIVE={} VICTORY_CARD_SYNC_JOIN={} VICTORY_CARD_COPY_ASYNC={} (=0 turns each off; lazy also needs file mirrors, own sends, no VICTORY_SEND_CHANGED, which the copies line reports); adaptive copies leave textures VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_MB={} and yield while they are short VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_YIELD={} (both =0: the rule of 7ed2584), windows too VICTORY_CARD_BUFFERS_ADAPTIVE_WINDOWS_YIELD={} (=0: windows weigh only the textures' room); the texture queue's room for targets settles VICTORY_CARD_ROOM_FOR_TARGETS_PEAK_SETTLE={} (=0: kept whole)",
+        "memory separation: effective defaults: VICTORY_SPARSE_WINDOWS={} VICTORY_MIRROR_LAZY={} VICTORY_CARD_BUFFERS_ADAPTIVE={} VICTORY_CARD_SYNC_JOIN={} VICTORY_CARD_COPY_ASYNC={} (=0 turns each off; lazy also needs file mirrors, own sends, no VICTORY_SEND_CHANGED, which the copies line reports); adaptive copies leave textures VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_MB={} and yield while they are short VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_YIELD={} (unset or both =0: the rule of 7ed2584, the landing candidate's; opt in with =512 and =1), windows too VICTORY_CARD_BUFFERS_ADAPTIVE_WINDOWS_YIELD={} (=0: windows weigh only the textures' room; nothing without TEXTURES_YIELD=1); the texture queue's room for targets settles VICTORY_CARD_ROOM_FOR_TARGETS_PEAK_SETTLE={} (unset or =0: kept whole; =1 opts in); integration candidates (each off unless set; switch=value as this run has it): {}",
         crate::sparse::windows_on(),
         std::env::var_os("VICTORY_MIRROR_LAZY").is_none_or(|v| v != "0"),
         value("VICTORY_CARD_BUFFERS_ADAPTIVE").is_none_or(|v| v.trim() != "0"),
@@ -1642,9 +1683,10 @@ fn say_separation_switches() {
         adaptive_textures.map_or(0, |s| s.texture_reserve >> 20),
         adaptive_textures.is_some_and(|s| s.yield_to_textures),
         adaptive_textures.is_some_and(|s| s.windows_yield),
-        value("VICTORY_CARD_ROOM_FOR_TARGETS_PEAK_SETTLE").is_none_or(|v| v != "0")
+        value("VICTORY_CARD_ROOM_FOR_TARGETS_PEAK_SETTLE").is_some_and(|v| v == "1")
             && value("VICTORY_CARD_ROOM_FOR_TARGETS_MB").is_none()
-            && value("VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS").is_none_or(|v| v.trim() != "0")
+            && value("VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS").is_none_or(|v| v.trim() != "0"),
+        integration_candidates(value)
     );
     let (inplace, unsupported_late) = inplace_notes(crate::inplace::level(), late_stage() > 0);
     if inplace {
@@ -1959,6 +2001,20 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn integration_candidates_name_every_switch_with_its_value_or_default() {
+        let line = super::integration_candidates(|name| match name {
+            "VICTORY_REFRESH_ASYNC" => Some(" 2 ".to_owned()),
+            "VICTORY_TITLE_PAGES" => Some("1".to_owned()),
+            _ => None,
+        });
+        assert!(line.contains("VICTORY_REFRESH_ASYNC=2 "), "{line}");
+        assert!(line.contains("VICTORY_TITLE_PAGES=1 "), "{line}");
+        assert!(line.contains("VICTORY_NOTE_BLOCKS=[0]"), "{line}");
+        assert!(line.contains("VICTORY_SPARSE_LET_GO=[0]"), "{line}");
+        assert_eq!(line.split(' ').count(), super::INTEGRATION_CANDIDATES.len());
+    }
+
     #[test]
     fn mapped_barrier_coalesces_concurrent_waiters() {
         use std::sync::{
