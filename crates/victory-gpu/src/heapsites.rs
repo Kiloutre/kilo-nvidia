@@ -143,6 +143,9 @@ impl Book {
     /// The slot of the site with `key`, made if new; slot 0 when there is no room near.
     fn site_of(&mut self, key: u64, frames: &[usize; DEPTH], depth: usize) -> usize {
         let mut i = 1 + (key % (SITES as u64 - 1)) as usize;
+        // A site with no live blocks in the window, taken over if no empty slot is found (a
+        // long run makes more stacks than there are slots).
+        let mut dead = None;
         for _ in 0..64 {
             let s = &mut self.sites[i];
             if s.key == key {
@@ -155,7 +158,14 @@ impl Book {
                 self.used += 1;
                 return i;
             }
+            if dead.is_none() && s.count == 0 {
+                dead = Some(i);
+            }
             i = if i + 1 == SITES { 1 } else { i + 1 };
+        }
+        if let Some(i) = dead {
+            self.sites[i] = Site { key, frames: *frames, depth: depth as u32, ..Site::EMPTY };
+            return i;
         }
         self.sites[0].key = 1;
         0
@@ -613,12 +623,17 @@ fn log(n: u64) {
     };
     let mb = |b: u64| b as f64 / (1u64 << 20) as f64;
     let mi = crate::mipurge::stats().unwrap_or_default();
+    // With `VICTORY_HEAP_COUNT=1` too: the exact live bytes, to check the estimate against.
+    let exact = crate::heapcount::live().map_or_else(String::new, |l| {
+        let bytes = l[..crate::heapcount::CLASSES].iter().fold(0u64, |s, &v| s.wrapping_add(v));
+        format!("; exact live bytes (VICTORY_HEAP_COUNT) {:.1} MB", mb(bytes))
+    });
     tracing::info!(
         target: "victory_gpu::heap_sites",
         n,
         "heap sites: {:.1} MB live by the samples (estimated) in {} recorded blocks at {} sites; mimalloc committed {:.1} MB, \
          reserved {:.1} MB (committed beyond the estimate {:.1} MB); samples taken {}, not recorded for want of room {}, \
-         found again unreleased {}, at the no-room site {:.1} MB; 1 sample per {} KiB allocated, all blocks of {} KiB and more",
+         found again unreleased {}, at the no-room site {:.1} MB; 1 sample per {} KiB allocated, all blocks of {} KiB and more{exact}",
         mb(r.total),
         r.live,
         r.used,
@@ -733,7 +748,7 @@ mod tests {
         frames_b[3] = 0x2004;
         let addresses: Vec<usize> = (1..=60_000usize).map(|i| i * 48 + 0x10_0000).collect();
         for (k, &at) in addresses.iter().enumerate() {
-            let frames = if k % 3 == 0 { &frames_b } else { &frames_a };
+            let frames = if k.is_multiple_of(3) { &frames_b } else { &frames_a };
             book.add(&filter, at, 48, RATE, frames, 8);
         }
         assert_eq!(book.live, 60_000);
@@ -743,8 +758,8 @@ mod tests {
             assert!(!book.remove(&filter, at), "removed once");
         }
         for (k, &at) in addresses.iter().enumerate() {
-            assert_eq!(book.find(at).is_some(), k % 2 == 1, "{at:#x}");
-            assert_eq!(filter[filter_slot(at)].load(Relaxed) != 0 || k % 2 == 0, true);
+            assert_eq!(book.find(at).is_some(), !k.is_multiple_of(2), "{at:#x}");
+            assert!(filter[filter_slot(at)].load(Relaxed) != 0 || k.is_multiple_of(2));
         }
         assert_eq!(book.live, 30_000);
         assert_eq!(book.total, 30_000 * RATE);
@@ -847,7 +862,7 @@ mod tests {
         // A report gathers without allocating under the lock and names frames.
         let r = gather().expect("on");
         assert!(r.used >= 5);
-        let words = frames_text(&[plant_4k as usize + 1]);
+        let words = frames_text(&[plant_4k as *const () as usize + 1]);
         assert!(words.contains('+'), "{words}");
     }
 }

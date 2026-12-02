@@ -1320,11 +1320,15 @@ impl Memory {
         // Big blocks from the system's demand-zero pages with `VICTORY_TITLE_PAGES=1`: mimalloc
         // would zero them itself in arena slices used before (every page in memory), and keep
         // them committed once freed.
+        #[cfg(windows)]
         let system = (layout.size() >= crate::titlepages::MIN && crate::titlepages::on())
             .then(|| crate::titlepages::take(layout.size(), layout.align()))
-            .flatten();
+            .flatten()
+            .map(|block| (block.at, block.reservation));
+        #[cfg(not(windows))]
+        let system: Option<(NonNull<u8>, usize)> = None;
         let (ptr, reservation) = match system {
-            Some(block) => (block.at, block.reservation),
+            Some(block) => block,
             // SAFETY: the size is non-zero.
             None => (NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(E_OUTOFMEMORY)?, 0),
         };
@@ -1354,7 +1358,10 @@ impl Drop for Memory {
                 FROM_OURS[1].fetch_sub(self.layout.size() as u64, std::sync::atomic::Ordering::Relaxed);
                 if self.reservation != 0 {
                     // SAFETY: taken in `new` with this size; the memory goes with `self`.
-                    unsafe { crate::titlepages::give_back(self.reservation, self.layout.size()) }
+                    #[cfg(windows)]
+                    unsafe {
+                        crate::titlepages::give_back(self.reservation, self.layout.size())
+                    };
                 } else {
                     // SAFETY: allocated in `new` with this layout.
                     unsafe { dealloc(self.ptr.as_ptr(), self.layout) }

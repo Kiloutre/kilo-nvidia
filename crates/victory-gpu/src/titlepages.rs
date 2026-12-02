@@ -141,6 +141,7 @@ pub unsafe fn dealloc(at: *mut u8, layout: std::alloc::Layout) {
 }
 
 /// Pages of `[at, at + len)` in this process's working set (in memory), by `QueryWorkingSetEx`.
+#[cfg(test)]
 pub(crate) fn resident_pages(at: usize, len: usize) -> usize {
     use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -168,11 +169,11 @@ mod tests {
         info.State
     }
 
-    /// Correctness: zeroed, aligned as asked, above 1 TiB, writable; given back, the address
-    /// range is free again.
+    /// Correctness: zeroed, aligned as asked, above 1 TiB, committed and writable, then given
+    /// back.
     #[test]
     fn blocks_are_zeroed_aligned_above_one_tib_and_given_back() {
-        use windows_sys::Win32::System::Memory::MEM_FREE;
+        use windows_sys::Win32::System::Memory::MEM_COMMIT;
         for (size, align) in [(MIN, 4096), (3 * MIN + 4096, 64 << 10), (64 << 20, 4 << 20), (MIN + 1, 2 << 20)] {
             let b = take(size, align).expect("pages from the system");
             let at = b.at.as_ptr() as usize;
@@ -186,9 +187,10 @@ mod tests {
             assert_eq!((bytes[0], bytes[size - 1]), (1, 2));
             let before = live();
             assert!(before[0] >= 1 && before[1] >= size as u64);
-            // SAFETY: the block just taken, used no more.
+            assert_eq!(state_at(at), MEM_COMMIT, "committed");
+            // SAFETY: the block just taken, used no more. (Whether the range is free afterwards
+            // is not asked: tests in parallel take top-down reservations, often the same hole.)
             unsafe { give_back(b.reservation, size) };
-            assert_eq!(state_at(at), MEM_FREE, "released");
         }
         assert!(take(MIN, 3).is_none(), "an alignment not a power of two is refused");
     }
@@ -251,7 +253,7 @@ mod tests {
         // SAFETY: the block just taken, used no more.
         unsafe { give_back(b.reservation, SIZE) };
 
-        let mb = |pages: usize| pages * 4096 >> 20;
+        let mb = |pages: usize| (pages * 4096) >> 20;
         eprintln!(
             "title pages fixture: 256 MiB zeroed block, in memory after making / after writing 1 page in 10: \
              mimalloc {} / {} MB, system pages {} / {} MB",
