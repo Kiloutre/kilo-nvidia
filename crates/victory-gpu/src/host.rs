@@ -21111,6 +21111,20 @@ mod refresh_tests {
         let watched = title(COPIES / 2 * EACH, false);
         let views = title(COPIES / 2 * EACH, true);
         let big = title(WRITTEN * BIG, false);
+        // Copies refreshed first, written whole each round: the kept threads
+        // are busy with them for a while before the others' turn comes.
+        const BALLAST: usize = 16;
+        const HEAVY: usize = 64 * PAGE;
+        let heavy = title(BALLAST * HEAVY, false);
+        let ballast: Vec<(Arc<Shadow>, usize, *mut u8)> = (0..BALLAST)
+            .map(|b| {
+                let start = heavy + b * HEAVY;
+                let data = memory(HEAVY);
+                let s = Shadow::unbacked(start as u64, data, HEAVY as u64, false);
+                s.update(start, HEAVY);
+                (s, start, data)
+            })
+            .collect();
         let source = memory(COPIES * COPIED) as usize;
         let elsewhere = memory(4 * COPIED) as usize;
         let start_of = |i: usize| if i < COPIES / 2 { watched + i * EACH } else { views + (i - COPIES / 2) * EACH };
@@ -21152,7 +21166,9 @@ mod refresh_tests {
             let list = host.new_list().expect("a host list");
             // The copies shaders write: new each round (a shader write's
             // range stays out of later refreshes).
-            let shaded: Vec<(Arc<Shadow>, usize, *mut u8)> = (0..WRITTEN)
+            // Half the rounds have none: at level 2 the title copies into
+            // the copies are then where the wait comes.
+            let shaded: Vec<(Arc<Shadow>, usize, *mut u8)> = (0..if (round / 6) % 2 == 0 { WRITTEN } else { 0 })
                 .map(|w| {
                     let start = big + w * BIG;
                     let data = memory(BIG);
@@ -21164,6 +21180,12 @@ mod refresh_tests {
             // Title memory written after the copies took it, before the
             // submission: only a refresh ahead of the shader write takes it.
             let mark = version.fetch_add(1, Relaxed);
+            for (_, start, _) in &ballast {
+                for page in 0..HEAVY / PAGE {
+                    // SAFETY: title memory of the test's.
+                    unsafe { ((start + page * PAGE) as *mut u64).write_volatile(mark) };
+                }
+            }
             for (_, start, _) in &shaded {
                 for word in 0..BIG / 8 {
                     // SAFETY: title memory of the test's.
@@ -21180,6 +21202,9 @@ mod refresh_tests {
             }
             {
                 let mut deferred = list.deferred();
+                for (s, start, _) in &ballast {
+                    deferred.copies.push(Step::Refresh(s.clone(), *start, HEAVY));
+                }
                 for (s, start, _) in &copies {
                     let from = random.below(EACH / 2);
                     deferred.copies.push(Step::Refresh(s.clone(), *start, EACH));
@@ -21205,7 +21230,7 @@ mod refresh_tests {
             let floor: Vec<Vec<u64>> = (0..COPIES).map(|i| (0..EACH / 8).map(|w| read(start_of(i) + w * 8)).collect()).collect();
             if ask {
                 let ranges: Vec<(usize, usize)> =
-                    copies.iter().map(|c| (c.1, c.1 + EACH)).chain(shaded.iter().map(|c| (c.1, c.1 + BIG))).collect();
+                    copies.iter().map(|c| (c.1, c.1 + EACH)).chain(shaded.iter().map(|c| (c.1, c.1 + BIG))).chain(ballast.iter().map(|c| (c.1, c.1 + HEAVY))).collect();
                 crate::watch::ask_once(&ranges);
             }
             let mut batch = Batch::default();
@@ -21225,6 +21250,16 @@ mod refresh_tests {
                     let want = if copied { read(source + i * COPIED + (w * 8 - PAGE)) } else { floor[i][w] };
                     if (copied && got != want) || (!copied && got < want) {
                         caught.push(format!("round {round} level {level} ask {ask}: copy {i} word {at:#x}: {got:#x}, title held {want:#x}"));
+                        break;
+                    }
+                }
+            }
+            for (b, (_, start, data)) in ballast.iter().enumerate() {
+                for page in 0..HEAVY / PAGE {
+                    // SAFETY: the copy's own memory.
+                    let got = unsafe { (data.add(page * PAGE) as *const u64).read_volatile() };
+                    if got != mark {
+                        caught.push(format!("round {round} level {level} ask {ask}: ballast copy {b} page {:#x}: {got:#x}, title held {mark:#x}", start + page * PAGE));
                         break;
                     }
                 }
