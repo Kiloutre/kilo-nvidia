@@ -1617,13 +1617,16 @@ fn say_separation_switches() {
     } else {
         tracing::info!("memory separation: placement switches set: {}", set.join(", "));
     }
+    let adaptive_textures = crate::cardadmit::settings_from(|name| std::env::var(name).ok());
     tracing::info!(
-        "memory separation: effective defaults: VICTORY_SPARSE_WINDOWS={} VICTORY_MIRROR_LAZY={} VICTORY_CARD_BUFFERS_ADAPTIVE={} VICTORY_CARD_SYNC_JOIN={} VICTORY_CARD_COPY_ASYNC={} (=0 turns each off; lazy also needs file mirrors, own sends, no VICTORY_SEND_CHANGED, which the copies line reports)",
+        "memory separation: effective defaults: VICTORY_SPARSE_WINDOWS={} VICTORY_MIRROR_LAZY={} VICTORY_CARD_BUFFERS_ADAPTIVE={} VICTORY_CARD_SYNC_JOIN={} VICTORY_CARD_COPY_ASYNC={} (=0 turns each off; lazy also needs file mirrors, own sends, no VICTORY_SEND_CHANGED, which the copies line reports); adaptive copies leave textures VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_MB={} and yield while they are short VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_YIELD={} (both =0: the rule of 7ed2584)",
         crate::sparse::windows_on(),
         std::env::var_os("VICTORY_MIRROR_LAZY").is_none_or(|v| v != "0"),
         value("VICTORY_CARD_BUFFERS_ADAPTIVE").is_none_or(|v| v.trim() != "0"),
         card_sync_join(),
-        card_async::level()
+        card_async::level(),
+        adaptive_textures.map_or(0, |s| s.texture_reserve >> 20),
+        adaptive_textures.is_some_and(|s| s.yield_to_textures)
     );
     let (inplace, unsupported_late) = inplace_notes(crate::inplace::level(), late_stage() > 0);
     if inplace {
