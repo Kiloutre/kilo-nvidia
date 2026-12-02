@@ -2860,8 +2860,41 @@ pub(crate) fn first_upload_reasons() -> [u64; 6] {
 /// 2026-11-28 00:06:25: 1,532 MB kept, 53,235 first uploads refused at
 /// the whole-card budget in five seconds). The reserve comes back when
 /// the targets grow by 64 MiB again (a new scene's), for as long again.
+///
+/// Sized by the peak (without the flat switch), the texture queue's share
+/// settles too ([`targets_kept_from_peak_settled`],
+/// `VICTORY_CARD_ROOM_FOR_TARGETS_PEAK_SETTLE`); card copies of title
+/// buffers and windows weigh the room as before
+/// ([`targets_room_kept_for_copies`]), so that what the targets give back
+/// goes to textures first.
 #[cfg(windows)]
 pub(crate) fn targets_room_kept(memory: Option<[u64; 4]>) -> u64 {
+    targets_room(memory)[0]
+}
+
+/// [`targets_room_kept`] as card copies of title buffers and windows weigh
+/// it (`crate::shadow`): the peak's room unsettled, as in `7ed2584`. With the
+/// flat switch, the same as the texture queue's.
+#[cfg(windows)]
+pub(crate) fn targets_room_kept_for_copies(memory: Option<[u64; 4]>) -> u64 {
+    targets_room(memory)[1]
+}
+
+/// Whether the texture queue's share of the targets' room sized by their
+/// peak settles ([`targets_kept_from_peak_settled`]):
+/// `VICTORY_CARD_ROOM_FOR_TARGETS_PEAK_SETTLE=0` keeps it whole, as in
+/// `7ed2584`. On by default.
+#[cfg(windows)]
+fn peak_settles() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::live_once!("VICTORY_CARD_ROOM_FOR_TARGETS_PEAK_SETTLE", ON, |live| {
+        crate::live::var_os(&live, "VICTORY_CARD_ROOM_FOR_TARGETS_PEAK_SETTLE").is_none_or(|v| v != "0")
+    })
+}
+
+/// [`targets_room_kept`] for the texture queue, then for card copies.
+#[cfg(windows)]
+fn targets_room(memory: Option<[u64; 4]>) -> [u64; 2] {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     // Eight-GiB cards commonly expose a DXGI budget near 7 GiB. Keeping the
     // larger-card 3-GiB render-target reserve on them can starve texture
@@ -2905,9 +2938,12 @@ pub(crate) fn targets_room_kept(memory: Option<[u64; 4]>) -> u64 {
     GREW[1].store(since, Relaxed);
     static FLAT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if crate::live_once!("VICTORY_CARD_ROOM_FOR_TARGETS_MB", FLAT, |live| crate::live::var_os(&live, "VICTORY_CARD_ROOM_FOR_TARGETS_MB").is_some()) {
-        return targets_kept(most, targets, now.saturating_sub(since), settle);
+        let kept = targets_kept(most, targets, now.saturating_sub(since), settle);
+        return [kept, kept];
     }
-    targets_kept_from_peak(most, targets, peak)
+    let kept = targets_kept_from_peak(most, targets, peak);
+    let queue = if peak_settles() { targets_kept_from_peak_settled(kept, now.saturating_sub(since), settle) } else { kept };
+    [queue, kept]
 }
 
 /// [`targets_room_kept`]'s record of the targets' bytes (`last`) and of
@@ -2967,6 +3003,26 @@ fn targets_kept_from_peak(most: u64, targets: u64, peak: u64) -> u64 {
     /// Room for targets to grow into while they are still being made.
     const LEAST: u64 = 256 << 20;
     peak.saturating_add(peak / 2).max(LEAST).min(most).saturating_sub(targets)
+}
+
+/// What the texture queue keeps of [`targets_kept_from_peak`]'s room
+/// (`kept`) once the targets have not grown by 64 MiB for `settle` ms
+/// (`still_ms`; `settle` 0: kept whole): 256 MiB at most, room for a new
+/// scene's first targets. Their next growth of 64 MiB brings the whole room
+/// back, for as long again ([`targets_seen`]), as with the flat switch.
+///
+/// The peak's half kept for the whole run is room no target takes: in the
+/// S14 landing smoke run (2026-12-02 05:55, defaults3 `7ed2584`, 1440p,
+/// DLSS Quality) it was 908 to 977 MB in every gameplay line, while the
+/// card had 1.6 GB of its budget free; the queue said "no room, new
+/// textures wait" twice (04:57:33, 13,517 against 13,449 MB, and 05:01:56
+/// in the walk, 13,473 against 13,426 MB, with 975 MB of it kept for
+/// targets), and 1,731 textures were made from their small levels.
+#[cfg(any(windows, test))]
+fn targets_kept_from_peak_settled(kept: u64, still_ms: u64, settle: u64) -> u64 {
+    /// What stays kept once the targets have settled.
+    const SETTLED: u64 = 256 << 20;
+    if settle > 0 && still_ms >= settle { kept.min(SETTLED) } else { kept }
 }
 
 /// What [`room`] weighs now, in MB, for the log: the card's budget, its
@@ -8488,6 +8544,31 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(targets_kept_from_peak(most, 0, 2900 * MIB), most);
         // Nothing made yet: at least 256 MiB.
         assert_eq!(targets_kept_from_peak(most, 0, 0), 256 * MIB);
+    }
+
+    /// The texture queue's share of the peak's room settles to 256 MiB once
+    /// the targets stop growing; card copies keep weighing it whole.
+    #[test]
+    fn the_queues_room_for_targets_settles_once_they_stop_growing() {
+        const MIB: u64 = 1 << 20;
+        let most = 3072 * MIB;
+        // S14 smoke run, gameplay: targets at their peak of about 1,950 MB,
+        // 975 MB kept for them.
+        let kept = targets_kept_from_peak(most, 1950 * MIB, 1950 * MIB);
+        assert_eq!(kept, 975 * MIB);
+        // Still growing (5 s since the last 64 MiB): kept whole.
+        assert_eq!(targets_kept_from_peak_settled(kept, 5_000, 20_000), 975 * MIB);
+        // 20 s still: 256 MiB, 719 MB more room for textures.
+        assert_eq!(targets_kept_from_peak_settled(kept, 20_000, 20_000), 256 * MIB);
+        // Less than 256 MiB kept: unchanged.
+        assert_eq!(targets_kept_from_peak_settled(195 * MIB, 600_000, 20_000), 195 * MIB);
+        // Settling off (`VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS=0`): kept whole.
+        assert_eq!(targets_kept_from_peak_settled(kept, 600_000, 0), 975 * MIB);
+        // A new scene's growth restarts the clock: whole again.
+        let (last, since) = targets_seen(1950 * MIB, 0, 2030 * MIB, 300_000);
+        assert_eq!(since, 300_000);
+        let kept = targets_kept_from_peak(most, last, 2030 * MIB);
+        assert_eq!(targets_kept_from_peak_settled(kept, 301_000 - since, 20_000), 1015 * MIB);
     }
 
     /// A placed texture viewed from a later level has a host copy of that

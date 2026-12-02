@@ -791,7 +791,7 @@ static ADAPTIVE_PRESSURE: std::sync::atomic::AtomicU8 = std::sync::atomic::Atomi
 /// The card's numbers [`crate::cardadmit::admit`] weighs a copy against: `None` without them.
 fn adaptive_card(memory: Option<[u64; 4]>) -> Option<crate::cardadmit::Card> {
     let [budget, used, ..] = memory?;
-    let targets_kept = crate::resource::targets_room_kept(memory);
+    let targets_kept = crate::resource::targets_room_kept_for_copies(memory);
     // The line is drawn from the budget the burst will have once the system cuts it
     // (`cardadmit::planned_budget`); today's rule, the floor, from the budget as it is.
     let first = match FIRST_BUDGET.compare_exchange(0, budget, Ordering::Relaxed, Ordering::Relaxed) {
@@ -2280,7 +2280,7 @@ fn window_admission(size: u64) -> Result<(), crate::residency::Fallback> {
             > window_line(
                 budget,
                 window_card_percent(budget),
-                card_room_kept() + crate::resource::targets_room_kept(memory),
+                card_room_kept() + crate::resource::targets_room_kept_for_copies(memory),
                 crate::resource::room_line(budget),
             )
             || !crate::resource::card_copy_fits(budget, used, size))
@@ -2544,7 +2544,7 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
             > window_line(
                 budget,
                 window_card_percent(budget),
-                card_room_kept() + crate::resource::targets_room_kept(memory),
+                card_room_kept() + crate::resource::targets_room_kept_for_copies(memory),
                 crate::resource::room_line(budget),
             )
             || !crate::resource::card_copy_fits(budget, used, size))

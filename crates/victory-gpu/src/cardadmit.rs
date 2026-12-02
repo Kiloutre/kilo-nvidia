@@ -161,7 +161,8 @@ pub(crate) struct Card {
     pub used: u64,
     /// The texture queue's line for this budget (`resource::room_line`).
     pub room_line: u64,
-    /// What the texture queue keeps for render targets not made yet (`resource::targets_room_kept`).
+    /// What the texture queue keeps for render targets not made yet, as card copies weigh it
+    /// (`resource::targets_room_kept_for_copies`: the peak's room unsettled).
     pub targets_kept: u64,
     /// Device-local card copies of title buffers alive now (not `CARD_ALL`'s system sides).
     pub copies: u64,
