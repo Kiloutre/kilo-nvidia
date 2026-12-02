@@ -15,8 +15,9 @@
 //! pool shared by all lists ([`Spares`]), moves its steps in, and sets its own
 //! small buffer aside; at the reset the big buffer goes back to the pool and
 //! the small one is the list's again. A recording takes the smallest pooled
-//! buffer [`STEP`] times its size or more, and when it fills that, a larger
-//! one again (giving the full one back): so the pool holds buffers of the
+//! buffer twice its size or more (to `2 * STEP` times), and when it fills
+//! that, the smallest [`STEP`] times as large or more (giving the full one
+//! back): so the pool holds buffers of the
 //! sizes the recordings in flight reach, not every one of the largest size
 //! (which a pool handing out its largest drifted to). Big buffers are held by
 //! the recordings that need them and by the pool, not by every list. The
@@ -52,6 +53,9 @@ pub(crate) trait Buffer: Default {
     fn empty(&mut self);
     /// A new, empty one with twice its capacity (what its growth would make).
     fn larger(&self) -> Self;
+    /// [`Buffer::bytes`] of one `factor` times its capacity (0 if it has
+    /// none).
+    fn scaled(&self, factor: usize) -> usize;
     /// Moves every element of `from` in (`from` is left empty, with its
     /// capacity).
     fn absorb(&mut self, from: &mut Self);
@@ -69,6 +73,9 @@ impl<T> Buffer for Vec<T> {
     }
     fn larger(&self) -> Self {
         Vec::with_capacity((self.capacity() * 2).max(4))
+    }
+    fn scaled(&self, factor: usize) -> usize {
+        self.bytes().saturating_mul(factor)
     }
     fn absorb(&mut self, from: &mut Self) {
         self.append(from);
@@ -95,6 +102,15 @@ impl<K: Eq + Hash, S: BuildHasher + Default> Buffer for HashSet<K, S> {
     }
     fn larger(&self) -> Self {
         HashSet::with_capacity_and_hasher((self.capacity() * 2).max(4), S::default())
+    }
+    fn scaled(&self, factor: usize) -> usize {
+        // The buckets scale, not the group's tail: `factor` times
+        // `bytes() - 16` would miss a set of exactly `factor` times the
+        // buckets by 16 bytes.
+        match self.bytes() {
+            0 => 0,
+            b => (b - 16).saturating_mul(factor).saturating_add(16),
+        }
     }
     fn absorb(&mut self, from: &mut Self) {
         self.extend(from.drain());
@@ -147,14 +163,16 @@ pub(crate) const PRESSED_WINDOW: Duration = Duration::from_millis(500);
 /// the size their recordings reach within a factor of four.
 pub(crate) const STEP: usize = 4;
 
-/// The policies for the switch's value, or `None` (off): unset or `0`, as
-/// `crate::switch::on`. A number from 2 is the steps' pool's ceiling in MiB
-/// (16 to 4096), the ranges' being 3/8 of it; any other value is the default
-/// ceiling ([`STEPS_MOST_MIB`]).
+/// The policies for the switch's value, or `None` (off): unset or exactly
+/// `0`, as `crate::switch::on` (so `off` or `no` are on). A number from 2 is
+/// the steps' pool's ceiling in MiB (16 to 4096), the ranges' being 3/8 of
+/// it; any other value is the default ceiling ([`STEPS_MOST_MIB`]).
 pub(crate) fn policies(value: Option<&str>) -> Option<Policies> {
-    let value = value?.trim();
-    let mib = match value.parse::<usize>() {
-        Ok(0) => return None,
+    let value = value?;
+    if value == "0" {
+        return None;
+    }
+    let mib = match value.trim().parse::<usize>() {
         Ok(n) if n >= 2 => n.clamp(16, 4096),
         _ => STEPS_MOST_MIB,
     };
@@ -205,20 +223,15 @@ impl<B: Buffer> Spares<B> {
         self.counts
     }
 
-    /// The smallest pooled buffer of at least `want` bytes, of those the
-    /// latest back (so the same buffers go round and the others age out);
-    /// with none that large and `any`, the largest there. A recording takes
-    /// a buffer of about its own size, not the largest: buffers of every
-    /// size the recordings in flight reach, not all of the largest.
-    pub(crate) fn take(&mut self, want: usize, any: bool) -> Option<B> {
-        let fits = (0..self.kept.len())
-            .filter(|&i| self.kept[i].0.bytes() >= want)
-            .min_by_key(|&i| (self.kept[i].0.bytes(), std::cmp::Reverse(self.kept[i].1)));
-        let at = match fits {
-            Some(at) => at,
-            None if any => (0..self.kept.len()).max_by_key(|&i| self.kept[i].0.bytes())?,
-            None => return None,
-        };
+    /// The smallest pooled buffer of `want` to `most` bytes, of those the
+    /// latest back (so the same buffers go round and the others age out).
+    /// A recording takes a buffer of about its own size, not the largest:
+    /// the pool holds buffers of the sizes the recordings in flight reach,
+    /// not all of the largest.
+    pub(crate) fn take(&mut self, want: usize, most: usize) -> Option<B> {
+        let at = (0..self.kept.len())
+            .filter(|&i| (want..=most).contains(&self.kept[i].0.bytes()))
+            .min_by_key(|&i| (self.kept[i].0.bytes(), std::cmp::Reverse(self.kept[i].1)))?;
         let (buffer, _) = self.kept.swap_remove(at);
         self.counts.pooled -= 1;
         self.counts.pooled_bytes -= buffer.bytes();
@@ -310,20 +323,27 @@ pub(crate) struct Kept<B> {
 impl<B: Buffer> Kept<B> {
     /// Before an element is added (with the switch), when the buffer in use
     /// is full: a recording about to grow its own buffer past
-    /// [`Policy::small`] moves to the smallest pooled one at least twice as
-    /// large (else the largest there), or to a new one twice as large if the
-    /// pool has none; one that fills a pooled buffer moves to a pooled one at
+    /// [`Policy::small`] moves to the smallest pooled one two to `2 * STEP`
+    /// times as large, or to a new one twice as large if the pool has none;
+    /// one that fills a pooled buffer moves to the smallest pooled one at
     /// least [`STEP`] times as large if there is one, the full one going back
     /// to the pool, else that grows as it is.
     #[inline]
     pub(crate) fn before_add(&mut self, spares: &Mutex<Spares<B>>, policy: &Policy) {
+        self.before_add_at(spares, policy, Instant::now);
+    }
+
+    /// [`Kept::before_add`] with a clock, read only when a buffer goes back
+    /// to the pool.
+    #[inline]
+    pub(crate) fn before_add_at(&mut self, spares: &Mutex<Spares<B>>, policy: &Policy, now: impl FnOnce() -> Instant) {
         if self.now.full() {
-            self.outgrow(spares, policy);
+            self.outgrow(spares, policy, now);
         }
     }
 
     #[cold]
-    fn outgrow(&mut self, spares: &Mutex<Spares<B>>, policy: &Policy) {
+    fn outgrow(&mut self, spares: &Mutex<Spares<B>>, policy: &Policy, now: impl FnOnce() -> Instant) {
         let bytes = self.now.bytes();
         if self.own.is_some() {
             // A pooled buffer: a larger one from the pool, else it grows as
@@ -335,7 +355,7 @@ impl<B: Buffer> Kept<B> {
             self.tried = bytes;
             let taken = {
                 let mut spares = lock(spares);
-                let taken = spares.take(bytes.saturating_mul(STEP), false);
+                let taken = spares.take(self.now.scaled(STEP), usize::MAX);
                 if taken.is_none() {
                     spares.counts.grown += 1;
                 }
@@ -344,7 +364,8 @@ impl<B: Buffer> Kept<B> {
             let Some(mut big) = taken else { return };
             big.absorb(&mut self.now);
             let full = std::mem::replace(&mut self.now, big);
-            let freed = lock(spares).give(full, policy, Instant::now());
+            let at = now();
+            let freed = lock(spares).give(full, policy, at);
             drop(freed);
             return;
         }
@@ -356,8 +377,11 @@ impl<B: Buffer> Kept<B> {
         }
         let taken = {
             let mut spares = lock(spares);
-            // At least what growth would make: the buffers made here.
-            let taken = spares.take(bytes * 2, true);
+            // At least what growth would make (the buffers made here), and
+            // not much more: a medium recording does not take a heavy one's
+            // buffer, which a heavy recording would then miss and make again
+            // (it climbs through the pooled sizes from here, above).
+            let taken = spares.take(self.now.scaled(2), self.now.scaled(2 * STEP));
             if taken.is_none() {
                 spares.counts.made += 1;
             }
@@ -424,8 +448,12 @@ mod tests {
     }
 
     fn record(kept: &mut Kept<Steps>, spares: &Mutex<Spares<Steps>>, policy: &Policy, n: usize) {
+        record_at(kept, spares, policy, n, Instant::now());
+    }
+
+    fn record_at(kept: &mut Kept<Steps>, spares: &Mutex<Spares<Steps>>, policy: &Policy, n: usize, now: Instant) {
         for i in 0..n {
-            kept.before_add(spares, policy);
+            kept.before_add_at(spares, policy, || now);
             kept.now.push([i as u64; 7]);
         }
     }
@@ -433,11 +461,11 @@ mod tests {
     #[test]
     fn the_switch_reads_off_on_and_a_size() {
         // As `crate::switch::on`: off unset or `0`, on otherwise.
-        for off in [None, Some("0"), Some(" 0 "), Some("00")] {
+        for off in [None, Some("0")] {
             assert_eq!(policies(off), None, "{off:?}");
         }
         let on = policies(Some("1")).unwrap();
-        for default in ["", "yes", "true", "-3"] {
+        for default in ["", "yes", "true", "off", "-3", " 0 ", "00"] {
             assert_eq!(policies(Some(default)), Some(on), "{default:?}");
         }
         assert_eq!(on.steps.most, STEPS_MOST_MIB * MIB);
@@ -508,8 +536,10 @@ mod tests {
             }
         }
         let c = spares.lock().unwrap().counts();
-        assert_eq!((c.made, c.freed, c.pooled), (10, 0, 10));
-        assert_eq!(c.taken, 190);
+        // 10 big buffers, and 1 small one the recordings climb through (a
+        // recording first takes a buffer about twice its own, then a big one,
+        // giving the small one back), all made in the first frame.
+        assert_eq!((c.made, c.freed, c.pooled), (11, 0, 11), "{c:?}");
     }
 
     #[test]
@@ -545,16 +575,17 @@ mod tests {
         }
         let cap = |b: Option<Steps>| b.map(|b| b.capacity());
         // At least 3000 steps' bytes: the 4000, not the largest.
-        assert_eq!(cap(spares.take(3000 * 56, true)), Some(4000));
+        assert_eq!(cap(spares.take(3000 * 56, usize::MAX)), Some(4000));
         // Two of 1000: the one back last (at 3 ms) first.
-        let first = spares.take(500 * 56, true).unwrap();
+        let first = spares.take(500 * 56, usize::MAX).unwrap();
         assert_eq!(first.capacity(), 1000);
         spares.kept.iter().for_each(|(b, t)| assert!(b.capacity() != 1000 || *t == at(1)));
-        // None that large: the largest with `any`, nothing without.
-        assert_eq!(cap(spares.take(99_000 * 56, false)), None);
-        assert_eq!(cap(spares.take(99_000 * 56, true)), Some(16000));
-        assert_eq!(cap(spares.take(0, true)), Some(1000));
-        assert!(spares.take(0, true).is_none());
+        // None in the range: nothing, not the largest.
+        assert_eq!(cap(spares.take(2000 * 56, 8000 * 56)), None);
+        assert_eq!(cap(spares.take(99_000 * 56, usize::MAX)), None);
+        assert_eq!(cap(spares.take(2000 * 56, 99_000 * 56)), Some(16000));
+        assert_eq!(cap(spares.take(0, usize::MAX)), Some(1000));
+        assert!(spares.take(0, usize::MAX).is_none());
         let c = spares.counts();
         assert_eq!((c.pooled, c.pooled_bytes, c.taken, c.given), (0, 0, 4, 4));
     }
@@ -566,7 +597,7 @@ mod tests {
         let mut full = Vec::with_capacity(64);
         full.extend((0..64).map(|i| [i; 7]));
         assert!(spares.give(full, &policy, Instant::now()).is_empty());
-        let back = spares.take(0, true).unwrap();
+        let back = spares.take(0, usize::MAX).unwrap();
         assert!(back.is_empty() && back.capacity() == 64);
     }
 
@@ -590,9 +621,11 @@ mod tests {
             assert!(kept.bytes() <= policy.small, "round {round}: kept {}", kept.bytes());
         }
         let c = spares.lock().unwrap().counts();
-        assert_eq!((c.made, c.taken, c.pooled, c.freed), (1, 2, 1, 0));
+        // The big set, and from the second round the small one (1,024
+        // buckets) recordings climb through to it; the third round makes none.
+        assert_eq!((c.made, c.taken, c.pooled, c.freed), (2, 3, 2, 0), "{c:?}");
         // 10,000 keys: 16,384 buckets of 25 bytes.
-        assert_eq!(c.pooled_bytes, 16_384 * 25 + 16);
+        assert_eq!(c.pooled_bytes, 16_384 * 25 + 16 + 1_024 * 25 + 16);
     }
 
     #[test]
@@ -688,7 +721,9 @@ mod tests {
         assert!(held < 80 * MIB, "with: {} MiB (lists {} + pool {})", held / MIB, with / MIB, counts.pooled_bytes / MIB);
         // As many made as the most heavy lists of a frame, then taken from
         // the pool.
-        assert_eq!(counts.made, peak);
+        // The peak of heavy lists in a frame, and 1 small buffer they climb
+        // through.
+        assert_eq!(counts.made, peak + 1);
         assert!(counts.taken > 1500);
         assert_eq!(counts.freed, 0);
     }
@@ -715,7 +750,7 @@ mod tests {
         for frame in 0..count {
             let now = t0 + Duration::from_secs(frame as u64);
             for list in &mut all[..heavy(frame)] {
-                record(list, &spares, policy, n);
+                record_at(list, &spares, policy, n, now);
             }
             for list in &mut all {
                 list.reset_at(&spares, policy, || now);
@@ -740,8 +775,11 @@ mod tests {
         // The default: made once, kept while every one is taken each frame.
         let c = frames(&steps_policy(), 100, 20_000, 30, |_| 100);
         println!("default (256 MiB ceiling, 10 s window), same: {c:?}");
-        assert_eq!((c.made, c.freed, c.trimmed, c.pooled), (100, 0, 0, 100), "{c:?}");
-        assert_eq!(c.taken, 100 * 29);
+        // 100 big ones and 1 small one they climb through.
+        assert_eq!((c.made, c.freed, c.trimmed, c.pooled), (101, 0, 0, 101), "{c:?}");
+        // Made in the first frame only: twice as many frames make no more.
+        let longer = frames(&steps_policy(), 100, 20_000, 60, |_| 100);
+        assert_eq!((longer.made, longer.freed), (c.made, 0), "{longer:?}");
     }
 
     #[test]
@@ -751,10 +789,13 @@ mod tests {
         // unused, the 10 stay; nothing is made again.
         let policy = steps_policy();
         let c = frames(&policy, 50, 5_000, 40, |frame| if frame < 5 { 50 } else { 10 });
-        assert_eq!((c.made, c.trimmed, c.freed, c.pooled), (50, 40, 0, 10), "{c:?}");
+        // (And 1 small one they climb through, kept.)
+        assert_eq!((c.made, c.trimmed, c.freed, c.pooled), (51, 40, 0, 11), "{c:?}");
+        let longer = frames(&policy, 50, 5_000, 80, |frame| if frame < 5 { 50 } else { 10 });
+        assert_eq!((longer.made, longer.trimmed, longer.pooled), (51, 40, 11), "{longer:?}");
         // A pool every frame drains to nothing frees nothing, however long.
         let c = frames(&policy, 10, 5_000, 60, |_| 10);
-        assert_eq!((c.made, c.trimmed, c.freed, c.pooled), (10, 0, 0, 10), "{c:?}");
+        assert_eq!((c.made, c.trimmed, c.freed, c.pooled), (11, 0, 0, 11), "{c:?}");
     }
 
     #[test]
@@ -765,12 +806,13 @@ mod tests {
         let policy = steps_policy();
         let heavy = |frame| if frame < 5 { 20 } else { 0 };
         let c = frames(&policy, 20, 5_000, 35, heavy);
-        assert_eq!((c.made, c.trimmed, c.freed, c.pooled), (20, 0, 0, 20), "{c:?}");
+        // (20 big ones, and 1 small one climbed through.)
+        assert_eq!((c.made, c.trimmed, c.freed, c.pooled), (21, 0, 0, 21), "{c:?}");
         let c = ticked(&policy, 20, 5_000, 35, heavy, |_| Some(false));
-        assert_eq!((c.made, c.trimmed, c.freed, c.pooled), (20, 20, 0, 0), "{c:?}");
+        assert_eq!((c.made, c.trimmed, c.freed, c.pooled), (21, 21, 0, 0), "{c:?}");
         // Steady frames that take every buffer lose none to the sweep.
         let c = ticked(&policy, 10, 5_000, 60, |_| 10, |_| Some(false));
-        assert_eq!((c.made, c.trimmed, c.freed, c.pooled), (10, 0, 0, 10), "{c:?}");
+        assert_eq!((c.made, c.trimmed, c.freed, c.pooled), (11, 0, 0, 11), "{c:?}");
     }
 
     #[test]
@@ -781,12 +823,13 @@ mod tests {
         let policy = steps_policy();
         let heavy = |frame| if frame < 5 { 50 } else { 10 };
         let c = ticked(&policy, 50, 5_000, 7, heavy, |_| Some(true));
-        assert_eq!((c.made, c.trimmed, c.freed, c.pooled), (50, 40, 0, 10), "{c:?}");
+        // (And 1 small one they climb through, kept.)
+        assert_eq!((c.made, c.trimmed, c.freed, c.pooled), (51, 40, 0, 11), "{c:?}");
         let c = ticked(&policy, 50, 5_000, 60, heavy, |_| Some(true));
-        assert_eq!((c.made, c.trimmed, c.freed, c.pooled), (50, 40, 0, 10), "{c:?}");
+        assert_eq!((c.made, c.trimmed, c.freed, c.pooled), (51, 40, 0, 11), "{c:?}");
         // Without pressure the same 7 frames keep them (the window is 10 s).
         let c = ticked(&policy, 50, 5_000, 7, heavy, |_| Some(false));
-        assert_eq!((c.made, c.trimmed, c.pooled), (50, 0, 50), "{c:?}");
+        assert_eq!((c.made, c.trimmed, c.pooled), (51, 0, 51), "{c:?}");
     }
 
     /// `frames` frames, 16 ms apart: `sizes(frame, seed)` gives each
@@ -804,7 +847,7 @@ mod tests {
             let sizes = sizes(frame, &mut seed);
             lists.resize_with(lists.len().max(sizes.len()), Kept::default);
             for (list, &n) in lists.iter_mut().zip(&sizes) {
-                record(list, &spares, &policy, n);
+                record_at(list, &spares, &policy, n, now);
                 assert_eq!(list.now.len(), n);
             }
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -880,5 +923,109 @@ mod tests {
         assert!(!kept.now.full());
         assert_eq!(kept.now.len(), key);
         assert!((0..key).all(|k| kept.now.contains(&(k, 0, 0))));
+    }
+
+    /// As [`mixed`], with the recordings of `group` lists at a time
+    /// interleaved step by step (lists recording at once, on several
+    /// threads), the sizes shuffled among the lists each frame.
+    fn interleaved(frames: usize, warm: usize, group: usize, sizes: &[usize]) -> (Counts, Counts, usize) {
+        let spares = Mutex::new(Spares::new());
+        let policy = steps_policy();
+        let t0 = Instant::now();
+        let mut lists: Vec<(Kept<Steps>, usize)> = (0..sizes.len()).map(|_| Default::default()).collect();
+        let (mut seed, mut warmed, mut most) = (7u64, Counts::default(), 0);
+        let mut sizes = sizes.to_vec();
+        for frame in 0..frames {
+            let now = t0 + Duration::from_millis(16 * frame as u64);
+            for k in (1..sizes.len()).rev() {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                sizes.swap(k, (seed >> 33) as usize % (k + 1));
+            }
+            for (list, &n) in lists.iter_mut().zip(&sizes) {
+                list.1 = n;
+            }
+            for chunk in lists.chunks_mut(group) {
+                let longest = chunk.iter().map(|l| l.1).max().unwrap_or(0);
+                for i in 0..longest {
+                    for (list, n) in chunk.iter_mut() {
+                        if i < *n {
+                            list.before_add_at(&spares, &policy, || now);
+                            list.now.push([i as u64; 7]);
+                        }
+                    }
+                }
+            }
+            for (list, n) in &lists {
+                assert_eq!(list.now.len(), *n);
+                assert!(list.now.iter().enumerate().all(|(i, s)| s[0] == i as u64));
+            }
+            for (list, _) in &mut lists {
+                list.reset_at(&spares, &policy, || now);
+            }
+            let c = spares.lock().unwrap().counts();
+            most = most.max(c.pooled_bytes);
+            if frame + 1 == warm {
+                warmed = c;
+            }
+        }
+        (warmed, spares.lock().unwrap().counts(), most)
+    }
+
+    #[test]
+    fn lists_recording_at_once_make_no_churn() {
+        // The second review's case: 150 x 700 + 10 x 30,000 steps a frame,
+        // recorded 1, 8, 16 or all 160 at once. Before the first take was
+        // bounded, all at once drifted to the 256 MiB ceiling and made,
+        // freed and grew buffers every frame.
+        let mut sizes = vec![700; 150];
+        sizes.extend([30_000; 10]);
+        for group in [1, 8, 16, 160] {
+            let (warmed, end, most) = interleaved(300, 20, group, &sizes);
+            println!("{group} at once: most pooled {} MiB; after the warm-up {warmed:?}; end {end:?}", most / MIB);
+            assert_eq!((end.made, end.grown, end.freed, end.trimmed), (warmed.made, warmed.grown, 0, 0), "{group}");
+            assert!(most < 48 * MIB, "{group} at once: pooled {most}");
+        }
+    }
+
+    #[test]
+    fn range_sets_take_sets_of_their_size_and_make_no_churn() {
+        // The second review's case: a set of exactly twice the buckets was 16
+        // bytes short of twice `bytes()`, so medium recordings took heavy
+        // ones' sets and the ranges' pool drifted to its ceiling.
+        let policy = policies(Some("1")).unwrap().ranges;
+        for heavy in [6_000, 14_000, 28_000] {
+            let spares = Mutex::new(Spares::new());
+            let t0 = Instant::now();
+            let mut sizes = vec![600; 150];
+            sizes.extend([heavy; 10]);
+            let mut lists: Vec<Kept<Ranges>> = (0..sizes.len()).map(|_| Kept::default()).collect();
+            let (mut seed, mut warmed, mut most) = (7u64, Counts::default(), 0);
+            for frame in 0..300 {
+                let now = t0 + Duration::from_millis(16 * frame as u64);
+                for k in (1..sizes.len()).rev() {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    sizes.swap(k, (seed >> 33) as usize % (k + 1));
+                }
+                for (list, &n) in lists.iter_mut().zip(&sizes) {
+                    for key in 0..n {
+                        list.before_add_at(&spares, &policy, || now);
+                        list.now.insert((key, 0, 0));
+                    }
+                    assert_eq!(list.now.len(), n);
+                }
+                for list in &mut lists {
+                    list.reset_at(&spares, &policy, || now);
+                }
+                let c = spares.lock().unwrap().counts();
+                most = most.max(c.pooled_bytes);
+                if frame == 19 {
+                    warmed = c;
+                }
+            }
+            let end = spares.lock().unwrap().counts();
+            println!("ranges, 150 x 600 + 10 x {heavy}: most pooled {} KiB; after the warm-up {warmed:?}; end {end:?}", most >> 10);
+            assert_eq!((end.made, end.grown, end.freed, end.trimmed), (warmed.made, warmed.grown, 0, 0), "{heavy}");
+            assert!(most < 16 * MIB, "{heavy}: pooled {most}");
+        }
     }
 }
