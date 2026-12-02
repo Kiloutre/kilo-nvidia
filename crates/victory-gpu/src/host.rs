@@ -1003,12 +1003,24 @@ pub(crate) fn submissions() -> (u64, u64) {
     (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
 }
 
+/// The number of the newest submission begun, or given to the line and not begun yet (those get
+/// the next numbers): what an object let go now may still be named by.
+pub(crate) fn submissions_due() -> u64 {
+    due(crate::queue::queued, || STARTED.load(Ordering::Acquire))
+}
+
+/// [`submissions_due`] from its two counts. What is queued is read FIRST: the line raises `started`
+/// before it lowers `queued`, so a submission begun between the two reads is counted twice (the
+/// object waits one submission longer) and never left out, as it would be the other way around.
+fn due(queued: impl FnOnce() -> u64, started: impl FnOnce() -> u64) -> u64 {
+    let queued = queued();
+    started() + queued
+}
+
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
-    // (Those the title made and the host has not begun get the next numbers.)
-    let queued = crate::queue::queued();
-    let started = STARTED.load(Ordering::Acquire) + queued;
+    let started = submissions_due();
     if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
@@ -1023,8 +1035,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
 
 /// [`retire`] for a resource.
 pub(crate) fn retire_resource(object: ID3D12Resource) {
-    let queued = crate::queue::queued();
-    let started = STARTED.load(Ordering::Acquire) + queued;
+    let started = submissions_due();
     if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);

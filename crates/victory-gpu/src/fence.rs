@@ -285,7 +285,8 @@ pub(crate) fn set(this: This, value: u64) {
 /// A list's bottom-of-pipe write of `bytes` at `at` has landed
 /// (`crate::queue::Written::write`). If it went into a fence's value (the
 /// console hands out its address), the events waiting for what the fence
-/// holds now are set, as a signal sets them.
+/// holds now are set, and the threads waiting on its address woken, as a
+/// signal does.
 pub(crate) fn written(at: usize, bytes: usize) {
     let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
     let Some((&start, &fence)) = live.range(..at + bytes).next_back() else {
@@ -306,6 +307,16 @@ pub(crate) fn written(at: usize, bytes: usize) {
         }
         !reached
     });
+    let address = &raw const fence.value;
+    drop(waiters);
+    drop(live);
+    #[cfg(windows)]
+    // SAFETY: the address is a key only, also where the fence is gone by now.
+    unsafe {
+        windows_sys::Win32::System::Threading::WakeByAddressAll(address.cast());
+    }
+    #[cfg(not(windows))]
+    let _ = address;
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     let _called = crate::timeline::span("a fence set");
@@ -458,6 +469,37 @@ mod tests {
         assert_eq!(slot::<Flags>(queried, 0x58)(queried), 0x2);
         assert_eq!(slot::<Release>(queried, 0x10)(queried), 1);
         assert_eq!(slot::<Release>(f, 0x10)(f), 0);
+    }
+
+    /// A list's bottom-of-pipe write into the fence's value wakes a thread that
+    /// waits on the value's address, as a signal does: a write of the whole value
+    /// (which wakes its own address) and one of its upper half, which lies elsewhere.
+    #[cfg(windows)]
+    #[test]
+    fn a_write_at_the_fence_address_wakes_who_waits_on_it() {
+        use windows_sys::Win32::System::Threading::WaitOnAddress;
+        for (past, bytes, value, holds) in [(0, 8, 7, 7), (4, 4, 1, 1 << 32 | 1)] {
+            let mut f = std::ptr::null();
+            assert_eq!(create(std::ptr::null(), 1, 0, &FENCE_IIDS[0], &mut f), S_OK);
+            let at = slot::<extern "system" fn(This) -> u64>(f, 0x60)(f) as usize;
+            let (about, told) = std::sync::mpsc::channel();
+            let waiter = std::thread::spawn(move || {
+                let start = std::time::Instant::now();
+                let held = 1u64;
+                about.send(()).unwrap();
+                // SAFETY: the fence's value, which outlives this thread; five seconds at most.
+                let woken = unsafe { WaitOnAddress(at as *const c_void, (&raw const held).cast(), size_of::<u64>(), 5000) };
+                (woken, start.elapsed())
+            });
+            told.recv().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            crate::queue::Written::Value(value).write((at + past) as *mut u8, bytes);
+            let (woken, took) = waiter.join().unwrap();
+            assert_ne!(woken, 0, "the wait ran out ({bytes} bytes at +{past})");
+            assert!(took < std::time::Duration::from_secs(2), "woken after {took:?}");
+            assert_eq!(completed(f), holds);
+            assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
+        }
     }
 
     /// A list's bottom-of-pipe write at the fence's GPU address sets the

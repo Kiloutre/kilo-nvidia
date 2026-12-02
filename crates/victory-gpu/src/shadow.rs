@@ -13729,8 +13729,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
             count_global: true,
         },
         || {
-            let (started, _) = crate::host::submissions();
-            started.saturating_add(crate::queue::queued())
+            crate::host::submissions_due()
         },
         || crate::host::submissions().1,
     )

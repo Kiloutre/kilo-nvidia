@@ -137,7 +137,7 @@ pub(super) fn give_uavs(buffers: Vec<(ID3D12Resource, u64)>) {
 /// Returns `buffers` to [`UAV_SPARE`] once all currently started or queued GPU
 /// submissions have completed, or immediately when none are in flight.
 pub(super) fn retire_uavs(buffers: Vec<(ID3D12Resource, u64)>) {
-    let started = STARTED.load(Ordering::Acquire) + crate::queue::queued();
+    let started = submissions_due();
     let finished = FINISHED.load(Ordering::Acquire);
     retire_uavs_at(buffers, started, finished);
 }
@@ -342,6 +342,57 @@ mod tests {
             && start.elapsed().as_millis() < 500
         {
             std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// The line as the two counts see it: ten submissions begun, one queued, which the line begins
+    /// and takes off the queue (in that order) between a reader's two reads.
+    fn read_across_a_submission_beginning() -> (u64, Vec<&'static str>) {
+        use std::cell::{Cell, RefCell};
+        let started = Cell::new(10u64);
+        let queued = Cell::new(1u64);
+        let order = RefCell::new(Vec::new());
+        let between = |read: u64, what: &'static str| {
+            if order.borrow().is_empty() {
+                started.set(started.get() + 1);
+                queued.set(queued.get() - 1);
+            }
+            order.borrow_mut().push(what);
+            read
+        };
+        let sum = super::super::due(|| between(queued.get(), "queued"), || between(started.get(), "started"));
+        (sum, order.into_inner())
+    }
+
+    #[test]
+    fn a_submission_begun_between_the_two_reads_is_not_left_out() {
+        let (due, order) = read_across_a_submission_beginning();
+        assert_eq!(due, 12, "11 may name the buffer: counted twice, never not at all");
+        assert_eq!(order, ["queued", "started"]);
+    }
+
+    /// A buffer let go across that interleaving is not given out while the submission that may
+    /// name it is still to finish.
+    #[test]
+    fn a_buffer_let_go_while_its_submission_begins_waits_for_it() {
+        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(host) = host() else {
+            return;
+        };
+        let _mode = PoolModeGuard::set(2);
+        // (Numbers no submission of the other tests reaches.)
+        let base = u64::MAX - 64;
+        let (raced, _) = read_across_a_submission_beginning();
+        for (due, given_at) in [(raced, 12), (11, 11)] {
+            let buffer = host.uav_buffer_now(8 << 20).expect("8 MiB");
+            let raw = buffer.as_raw() as usize;
+            retire_uavs_at(vec![(buffer, 8 << 20)], base + due, base + 9);
+            for finished in 10..given_at {
+                drain_retired_uavs(base + finished);
+                assert!(!spare_has(raw, 8 << 20), "given out after {finished}, filed under {due}");
+            }
+            drain_retired_uavs(base + given_at);
+            assert!(spare_has(raw, 8 << 20), "not given out after {given_at}, filed under {due}");
         }
     }
 
