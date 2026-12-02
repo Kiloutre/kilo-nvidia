@@ -9580,6 +9580,9 @@ impl Shadow {
             self.say_not_watched(from, to, prev);
             #[cfg(feature = "diagnostics")]
             say_not_watched(from, to);
+        } else {
+            // (Of a copy the line's bounds left out until now.)
+            self.say_not_watched(from, to, prev);
         }
         let retry = unwatched_retry();
         if prev == NOT_WATCHED
@@ -9619,27 +9622,47 @@ fn unwatched_retry() -> bool {
 const UNWATCHED_SAID_A_SECOND: u64 = 4;
 const UNWATCHED_SAID: u64 = 64;
 
-/// Whether another line about a copy not watched may be said (the bounds above).
-fn unwatched_may_say() -> bool {
-    // The second since the first line, times 256, plus the lines said in it.
-    static SECOND: AtomicU64 = AtomicU64::new(0);
-    static SAID: AtomicU64 = AtomicU64::new(0);
+/// The lines said of copies not watched, against the bounds above.
+struct UnwatchedSaid {
+    /// The second (from 1) of the last line, times 256, plus the lines in it.
+    second: AtomicU64,
+    all: AtomicU64,
+}
+
+static UNWATCHED_LINES: UnwatchedSaid = UnwatchedSaid { second: AtomicU64::new(0), all: AtomicU64::new(0) };
+
+impl UnwatchedSaid {
+    /// Whether a line about a copy of `len` bytes may be said in second `now`,
+    /// and counts it. Copies under 1 MiB get half the lines at most: the
+    /// large ones are the ones that cost.
+    fn take(&self, now: u64, len: u64) -> bool {
+        let most = if len < 1 << 20 { UNWATCHED_SAID / 2 } else { UNWATCHED_SAID };
+        if self.all.load(Ordering::Relaxed) >= most {
+            return false;
+        }
+        let taken = self.second.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| match (v >> 8 == now, v & 255) {
+            (false, _) => Some(now << 8 | 1),
+            (true, n) if n < UNWATCHED_SAID_A_SECOND => Some(v + 1),
+            _ => None,
+        });
+        taken.is_ok() && self.all.fetch_add(1, Ordering::Relaxed) < most
+    }
+}
+
+/// The second since the first call, from 1 ([`UnwatchedSaid::take`]).
+fn unwatched_second() -> u64 {
     static BEGAN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    let now = BEGAN.get_or_init(std::time::Instant::now).elapsed().as_secs() + 1;
-    let taken = SECOND.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| match (v >> 8 == now, v & 255) {
-        (false, _) => Some(now << 8 | 1),
-        (true, n) if n < UNWATCHED_SAID_A_SECOND => Some(v + 1),
-        _ => None,
-    });
-    taken.is_ok() && SAID.fetch_add(1, Ordering::Relaxed) < UNWATCHED_SAID
+    BEGAN.get_or_init(std::time::Instant::now).elapsed().as_secs() + 1
 }
 
 impl Shadow {
     /// Says, once for each copy, that its title memory was found not
     /// write-watched in `[from, to)` (`was`: what `watched` said before), and
-    /// what the kernel, Windows and the guards say of the memory now.
+    /// what the kernel, Windows and the guards say of the memory now. A copy
+    /// the bounds leave out is tried again at its next refresh; its line then
+    /// has `was` [`NOT_WATCHED`] (2): found so earlier, at an unknown frame.
     fn say_not_watched(&self, from: usize, to: usize, was: u8) {
-        if self.said_unwatched.swap(true, Ordering::Relaxed) || !unwatched_may_say() {
+        if self.said_unwatched.load(Ordering::Relaxed) || !self.takes_a_line(&UNWATCHED_LINES, unwatched_second()) {
             return;
         }
         tracing::info!(
@@ -9654,6 +9677,13 @@ impl Shadow {
             "a copy's title memory is not write-watched: copied whole at every refresh; {}",
             crate::watch::why_unwatched(from, to)
         );
+    }
+
+    /// Whether this copy's line may be said in second `now`: once, in the bounds.
+    fn takes_a_line(&self, lines: &UnwatchedSaid, now: u64) -> bool {
+        !self.said_unwatched.load(Ordering::Relaxed)
+            && lines.take(now, self.len)
+            && !self.said_unwatched.swap(true, Ordering::Relaxed)
     }
 
     /// Whether this copy of memory not watched is asked again at this refresh
@@ -9686,7 +9716,7 @@ impl Shadow {
     fn ask_again(&self, from: usize, to: usize) -> Option<usize> {
         let answer = crate::watch::writes(from, to, true);
         let tries = self.ask_tries.load(Ordering::Relaxed);
-        if (answer.is_some() || tries == 1) && unwatched_may_say() {
+        if (answer.is_some() || tries == 1) && UNWATCHED_LINES.take(unwatched_second(), self.len) {
             tracing::info!(
                 start = format_args!("{:#x}", self.start),
                 range = format_args!("{from:#x}+{:#x}", to - from),
@@ -15344,6 +15374,26 @@ mod unwatched_tests {
         assert!(card == bytes(t, LEN));
         assert!(copy.mirrorless(), "no mirror was made");
         free(t);
+    }
+
+    /// Bounds of the line: a copy left out in a second with too many is named
+    /// in a later one, and once; small copies leave lines for large ones.
+    #[test]
+    fn a_copy_left_out_of_the_lines_is_named_later() {
+        use super::{UNWATCHED_SAID, UNWATCHED_SAID_A_SECOND, UnwatchedSaid};
+        let lines = UnwatchedSaid { second: Default::default(), all: Default::default() };
+        let mut room = vec![0u8; PAGE];
+        let copy = Shadow::unbacked(1 << 40, room.as_mut_ptr(), PAGE as u64, false);
+        for _ in 0..UNWATCHED_SAID_A_SECOND {
+            assert!(lines.take(1, PAGE as u64));
+        }
+        assert!(!copy.takes_a_line(&lines, 1), "too many that second");
+        assert!(copy.takes_a_line(&lines, 2), "named in the next");
+        assert!((3..100).all(|now| !copy.takes_a_line(&lines, now)), "and once");
+        let small = (100..1000).filter(|&now| lines.take(now, PAGE as u64)).count() as u64;
+        assert_eq!(small + UNWATCHED_SAID_A_SECOND + 1, UNWATCHED_SAID / 2);
+        let large = (2000..3000).filter(|&now| lines.take(now, 1 << 20)).count() as u64;
+        assert_eq!(large, UNWATCHED_SAID / 2);
     }
 
     /// Bounds of the asking: not at the first refresh, one copy a frame, and
