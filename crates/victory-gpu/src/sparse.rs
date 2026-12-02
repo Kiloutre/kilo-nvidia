@@ -482,6 +482,9 @@ pub(crate) struct Side {
     mapped: Box<[AtomicU64]>,
     /// Every tile has memory.
     dense: AtomicBool,
+    /// Its copy had its first send (`shadow::Shadow::sparse_ready`): from then on a card window
+    /// may be weighed by its tiles (`VICTORY_SPARSE_CARD_WEIGH_TILES`).
+    settled: AtomicBool,
     held: Arc<Held>,
     /// One mapping at a time for this side.
     lock: Mutex<()>,
@@ -503,6 +506,16 @@ impl Side {
 
     pub(crate) fn kind(&self) -> Kind {
         self.kind
+    }
+
+    /// Marks the side settled ([`Side::settled`]); true the first time only.
+    pub(crate) fn settle(&self) -> bool {
+        !self.settled.swap(true, Ordering::AcqRel)
+    }
+
+    /// Whether [`Side::settle`] was called.
+    pub(crate) fn settled(&self) -> bool {
+        self.settled.load(Ordering::Acquire)
     }
 
     /// Tiles given memory now.
@@ -759,6 +772,7 @@ pub(crate) fn make(device: &ID3D12Device, size: u64, kind: Kind) -> Option<(ID3D
         tiles,
         mapped: (0..tiles.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
         dense: AtomicBool::new(false),
+        settled: AtomicBool::new(false),
         held: held.clone(),
         lock: Mutex::new(()),
     };

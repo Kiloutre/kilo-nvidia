@@ -2296,13 +2296,57 @@ fn window_admission(size: u64) -> Result<(), crate::residency::Fallback> {
 /// Bytes alive of windows' card sides ([`window_card_most`]).
 static WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 
-/// What the windows' caps weigh: [`WINDOW_CARD_BYTES`] (sparse card windows by their whole
-/// size) plus the card memory `VICTORY_SPARSE_CARD_WINDOWS`'s pool holds past the tiles it
-/// gives ([`crate::sparse::card_pool_slack`]: heaps kept by a few tiles, as tiles given back are
-/// never reused). 0 more with the switch off.
+/// What the windows' caps weigh (ADAPTIVE's ceiling `adaptive_window_card`, the fixed cap,
+/// `card_late_windows`): [`window_card_weight_of`] today's [`WINDOW_CARD_BYTES`].
 fn window_card_weight() -> u64 {
-    WINDOW_CARD_BYTES.load(Ordering::Relaxed) + crate::sparse::card_pool_slack()
+    window_card_weight_of(WINDOW_CARD_BYTES.load(Ordering::Relaxed))
 }
+
+/// [`window_card_weight`] with `window_card` as the windows' card bytes: [`window_weight`] of
+/// today's sparse card windows and pool.
+fn window_card_weight_of(window_card: u64) -> u64 {
+    window_weight(
+        window_card,
+        SPARSE_CARD_WINDOW_SETTLED.load(Ordering::Relaxed),
+        crate::sparse::card_pool_bytes(),
+        crate::sparse::card_pool_slack(),
+        weigh_tiles_on(),
+    )
+}
+
+/// What the windows' caps weigh, of `window_card` bytes of windows' card sides (sparse card
+/// windows counted whole), `settled` bytes of them sparse card windows that had their first send,
+/// and `VICTORY_SPARSE_CARD_WINDOWS`'s pool's heaps (`pool`, of which `slack` are not given):
+/// - by default, `window_card` plus `slack` (the pool's heaps past their given tiles);
+/// - with `tiles` (`VICTORY_SPARSE_CARD_WEIGH_TILES=1`), `window_card` less the settled windows'
+///   whole sizes, plus all of the pool's heaps: a settled window weighs its tiles. A window
+///   not yet sent weighs its whole size, and its tiles too once given (counted twice until its
+///   first send), so a burst of new windows is weighed as before.
+///
+/// Both 0 more than `window_card` with the switch off (no pool, nothing settled).
+pub(crate) fn window_weight(window_card: u64, settled: u64, pool: u64, slack: u64, tiles: bool) -> u64 {
+    if tiles { window_card.saturating_sub(settled).saturating_add(pool) } else { window_card.saturating_add(slack) }
+}
+
+/// `VICTORY_SPARSE_CARD_WEIGH_TILES=1` (off by default; read once; acts only with
+/// `VICTORY_SPARSE_CARD_WINDOWS=1`): the windows' caps weigh a sparse card window by the tiles
+/// it was given once it had its first send ([`window_weight`]), not by its whole size, so
+/// ADAPTIVE (and the fixed cap) admit more windows onto the card in the room their zeros leave:
+/// more PC memory saved. The texture queue already weighs DXGI's use, which sees only the tiles.
+fn weigh_tiles_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_SPARSE_CARD_WEIGH_TILES").is_some_and(|v| v == "1") && crate::sparse::card_windows_on();
+        if on {
+            tracing::info!("VICTORY_SPARSE_CARD_WEIGH_TILES=1: the windows' caps weigh sparse card windows by their given tiles once sent");
+        }
+        on
+    })
+}
+
+/// Of [`SPARSE_CARD_WINDOW_BYTES`], the whole sizes of the windows that had their first send
+/// ([`crate::sparse::Side::settle`]), added there and taken off with the copy.
+static SPARSE_CARD_WINDOW_SETTLED: AtomicU64 = AtomicU64::new(0);
 
 /// Of [`WINDOW_CARD_BYTES`], the whole sizes of sparse card windows (`VICTORY_SPARSE_CARD_WINDOWS`),
 /// added and taken off with the copy, as [`WINDOW_CARD_BYTES`] is: for the census, which counts
@@ -2457,6 +2501,33 @@ mod refused_one_side_tests {
 }
 
 #[cfg(test)]
+mod window_weight_tests {
+    use super::window_weight;
+
+    /// `VICTORY_SPARSE_CARD_WEIGH_TILES`: off, the old weight (whole sizes plus the pool's slack);
+    /// on, settled windows by their tiles, new ones whole, and never below the pool.
+    #[test]
+    fn settled_windows_weigh_their_tiles() {
+        const MIB: u64 = 1 << 20;
+        // Switch off, or no sparse card windows at all: unchanged.
+        assert_eq!(window_weight(4096 * MIB, 0, 0, 0, false), 4096 * MIB);
+        assert_eq!(window_weight(4096 * MIB, 0, 0, 0, true), 4096 * MIB);
+        assert_eq!(window_weight(4096 * MIB, 3000 * MIB, 1000 * MIB, 48 * MIB, false), 4144 * MIB);
+        // 3,000 MB of settled windows holding 952 MB of tiles in 1,000 MB of heaps, beside
+        // 1,096 MB of whole windows: 1,096 + 1,000.
+        assert_eq!(window_weight(4096 * MIB, 3000 * MIB, 1000 * MIB, 48 * MIB, true), 2096 * MIB);
+        // A new window (64 MiB, not sent yet) with 16 MiB of tiles already given: whole, and
+        // its tiles in the pool too (counted twice until its first send).
+        assert_eq!(window_weight(4160 * MIB, 3000 * MIB, 1016 * MIB, 48 * MIB, true), 2176 * MIB);
+        // A dense settled window weighs no less than whole would (its tiles fill its size).
+        assert_eq!(window_weight(64 * MIB, 64 * MIB, 64 * MIB, 0, true), 64 * MIB);
+        // Never wraps.
+        assert_eq!(window_weight(10, 20, 5, 0, true), 5);
+        assert_eq!(window_weight(u64::MAX, 0, 5, 5, true), u64::MAX);
+    }
+}
+
+#[cfg(test)]
 mod window_mapped_default_tests {
     use super::window_mapped_default;
 
@@ -2589,7 +2660,7 @@ fn window_room_for(size: u64, sparse: bool) -> Option<ID3D12Resource> {
         WINDOW_ROOM_REFUSED[1].fetch_add(size, Ordering::Relaxed);
         return None;
     }
-    if WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed) + size + crate::sparse::card_pool_slack() > most {
+    if window_card_weight_of(WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed) + size) > most {
         WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
         WINDOW_ROOM_REFUSED[0].fetch_add(1, Ordering::Relaxed);
         WINDOW_ROOM_REFUSED[1].fetch_add(size, Ordering::Relaxed);
@@ -6885,8 +6956,11 @@ impl Drop for Shadow {
                 // Only a device-local side is charged to the windows' budget: a window whose
                 // second side is system memory is in the placement ledger instead.
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
-                if self.sparse.as_ref().is_some_and(|s| s.kind() == crate::sparse::Kind::CardWindow) {
+                if let Some(side) = self.sparse.as_ref().filter(|s| s.kind() == crate::sparse::Kind::CardWindow) {
                     SPARSE_CARD_WINDOW_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                    if side.settled() {
+                        SPARSE_CARD_WINDOW_SETTLED.fetch_sub(card.size, Ordering::Relaxed);
+                    }
                 }
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
@@ -9679,6 +9753,14 @@ impl Shadow {
         let Some(side) = &self.sparse else {
             return;
         };
+        if self.window
+            && side.kind() == crate::sparse::Kind::CardWindow
+            && let Some(card) = &self.card
+            && side.settle()
+        {
+            // (Taken off in `Drop` with [`SPARSE_CARD_WINDOW_BYTES`].)
+            SPARSE_CARD_WINDOW_SETTLED.fetch_add(card.size, Ordering::Relaxed);
+        }
         let len = self.len as usize;
         let read = |at: usize, to: &mut [u8]| {
             // SAFETY: `[at, at + to.len())` lies in the copy; the caller is the thread that
