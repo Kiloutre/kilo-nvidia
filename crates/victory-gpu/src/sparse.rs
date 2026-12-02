@@ -165,8 +165,9 @@ pub(crate) fn card_windows_ready(device: &ID3D12Device) -> bool {
 }
 
 /// `VICTORY_SPARSE_CARD_CLEAR` (on unless `=0`; read once): the tiles [`CARD_POOL`] gives
-/// are cleared by the card (a copy of zeros on the copy queue, after the mapping and before the
-/// mapping call returns), and tiles given back are given again.
+/// are cleared by the card (a copy of zeros on the copy queue into a scratch reserved buffer they
+/// are mapped into first, before they are mapped into the side, all before the mapping call
+/// returns: [`Side::map`]), and tiles given back are given again.
 ///
 /// Why: D3D12 makes heaps without `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED` zeroed "almost always",
 /// not always: memory the process itself freed may come back as it was, and the pool lets heaps
@@ -378,7 +379,7 @@ impl Pool {
     }
 
     /// `n` tiles, zeros: cleared through the CPU mapping; in the card's memory cleared by the
-    /// card once mapped ([`clear_card_tiles`]), or (`VICTORY_SPARSE_CARD_CLEAR=0`) never given
+    /// card in a scratch buffer before the side maps them ([`Side::map`], [`clear_card_tiles`]), or (`VICTORY_SPARSE_CARD_CLEAR=0`) never given
     /// before.
     fn take(&mut self, device: &ID3D12Device, n: usize) -> windows::core::Result<Vec<(u32, u32)>> {
         while self.free.len() < n {

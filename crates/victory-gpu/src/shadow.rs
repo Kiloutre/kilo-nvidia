@@ -857,10 +857,13 @@ fn adaptive_window_card(memory: Option<[u64; 4]>) -> Option<crate::cardadmit::Ca
     let [budget, ..] = memory?;
     let mut c = adaptive_card(memory)?;
     c.targets_kept = c.targets_kept.saturating_add(card_room_kept());
-    c.copies = window_card_weight();
+    let window_card = WINDOW_CARD_BYTES.load(Ordering::Relaxed);
+    c.copies = window_card_weight_of(window_card);
     let room_line = crate::resource::room_line(budget);
     c.floor_line = window_line(budget, window_card_percent(budget), c.targets_kept, room_line).min(room_line);
-    c.floor_most = window_card_most();
+    // The floor is today's rule, which weighs windows whole: with `VICTORY_SPARSE_CARD_WEIGH_TILES`
+    // the floor's most is lowered by what the tiles' weight leaves out ([`floor_most_whole`]).
+    c.floor_most = floor_most_whole(window_card_most(), window_weight_whole(window_card), c.copies);
     Some(c)
 }
 
@@ -2337,12 +2340,37 @@ fn window_card_weight_of(window_card: u64) -> u64 {
 /// - with `tiles` (`VICTORY_SPARSE_CARD_WEIGH_TILES=1`), `window_card` less the settled windows'
 ///   whole sizes, plus all of the pool's heaps: a settled window weighs its tiles. A window
 ///   not yet sent weighs its whole size, and its tiles too once given (counted twice until its
-///   first send), so a burst of new windows is weighed as before.
+///   first send), so a burst of new windows is weighed as before. And never less than
+///   `window_card` / [`WEIGH_TILES_WHOLE_TIMES`]: the windows' whole sizes stay within that many
+///   times the cap, as nothing bounds the tiles admitted windows are given later (sends of
+///   non-zero bytes, shaders' writes making a window dense) and nothing takes windows back
+///   but idleness.
 ///
 /// Both 0 more than `window_card` with the switch off (no pool, nothing settled).
 pub(crate) fn window_weight(window_card: u64, settled: u64, pool: u64, slack: u64, tiles: bool) -> u64 {
-    if tiles { window_card.saturating_sub(settled).saturating_add(pool) } else { window_card.saturating_add(slack) }
+    if tiles {
+        window_card.saturating_sub(settled).saturating_add(pool).max(window_card / WEIGH_TILES_WHOLE_TIMES)
+    } else {
+        window_card.saturating_add(slack)
+    }
 }
+
+/// [`window_weight`] as with the switch off, of today's pool: the weight today's rule uses.
+fn window_weight_whole(window_card: u64) -> u64 {
+    window_weight(window_card, 0, 0, crate::sparse::card_pool_slack(), false)
+}
+
+/// ADAPTIVE's floor `most` for windows weighed at `weight` (`cardadmit::Card::copies`) when
+/// today's rule weighs them at `whole`: `floor + whole <= most` as `weight + size <= most - (whole
+/// - weight)`. `most` itself when the two weights are the same (the switch off).
+pub(crate) fn floor_most_whole(most: u64, whole: u64, weight: u64) -> u64 {
+    most.saturating_sub(whole.saturating_sub(weight))
+}
+
+/// With `VICTORY_SPARSE_CARD_WEIGH_TILES=1`, the windows' whole sizes stay within this many times
+/// their cap ([`window_weight`]): the smoke run's refused windows held 27 % of their bytes as
+/// non-zero tiles, so twice the cap leaves room for windows half full.
+const WEIGH_TILES_WHOLE_TIMES: u64 = 2;
 
 /// `VICTORY_SPARSE_CARD_WEIGH_TILES=1` (off by default; read once; acts only with
 /// `VICTORY_SPARSE_CARD_WINDOWS=1`): the windows' caps weigh a sparse card window by the tiles
@@ -2540,6 +2568,25 @@ mod window_weight_tests {
         // Never wraps.
         assert_eq!(window_weight(10, 20, 5, 0, true), 5);
         assert_eq!(window_weight(u64::MAX, 0, 5, 5, true), u64::MAX);
+        // Never below half the whole sizes: 8,192 MB of settled windows with 200 MB of tiles
+        // weigh 4,096, so a 2,560 MB cap holds at most 5,120 MB of windows.
+        assert_eq!(window_weight(8192 * MIB, 8192 * MIB, 200 * MIB, 0, true), 4096 * MIB);
+    }
+
+    /// ADAPTIVE's floor keeps today's whole-size rule under the tiles' weight.
+    #[test]
+    fn floor_most_keeps_the_whole_rule() {
+        use super::floor_most_whole;
+        const MIB: u64 = 1 << 20;
+        // Switch off: the same.
+        assert_eq!(floor_most_whole(2560 * MIB, 2000 * MIB, 2000 * MIB), 2560 * MIB);
+        // Whole 2,400, weighed 1,000: a 100 MB window passes the floor only if 2,400 + 100 <= 2,560,
+        // that is 1,000 + 100 <= 1,160.
+        let most = floor_most_whole(2560 * MIB, 2400 * MIB, 1000 * MIB);
+        assert_eq!(most, 1160 * MIB);
+        assert!((1100 * MIB..1200 * MIB).contains(&most));
+        // Whole past the cap: no floor at all.
+        assert_eq!(floor_most_whole(2560 * MIB, 4000 * MIB, 1000 * MIB), 0);
     }
 }
 
@@ -2619,8 +2666,10 @@ fn card_window_buffer(host: &crate::host::Host, size: u64, sparse: bool) -> Opti
 
 /// [`window_card_for`] in the card's own memory. `sparse`: the caller takes the side
 /// [`card_window_buffer`] may make (not [`card_late_windows`], which makes its copy by hand).
-/// Counted in [`WINDOW_CARD_BYTES`] by the whole size, sparse or not (admission stays as it
-/// was; the texture queue weighs DXGI's use, so textures gain from the tiles never given).
+/// Counted in [`WINDOW_CARD_BYTES`] by the whole size, sparse or not. Admission weighs
+/// [`window_card_weight`]: whole sizes as before, or with `VICTORY_SPARSE_CARD_WEIGH_TILES=1` a sent
+/// sparse window by its tiles ([`window_weight`]). The texture queue weighs DXGI's use, so
+/// textures gain from the tiles never given either way.
 fn window_room_for(size: u64, sparse: bool) -> Option<ID3D12Resource> {
     let most = window_card_most();
     if most == 0 || !cards() {
