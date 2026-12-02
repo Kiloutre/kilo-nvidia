@@ -1419,7 +1419,7 @@ fn log_memory() {
         "memory, host lists' deferred buffers: held by lists at their last reset: steps {:.0} MB, \
          refreshed ranges {:.0} MB; pooled (VICTORY_DEFLIST_POOL): steps {} buffers {:.0} MB, ranges {} \
          sets {:.0} MB; since the start, steps / ranges: {} / {} taken from the pool, {} / {} made \
-         (pool empty), {} / {} given back, {} / {} freed (past the ceiling or too large), {} / {} trimmed \
+         (pool empty), {} / {} grown (none larger pooled), {} / {} given back, {} / {} freed (past the ceiling or too large), {} / {} trimmed \
          (untaken for a whole window)",
         mb(kept[0]),
         mb(kept[1]),
@@ -1431,6 +1431,8 @@ fn log_memory() {
         ranges.taken,
         steps.made,
         ranges.made,
+        steps.grown,
+        ranges.grown,
         steps.given,
         ranges.given,
         steps.freed,

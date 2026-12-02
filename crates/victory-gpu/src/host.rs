@@ -5248,8 +5248,8 @@ static RANGE_SPARES: Mutex<deflist::Spares<Ranges>> = Mutex::new(deflist::Spares
 /// ranges over a reset, a recording that needs more taking a big one from a
 /// pool all lists share (`VICTORY_DEFLIST_POOL=1`, or the steps' pool's
 /// ceiling in MiB; off by default). The pool keeps what the recordings in
-/// flight need: buffers untaken for 10 s are freed, for 1 s under memory
-/// pressure ([`deflist_sweep`]). Read once, when a list or the sweep first
+/// flight need, of the sizes they reach: buffers untaken for 10 s are freed,
+/// for 0.5 s under memory pressure ([`deflist_sweep`]). Read once, when a list or the sweep first
 /// needs it.
 ///
 /// Each list kept the capacity of the largest recording it ever served, and
@@ -5271,7 +5271,7 @@ fn deflist_pool() -> Option<&'static deflist::Policies> {
                 steps_pool_ceiling_mib = p.steps.most >> 20,
                 ranges_pool_ceiling_mib = p.ranges.most >> 20,
                 unused_freed_after_s = p.steps.window.as_secs(),
-                under_pressure_s = deflist::PRESSED_WINDOW.as_secs(),
+                under_pressure_ms = deflist::PRESSED_WINDOW.as_millis() as u64,
                 "host lists keep small deferred buffers over a reset, big ones pooled (VICTORY_DEFLIST_POOL)"
             );
         }
@@ -5283,7 +5283,8 @@ fn deflist_pool() -> Option<&'static deflist::Policies> {
 /// Once a second, from [`sweep`] (`VICTORY_DEFLIST_POOL`): the pools'
 /// buffers no recording took for a whole window go even when no heavy
 /// recording gives one back (a menu, a loading screen), and under memory
-/// pressure (`pressed`) those no recording took in the last second.
+/// pressure (`pressed`: unless `VICTORY_IDLE_RECLAIM=0`, as the idle lists'
+/// trim) those no recording took since the last sweep.
 fn deflist_sweep(pressed: bool) {
     let Some(policies) = deflist_pool() else { return };
     let now = Instant::now();

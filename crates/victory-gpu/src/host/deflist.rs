@@ -12,22 +12,25 @@
 //!
 //! With the switch a list keeps at most a small buffer of its own over a reset
 //! ([`Policy::small`]). A recording that outgrows it takes a big buffer from a
-//! pool shared by all lists ([`Spares`], the largest there), moves its steps
-//! in, and sets its own small buffer aside; at the reset the big buffer goes
-//! back to the pool and the small one is the list's again. Big buffers are
-//! held by the recordings that need them and by the pool, not by every list.
-//! The steps' order and contents do not change, and no buffer is made or freed
-//! in a steady frame: a buffer is made only when the pool has none, and the
-//! pool frees only the buffers no recording took for a whole
-//! [`Policy::window`] (its low-water mark: what the busiest moment of the
-//! window left unused), plus anything past its ceiling ([`Policy::most`]) or
-//! too large ([`Policy::largest`]). So the pool follows the number of heavy
-//! recordings actually in flight (unknown before Bench) instead of a fixed
-//! size: a fixed size smaller than that number would free buffers at every
-//! frame's quiet moment and make them again at its busy one. The host's
-//! once-a-second sweep does the same trim when nothing is given back (the
-//! heavy recordings stopped), and under memory pressure with a window of a
-//! second ([`Spares::tick`]).
+//! pool shared by all lists ([`Spares`]), moves its steps in, and sets its own
+//! small buffer aside; at the reset the big buffer goes back to the pool and
+//! the small one is the list's again. A recording takes the smallest pooled
+//! buffer [`STEP`] times its size or more, and when it fills that, a larger
+//! one again (giving the full one back): so the pool holds buffers of the
+//! sizes the recordings in flight reach, not every one of the largest size
+//! (which a pool handing out its largest drifted to). Big buffers are held by
+//! the recordings that need them and by the pool, not by every list. The
+//! steps' order and contents do not change, and no buffer is made or freed in
+//! a steady frame: a buffer is made only when the pool has none, and the pool
+//! frees only the buffers no recording took for a whole [`Policy::window`],
+//! plus the longest pooled past its ceiling ([`Policy::most`]) and anything
+//! too large ([`Policy::largest`]). So the pool follows the recordings
+//! actually in flight (unknown before Bench) instead of a fixed size: a fixed
+//! size smaller than they need would free buffers at every frame's quiet
+//! moment and make them again at its busy one. The host's once-a-second
+//! sweep does the same trim when nothing is given back (the heavy recordings
+//! stopped), and under memory pressure with a window of half a second
+//! ([`Spares::tick`]).
 //!
 //! Pure `std` (tests: `rustc --edition 2024 --test deflist.rs`).
 
@@ -132,27 +135,35 @@ pub(crate) const STEPS_MOST_MIB: usize = 256;
 /// that a burst's buffers go soon after it.
 pub(crate) const IDLE_WINDOW: Duration = Duration::from_secs(10);
 
-/// The window under memory pressure ([`Spares::tick`]): the host's sweep's
-/// period. Even then only buffers no recording took for that long go, so a
-/// steady frame, which takes all of them, still makes none again.
-pub(crate) const PRESSED_WINDOW: Duration = Duration::from_secs(1);
+/// The window under memory pressure ([`Spares::tick`]): under the host's
+/// sweep's period (a second, give or take), so each sweep frees what no
+/// recording took since the one before. Even then only buffers no recording
+/// took for that long go, so a steady frame, which takes all of them, still
+/// makes none again.
+pub(crate) const PRESSED_WINDOW: Duration = Duration::from_millis(500);
 
-/// The policies for the switch's value, or `None` (off): unset, empty, `0`
-/// or not a number. `1` is the default pool ([`STEPS_MOST_MIB`]); a larger
-/// number is the steps' pool in MiB (to 4096), the ranges' being 3/8 of it.
+/// How much larger a pooled buffer a recording that fills its buffer looks
+/// for ([`Spares::take`]): fewer moves than growth's doubling, buffers of
+/// the size their recordings reach within a factor of four.
+pub(crate) const STEP: usize = 4;
+
+/// The policies for the switch's value, or `None` (off): unset or `0`, as
+/// `crate::switch::on`. A number from 2 is the steps' pool's ceiling in MiB
+/// (16 to 4096), the ranges' being 3/8 of it; any other value is the default
+/// ceiling ([`STEPS_MOST_MIB`]).
 pub(crate) fn policies(value: Option<&str>) -> Option<Policies> {
-    let n: usize = value?.trim().parse().ok()?;
-    let mib = match n {
-        0 => return None,
-        1 => STEPS_MOST_MIB,
-        n => n.min(4096),
+    let value = value?.trim();
+    let mib = match value.parse::<usize>() {
+        Ok(0) => return None,
+        Ok(n) if n >= 2 => n.clamp(16, 4096),
+        _ => STEPS_MOST_MIB,
     };
     Some(Policies {
         // 512 steps (28 KiB) of a list's own: most lists of a frame record
         // fewer.
         steps: Policy { small: 32 << 10, most: mib * MIB, largest: 16 * MIB, window: IDLE_WINDOW },
         // 512 buckets (12.5 KiB): 448 ranges.
-        ranges: Policy { small: 16 << 10, most: mib * 3 / 8 * MIB, largest: 8 * MIB, window: IDLE_WINDOW },
+        ranges: Policy { small: 16 << 10, most: mib * 3 / 8 * MIB, largest: (mib * 3 / 8).min(8) * MIB, window: IDLE_WINDOW },
     })
 }
 
@@ -163,33 +174,29 @@ pub(crate) struct Counts {
     pub(crate) pooled: usize,
     pub(crate) pooled_bytes: usize,
     /// Since the start: buffers taken from the pool; made because it had
-    /// none; given back; freed (pool past its ceiling, or too large);
-    /// trimmed (untaken for a whole window).
+    /// none; pooled buffers grown as they were because it had none larger
+    /// (an allocation too); given back; freed (pool past its ceiling, or too
+    /// large); trimmed (untaken for a whole window).
     pub(crate) taken: u64,
     pub(crate) made: u64,
+    pub(crate) grown: u64,
     pub(crate) given: u64,
     pub(crate) freed: u64,
     pub(crate) trimmed: u64,
 }
 
 /// Big buffers no list holds, empty, ready for the next recording that
-/// outgrows its own.
+/// outgrows its own, each with the time it came back.
 pub(crate) struct Spares<B> {
-    kept: Vec<B>,
+    kept: Vec<(B, Instant)>,
     counts: Counts,
-    /// The fewest buffers pooled since the window began (`since`): that many
-    /// were not taken in it.
-    low: usize,
-    since: Option<Instant>,
 }
 
 impl<B: Buffer> Spares<B> {
     pub(crate) const fn new() -> Self {
         Spares {
             kept: Vec::new(),
-            counts: Counts { pooled: 0, pooled_bytes: 0, taken: 0, made: 0, given: 0, freed: 0, trimmed: 0 },
-            low: 0,
-            since: None,
+            counts: Counts { pooled: 0, pooled_bytes: 0, taken: 0, made: 0, grown: 0, given: 0, freed: 0, trimmed: 0 },
         }
     }
 
@@ -198,33 +205,40 @@ impl<B: Buffer> Spares<B> {
         self.counts
     }
 
-    /// The largest buffer pooled (the fewest growths after it).
-    pub(crate) fn take(&mut self) -> Option<B> {
-        let at = (0..self.kept.len()).max_by_key(|&i| self.kept[i].bytes())?;
-        let buffer = self.kept.swap_remove(at);
+    /// The smallest pooled buffer of at least `want` bytes, of those the
+    /// latest back (so the same buffers go round and the others age out);
+    /// with none that large and `any`, the largest there. A recording takes
+    /// a buffer of about its own size, not the largest: buffers of every
+    /// size the recordings in flight reach, not all of the largest.
+    pub(crate) fn take(&mut self, want: usize, any: bool) -> Option<B> {
+        let fits = (0..self.kept.len())
+            .filter(|&i| self.kept[i].0.bytes() >= want)
+            .min_by_key(|&i| (self.kept[i].0.bytes(), std::cmp::Reverse(self.kept[i].1)));
+        let at = match fits {
+            Some(at) => at,
+            None if any => (0..self.kept.len()).max_by_key(|&i| self.kept[i].0.bytes())?,
+            None => return None,
+        };
+        let (buffer, _) = self.kept.swap_remove(at);
         self.counts.pooled -= 1;
         self.counts.pooled_bytes -= buffer.bytes();
         self.counts.taken += 1;
-        self.low = self.low.min(self.kept.len());
         Some(buffer)
     }
 
-    /// Removes the smallest pooled buffer, into `freed`.
-    fn free_smallest(&mut self, freed: &mut Vec<B>) -> bool {
-        let Some(at) = (0..self.kept.len()).min_by_key(|&i| self.kept[i].bytes()) else { return false };
-        let gone = self.kept.swap_remove(at);
+    /// Removes the pooled buffer at `at`, into `freed`.
+    fn remove(&mut self, at: usize, freed: &mut Vec<B>) {
+        let (gone, _) = self.kept.swap_remove(at);
         self.counts.pooled -= 1;
         self.counts.pooled_bytes -= gone.bytes();
         freed.push(gone);
-        true
     }
 
     /// Pools `buffer`, emptied, at time `now`, and gives back what is to be
-    /// freed: it if it is larger than [`Policy::largest`]; once a
-    /// [`Policy::window`] has passed, as many of the smallest buffers as
-    /// stayed pooled through all of it; and the smallest while the pool holds
-    /// more than [`Policy::most`]. (Freed by the caller, outside the pool's
-    /// lock.)
+    /// freed: it if it is larger than [`Policy::largest`]; every buffer
+    /// pooled for a whole [`Policy::window`]; and the longest pooled while
+    /// the pool holds more than [`Policy::most`]. (Freed by the caller,
+    /// outside the pool's lock.)
     #[must_use]
     pub(crate) fn give(&mut self, mut buffer: B, policy: &Policy, now: Instant) -> Vec<B> {
         buffer.empty();
@@ -235,40 +249,30 @@ impl<B: Buffer> Spares<B> {
             self.counts.freed += 1;
             freed.push(buffer);
         } else {
-            self.kept.push(buffer);
+            self.kept.push((buffer, now));
             self.counts.pooled += 1;
             self.counts.pooled_bytes += bytes;
         }
-        if self.since.is_none() {
-            self.since = Some(now);
-            self.low = self.kept.len();
-        }
-        self.trim_due(policy.window, now, &mut freed);
-        while self.counts.pooled_bytes > policy.most && self.free_smallest(&mut freed) {
+        self.trim(policy.window, now, &mut freed);
+        while self.counts.pooled_bytes > policy.most {
+            let Some(at) = (0..self.kept.len()).min_by_key(|&i| self.kept[i].1) else { break };
+            self.remove(at, &mut freed);
             self.counts.freed += 1;
         }
-        self.low = self.low.min(self.kept.len());
         freed
     }
 
-    /// Once `window` has passed since the window began: frees as many of the
-    /// smallest buffers as stayed pooled through all of it, into `freed`, and
-    /// begins the next window.
-    fn trim_due(&mut self, window: Duration, now: Instant, freed: &mut Vec<B>) {
-        let Some(since) = self.since else { return };
-        if now.saturating_duration_since(since) < window {
-            return;
-        }
-        // The smallest go: `take` hands out the largest, so the smallest are
-        // the ones the window did not need.
-        for _ in 0..self.low {
-            if !self.free_smallest(freed) {
-                break;
+    /// Frees, into `freed`, every buffer no recording took for `window`.
+    fn trim(&mut self, window: Duration, now: Instant, freed: &mut Vec<B>) {
+        let mut at = 0;
+        while at < self.kept.len() {
+            if now.saturating_duration_since(self.kept[at].1) >= window {
+                self.remove(at, freed);
+                self.counts.trimmed += 1;
+            } else {
+                at += 1;
             }
-            self.counts.trimmed += 1;
         }
-        self.since = Some(now);
-        self.low = self.kept.len();
     }
 
     /// From a periodic task (the host's sweep, once a second): the trim
@@ -281,7 +285,7 @@ impl<B: Buffer> Spares<B> {
     pub(crate) fn tick(&mut self, policy: &Policy, now: Instant, pressed: bool) -> Vec<B> {
         let mut freed = Vec::new();
         let window = if pressed { policy.window.min(PRESSED_WINDOW) } else { policy.window };
-        self.trim_due(window, now, &mut freed);
+        self.trim(window, now, &mut freed);
         freed
     }
 }
@@ -296,30 +300,64 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub(crate) struct Kept<B> {
     pub(crate) now: B,
     own: Option<B>,
+    /// The bytes of the pooled buffer in use when the pool last had none
+    /// larger, so that it is asked once a size. (std's `HashSet::insert`
+    /// reserves room before it looks the key up, so a set full of the keys
+    /// added grows at the first anyway; this keeps it so for any buffer.)
+    tried: usize,
 }
 
 impl<B: Buffer> Kept<B> {
-    /// Before an element is added (with the switch): a recording about to
-    /// grow its own buffer past [`Policy::small`] moves to a pooled one, or
-    /// to a new one twice as large if the pool has none.
+    /// Before an element is added (with the switch), when the buffer in use
+    /// is full: a recording about to grow its own buffer past
+    /// [`Policy::small`] moves to the smallest pooled one at least twice as
+    /// large (else the largest there), or to a new one twice as large if the
+    /// pool has none; one that fills a pooled buffer moves to a pooled one at
+    /// least [`STEP`] times as large if there is one, the full one going back
+    /// to the pool, else that grows as it is.
     #[inline]
     pub(crate) fn before_add(&mut self, spares: &Mutex<Spares<B>>, policy: &Policy) {
-        if self.own.is_none() && self.now.full() {
+        if self.now.full() {
             self.outgrow(spares, policy);
         }
     }
 
     #[cold]
     fn outgrow(&mut self, spares: &Mutex<Spares<B>>, policy: &Policy) {
+        let bytes = self.now.bytes();
+        if self.own.is_some() {
+            // A pooled buffer: a larger one from the pool, else it grows as
+            // it is (counted as grown), and goes back to the pool at the
+            // reset.
+            if self.tried == bytes {
+                return;
+            }
+            self.tried = bytes;
+            let taken = {
+                let mut spares = lock(spares);
+                let taken = spares.take(bytes.saturating_mul(STEP), false);
+                if taken.is_none() {
+                    spares.counts.grown += 1;
+                }
+                taken
+            };
+            let Some(mut big) = taken else { return };
+            big.absorb(&mut self.now);
+            let full = std::mem::replace(&mut self.now, big);
+            let freed = lock(spares).give(full, policy, Instant::now());
+            drop(freed);
+            return;
+        }
         // Room to grow within `small`; or already past it, grown by a splice
         // or an extend: set aside, it would be the list's own over the
         // reset. It grows as it is, and goes to the pool at the reset.
-        if self.now.bytes() * 2 <= policy.small || self.now.bytes() > policy.small {
+        if bytes * 2 <= policy.small || bytes > policy.small {
             return;
         }
         let taken = {
             let mut spares = lock(spares);
-            let taken = spares.take();
+            // At least what growth would make: the buffers made here.
+            let taken = spares.take(bytes * 2, true);
             if taken.is_none() {
                 spares.counts.made += 1;
             }
@@ -340,6 +378,7 @@ impl<B: Buffer> Kept<B> {
     /// [`Kept::reset`] with a clock, read only when a buffer goes to the pool.
     pub(crate) fn reset_at(&mut self, spares: &Mutex<Spares<B>>, policy: &Policy, now: impl FnOnce() -> Instant) {
         self.now.empty();
+        self.tried = 0;
         let given = match self.own.take() {
             Some(own) => Some(std::mem::replace(&mut self.now, own)),
             None if self.now.bytes() > policy.small => Some(std::mem::take(&mut self.now)),
@@ -393,16 +432,25 @@ mod tests {
 
     #[test]
     fn the_switch_reads_off_on_and_a_size() {
-        for off in [None, Some(""), Some("0"), Some("no"), Some("-3")] {
+        // As `crate::switch::on`: off unset or `0`, on otherwise.
+        for off in [None, Some("0"), Some(" 0 "), Some("00")] {
             assert_eq!(policies(off), None, "{off:?}");
         }
         let on = policies(Some("1")).unwrap();
+        for default in ["", "yes", "true", "-3"] {
+            assert_eq!(policies(Some(default)), Some(on), "{default:?}");
+        }
         assert_eq!(on.steps.most, STEPS_MOST_MIB * MIB);
         assert_eq!((on.steps.window, on.ranges.window), (IDLE_WINDOW, IDLE_WINDOW));
         assert_eq!(on.ranges.most, STEPS_MOST_MIB * 3 / 8 * MIB);
         assert!(on.steps.small < on.steps.largest && on.steps.largest <= on.steps.most);
         assert_eq!(policies(Some(" 200 ")).unwrap().steps.most, 200 * MIB);
         assert_eq!(policies(Some("99999")).unwrap().steps.most, 4096 * MIB);
+        // Small ceilings are raised to 16 MiB: none under `largest`, and
+        // the ranges' not 0.
+        let low = policies(Some("2")).unwrap();
+        assert_eq!((low.steps.most, low.ranges.most), (16 * MIB, 6 * MIB));
+        assert!(low.steps.largest <= low.steps.most && low.ranges.largest <= low.ranges.most);
     }
 
     #[test]
@@ -465,24 +513,50 @@ mod tests {
     }
 
     #[test]
-    fn the_pool_frees_its_smallest_past_its_most_and_any_too_large() {
+    fn the_pool_frees_its_longest_pooled_past_its_most_and_any_too_large() {
         let policy = Policy { small: 1 << 10, most: 600 * 56, largest: 300 * 56, window: Duration::MAX };
         let mut spares = Spares::<Steps>::new();
-        let now = Instant::now();
-        for cap in [100, 200, 300] {
-            assert!(spares.give(Vec::with_capacity(cap), &policy, now).is_empty());
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_millis(s);
+        for (s, cap) in [(1, 200), (2, 100), (3, 300)] {
+            assert!(spares.give(Vec::with_capacity(cap), &policy, at(s)).is_empty());
         }
-        // 600 steps pooled, the most; 250 more: the smallest go, 100 then 200.
-        let freed = spares.give(Vec::with_capacity(250), &policy, now);
-        assert_eq!(freed.iter().map(Vec::capacity).collect::<Vec<_>>(), [100, 200]);
+        // 600 steps pooled, the most; 250 more: the longest pooled go first,
+        // 200 (then the pool is at 650, still past it) and 100.
+        let freed = spares.give(Vec::with_capacity(250), &policy, at(4));
+        assert_eq!(freed.iter().map(Vec::capacity).collect::<Vec<_>>(), [200, 100]);
         assert_eq!(spares.counts().pooled_bytes, 550 * 56);
-        let freed = spares.give(Vec::with_capacity(301), &policy, now);
+        let freed = spares.give(Vec::with_capacity(301), &policy, at(5));
         assert_eq!(freed.len(), 1, "larger than `largest`");
-        assert_eq!(spares.take().map(|b| b.capacity()), Some(300), "the largest first");
-        assert_eq!(spares.take().map(|b| b.capacity()), Some(250));
-        assert!(spares.take().is_none());
         let c = spares.counts();
-        assert_eq!((c.pooled, c.pooled_bytes, c.freed, c.taken, c.given), (0, 0, 3, 2, 5));
+        assert_eq!((c.pooled, c.pooled_bytes, c.freed, c.given), (2, 550 * 56, 3, 5));
+    }
+
+    #[test]
+    fn a_recording_takes_the_smallest_buffer_large_enough_the_latest_back() {
+        let policy = Policy { small: 1 << 10, most: 1 << 30, largest: 1 << 30, window: Duration::MAX };
+        let mut spares = Spares::<Steps>::new();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_millis(s);
+        for (s, cap) in [(1, 1000), (2, 4000), (3, 1000), (4, 16000)] {
+            let mut v = Vec::with_capacity(cap);
+            v.push([s; 7]); // marks it (emptied when pooled)
+            assert!(spares.give(v, &policy, at(s)).is_empty());
+        }
+        let cap = |b: Option<Steps>| b.map(|b| b.capacity());
+        // At least 3000 steps' bytes: the 4000, not the largest.
+        assert_eq!(cap(spares.take(3000 * 56, true)), Some(4000));
+        // Two of 1000: the one back last (at 3 ms) first.
+        let first = spares.take(500 * 56, true).unwrap();
+        assert_eq!(first.capacity(), 1000);
+        spares.kept.iter().for_each(|(b, t)| assert!(b.capacity() != 1000 || *t == at(1)));
+        // None that large: the largest with `any`, nothing without.
+        assert_eq!(cap(spares.take(99_000 * 56, false)), None);
+        assert_eq!(cap(spares.take(99_000 * 56, true)), Some(16000));
+        assert_eq!(cap(spares.take(0, true)), Some(1000));
+        assert!(spares.take(0, true).is_none());
+        let c = spares.counts();
+        assert_eq!((c.pooled, c.pooled_bytes, c.taken, c.given), (0, 0, 4, 4));
     }
 
     #[test]
@@ -492,7 +566,7 @@ mod tests {
         let mut full = Vec::with_capacity(64);
         full.extend((0..64).map(|i| [i; 7]));
         assert!(spares.give(full, &policy, Instant::now()).is_empty());
-        let back = spares.take().unwrap();
+        let back = spares.take(0, true).unwrap();
         assert!(back.is_empty() && back.capacity() == 64);
     }
 
@@ -713,5 +787,98 @@ mod tests {
         // Without pressure the same 7 frames keep them (the window is 10 s).
         let c = ticked(&policy, 50, 5_000, 7, heavy, |_| Some(false));
         assert_eq!((c.made, c.trimmed, c.pooled), (50, 0, 50), "{c:?}");
+    }
+
+    /// `frames` frames, 16 ms apart: `sizes(frame, seed)` gives each
+    /// recording's steps, all recorded, then all lists reset (in a shuffled
+    /// order). The pool's counts after the warm-up (`warm` frames) and at the
+    /// end, and the most bytes it held after a frame's resets.
+    fn mixed(frames: usize, warm: usize, sizes: impl Fn(usize, &mut u64) -> Vec<usize>) -> (Counts, Counts, usize) {
+        let spares = Mutex::new(Spares::new());
+        let policy = steps_policy();
+        let t0 = Instant::now();
+        let mut lists: Vec<Kept<Steps>> = Vec::new();
+        let (mut seed, mut warmed, mut most) = (7u64, Counts::default(), 0);
+        for frame in 0..frames {
+            let now = t0 + Duration::from_millis(16 * frame as u64);
+            let sizes = sizes(frame, &mut seed);
+            lists.resize_with(lists.len().max(sizes.len()), Kept::default);
+            for (list, &n) in lists.iter_mut().zip(&sizes) {
+                record(list, &spares, &policy, n);
+                assert_eq!(list.now.len(), n);
+            }
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let by = (seed >> 40) as usize % lists.len().max(1);
+            lists.rotate_left(by);
+            for list in &mut lists {
+                list.reset_at(&spares, &policy, || now);
+            }
+            let c = spares.lock().unwrap().counts();
+            most = most.max(c.pooled_bytes);
+            if frame + 1 == warm {
+                warmed = c;
+            }
+        }
+        (warmed, spares.lock().unwrap().counts(), most)
+    }
+
+    #[test]
+    fn many_medium_recordings_take_medium_buffers_and_make_no_churn() {
+        // The review's case: 150 recordings of 700 steps and 10 of 30,000 a
+        // frame. A pool handing out its largest held 146 buffers of ~1.8 MB
+        // at its 256 MiB ceiling and made and freed ~5 a frame.
+        let (warmed, end, most) = mixed(300, 10, |_, _| {
+            let mut v = vec![700; 150];
+            v.extend([30_000; 10]);
+            v
+        });
+        println!("150 x 700 + 10 x 30k steps a frame, 300 frames: most pooled {} MiB; {end:?}", most / MIB);
+        assert_eq!((end.made, end.grown, end.freed, end.trimmed), (warmed.made, warmed.grown, 0, 0), "{warmed:?} {end:?}");
+        assert!(most < 64 * MIB, "pooled {most}");
+        // Random sizes and a random number of heavy ones a frame.
+        let (warmed, end, most) = mixed(600, 100, |_, seed| {
+            (0..200)
+                .map(|_| {
+                    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    match (*seed >> 33) % 100 {
+                        0..5 => 15_000 + (*seed >> 20) as usize % 15_000,
+                        5..40 => 513 + (*seed >> 20) as usize % 4_000,
+                        _ => (*seed >> 20) as usize % 512,
+                    }
+                })
+                .collect()
+        });
+        println!("200 random recordings a frame, 600 frames: most pooled {} MiB; after 100 {warmed:?}; end {end:?}", most / MIB);
+        assert_eq!(end.freed, 0, "{end:?}");
+        // New extremes of the random sizes still make or grow a few.
+        let after = end.made + end.grown - warmed.made - warmed.grown;
+        assert!(after <= (warmed.made + warmed.grown) / 10, "made after the warm-up: {warmed:?} {end:?}");
+        assert!(most < 128 * MIB, "pooled {most}");
+    }
+
+    #[test]
+    fn a_full_pooled_set_with_none_larger_pooled_grows_as_it_is() {
+        let spares = Mutex::new(Spares::new());
+        let policy = policies(Some("1")).unwrap().ranges;
+        let mut kept = Kept::<Ranges>::default();
+        let mut key = 0;
+        // Past `small`: a pooled set, filled to its capacity.
+        while !(kept.own.is_some() && kept.now.full()) {
+            kept.before_add(&spares, &policy);
+            kept.now.insert((key, 0, 0));
+            key += 1;
+        }
+        let before = spares.lock().unwrap().counts();
+        // Keys already in it: the pool is asked once, and the set grows as
+        // it is (std's `insert` makes room first) with every key kept.
+        for _ in 0..1000 {
+            kept.before_add(&spares, &policy);
+            kept.now.insert((0, 0, 0));
+        }
+        let c = spares.lock().unwrap().counts();
+        assert_eq!((c.grown, c.made, c.taken), (before.grown + 1, before.made, 0), "{before:?} {c:?}");
+        assert!(!kept.now.full());
+        assert_eq!(kept.now.len(), key);
+        assert!((0..key).all(|k| kept.now.contains(&(k, 0, 0))));
     }
 }
