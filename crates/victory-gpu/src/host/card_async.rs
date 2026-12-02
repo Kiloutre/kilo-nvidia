@@ -1,6 +1,6 @@
 //! Copies in the card's memory brought up to date beside the submitting thread
-//! (`VICTORY_CARD_COPY_ASYNC=1`, `2`, `3` or `4`, [`level`]; live, read once per submission; off by
-//! default).
+//! (`VICTORY_CARD_COPY_ASYNC=1`, `2`, `3` or `4`, [`level`]; live, read once per submission; 2 by
+//! default, `=0` rolls back to the submitting thread's own sends and compares).
 //!
 //! What the submitting thread did for them, about 9.5 ms of a 55 ms submission in game (all on
 //! a core, `analysis/submit-frame-attribution-newbase-20261201.md`, "Card-memory copies,
@@ -56,8 +56,10 @@ use super::*;
 use crate::shadow::{DirtyRanges, Shadow};
 use std::sync::Arc;
 
-/// `VICTORY_CARD_COPY_ASYNC`: 0 (off, the default), 1 (the sends beside the submitting thread),
-/// 2 (and the compare of a submission sent ahead, [`Compare`]), 3 (as 2, but the bytes taken on
+/// `VICTORY_CARD_COPY_ASYNC`: 0 (off, the rollback), 1 (the sends beside the submitting thread),
+/// 2 (the default, unset or any other value: and the compare of a submission sent ahead,
+/// [`Compare`]; Bench shift 13 C1, live ABBA 2/0 4/4 rounds: about −1.5 ms a frame, card copies
+/// 6.2 against 11.3 ms, pictures identical), 3 (as 2, but the bytes taken on
 /// the submitting thread, in the hand-over: only the recording goes beside), 4 (as 2, the take's
 /// long runs copied with non-temporal hints, `send::TAKE_NTA`, to leave the caches to the
 /// runtime calls beside it). Read once per submission by [`Host::card_before`].
@@ -69,11 +71,11 @@ pub(super) fn level() -> u8 {
     static LEVEL: OnceLock<u8> = OnceLock::new();
     crate::live_once!("VICTORY_CARD_COPY_ASYNC", LEVEL, |live| {
         match crate::live::var_os(&live, "VICTORY_CARD_COPY_ASYNC") {
+            Some(v) if v == "0" => 0,
             Some(v) if v == "1" => 1,
-            Some(v) if v == "2" => 2,
             Some(v) if v == "3" => 3,
             Some(v) if v == "4" => 4,
-            _ => 0,
+            _ => 2,
         }
     })
 }
