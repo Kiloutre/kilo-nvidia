@@ -197,7 +197,128 @@ struct Last {
     plane_same: bool,
     plane_changes: u32,
     plane_trust_until: u64,
+    /// Guarded turns in a row ([`texture_backoff`]) that read the texture
+    /// with no write the guard saw and found it as it was.
+    quiet: u32,
+    /// A turn of that kind read the texture since the last check: the hash it
+    /// was compared with ([`Last::blind_outcome`] says what it found).
+    blind_read: Option<Option<Digest>>,
 }
+
+impl Last {
+    /// A check of a guarded texture ([`Staging::refresh_timed`]) after the
+    /// guard was asked: `changed`, whether it saw a write since
+    /// [`Last::asked`]; `now`, what that asking returned; `phase`,
+    /// [`turn_phase`] of the texture. `None`: nothing to read now. `Some(blind)`:
+    /// read it, `blind` when the guard saw no write (a turn, or hot). It is
+    /// read every eighth frame by its phase, and at every check while hot
+    /// ([`hot_textures`], `hot_on`), or with a write the guard saw, or exact.
+    /// With `backoff_on` ([`texture_backoff`], asked only on a blind turn),
+    /// a quiet texture is read on one of [`BACKOFF_EVERY`] of its turns.
+    #[allow(clippy::too_many_arguments)]
+    fn guarded_check(&mut self, exact: bool, changed: bool, now: u64, frame: u64, phase: u64, hot_on: bool, backoff_on: impl FnOnce() -> bool) -> Option<bool> {
+        const HASH_EVERY: u64 = 8;
+        self.blind_outcome();
+        let unwritten = self.asked != 0 && !changed;
+        self.asked = now;
+        let turn_frame = frame.wrapping_add(phase);
+        let turn = turn_frame.is_multiple_of(HASH_EVERY);
+        // A texture starts hot: one written that way from its first
+        // frames on changes before the hash has ever caught it.
+        if self.hot_until == 0 {
+            self.hot_until = frame + HOT_FRAMES;
+        }
+        let hot = hot_on && frame < self.hot_until;
+        if !exact && unwritten && !turn && !hot {
+            return None;
+        }
+        if !exact && unwritten && !hot {
+            // Its turn, and the guard saw nothing ([`texture_backoff`]).
+            if self.quiet_turn_left(backoff_on(), turn_frame / HASH_EVERY, BACKOFF_AFTER, BACKOFF_EVERY) {
+                return None;
+            }
+        } else {
+            self.not_quiet();
+        }
+        Some(unwritten)
+    }
+
+    /// After a read found the texture changed: a change the guard did not
+    /// see (`blind`) makes it hot ([`hot_textures`], `hot_on`) for
+    /// [`HOT_FRAMES`] from `frame`. Whether it did.
+    fn found_blind(&mut self, blind: bool, frame: u64, hot_on: bool) -> bool {
+        if blind && hot_on {
+            self.hot_until = frame + HOT_FRAMES;
+            return true;
+        }
+        false
+    }
+
+    /// At a guarded check, before anything else of it: what the blind turn
+    /// before (if any) found. A hash that stayed makes one more quiet turn in
+    /// a row; a change, or a read that did not happen (`asked` left 0 by a
+    /// read that failed), starts the count over.
+    fn blind_outcome(&mut self) {
+        if let Some(before) = self.blind_read.take() {
+            if self.asked != 0 && before.is_some() && self.hash == before {
+                self.quiet = self.quiet.saturating_add(1);
+            } else {
+                self.quiet = 0;
+            }
+        }
+    }
+
+    /// A guarded check of a texture the guard saw no write to, on its turn
+    /// (`turn_number`: the how-many-th turn of its, by the frame and its
+    /// phase): whether it is left out ([`texture_backoff`] on, `after` quiet
+    /// turns in a row, and not one turn in `every`). If not, it is noted as
+    /// read blind, for [`Last::blind_outcome`] at the next check.
+    fn quiet_turn_left(&mut self, on: bool, turn_number: u64, after: u32, every: u64) -> bool {
+        if on && self.quiet >= after && !turn_number.is_multiple_of(every) {
+            BACKOFF[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return true;
+        }
+        self.blind_read = Some(self.hash);
+        false
+    }
+
+    /// The count of quiet turns starts over: the guard saw a write, the
+    /// texture is hot, the refresh is exact, or it is partly mapped.
+    fn not_quiet(&mut self) {
+        self.quiet = 0;
+        self.blind_read = None;
+    }
+}
+
+/// Whether a guarded texture that the guard saw no write to, and whose last
+/// [`BACKOFF_AFTER`] turns read it whole and found it as it was, is read on
+/// only one of every [`BACKOFF_EVERY`] of its turns (`VICTORY_TEXTURE_BACKOFF=1`;
+/// off unless asked for, and live).
+///
+/// Why: on its turn (every eighth frame, [`turn_phase`]) a guarded texture is
+/// read whole and hashed although the guard saw no write, to catch writes
+/// through another view of its pages. On the dev box that came to 32 to 41 MB
+/// of texture memory read a frame (the frame line's "textures"), of which the
+/// detiling took 1.8 MB: nearly all of it was found as it was. A layer that
+/// backs off so read 1 to 8 MB (runs 20261202-070912 and 20261202-075852).
+///
+/// What it costs: a write the guard cannot see to a texture that was quiet
+/// shows up to `BACKOFF_EVERY` turns (128 frames) late, not 8 frames. Every
+/// write the guard sees is read at the next check, as before; a texture the
+/// hash found changed is hot ([`hot_textures`]) and read at every check.
+pub(crate) fn texture_backoff() -> bool {
+    crate::asked_for!("VICTORY_TEXTURE_BACKOFF")
+}
+
+/// Quiet turns in a row before a texture backs off ([`texture_backoff`]).
+const BACKOFF_AFTER: u32 = 4;
+/// A quiet texture is read on one of this many of its turns ([`texture_backoff`]).
+const BACKOFF_EVERY: u64 = 16;
+
+/// Since the last frame-rate line, of guarded textures on their turn with no
+/// write the guard saw: the turns left out by [`texture_backoff`], the
+/// turns read, and the bytes those read.
+pub(crate) static BACKOFF: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 impl Last {
     /// Tracks whether a linear plane's memory changed since the last check.
@@ -2493,29 +2614,20 @@ impl Staging {
             && crate::live_once!("VICTORY_TEXTURE_GUARD", GUARD, |live| crate::live::var_os(&live, "VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, changed)) = waited(1, || crate::watch::writes_since(start, start + size, true, last.asked))
         {
-            const HASH_EVERY: u64 = 8;
-            let unwritten = last.asked != 0 && !changed;
-            last.asked = now;
             let frame = crate::frame::current();
-            let turn = frame
-                .wrapping_add(turn_phase(start))
-                .is_multiple_of(HASH_EVERY);
-            // A texture starts hot: one written that way from its first
-            // frames on changes before the hash has ever caught it.
-            if last.hot_until == 0 {
-                last.hot_until = frame + HOT_FRAMES;
-            }
-            let hot = hot_textures() && frame < last.hot_until;
-            if !exact && unwritten && !turn && !hot {
+            let Some(unwritten) = last.guarded_check(exact, changed, now, frame, turn_phase(start), hot_textures(), texture_backoff) else {
                 return 0;
+            };
+            if unwritten {
+                BACKOFF[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                BACKOFF[2].fetch_add(size as u64, std::sync::atomic::Ordering::Relaxed);
             }
             blind = unwritten;
             seen = !unwritten && partial_written();
         }
         // A change the guard did not see: hashed at every check for a while.
         let found_blind = |last: &mut Last| {
-            if blind && hot_textures() {
-                last.hot_until = crate::frame::current() + HOT_FRAMES;
+            if last.found_blind(blind, crate::frame::current(), hot_textures()) {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHot, 1);
             }
@@ -2575,6 +2687,8 @@ impl Staging {
             waited(2, || crate::watch::title_memory_reading_of(self.memory as usize, size))
         };
         if !committed(self.memory, size) {
+            // (A partly mapped texture is not quiet: [`texture_backoff`].)
+            last.not_quiet();
             // Partly mapped: a streamed texture with only some mips' pages
             // there, the usual state while it streams in. Read through the
             // copy, which stands unmapped pages (zeros), and upload what
@@ -4434,5 +4548,237 @@ mod spare_linear_tests {
         let all = SPARE_LINEAR.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(all.1, 0, "bytes stayed after the trim");
         assert!(all.0.values().all(Vec::is_empty), "buffers stayed after the trim");
+    }
+}
+
+/// `VICTORY_TEXTURE_BACKOFF`: [`Last::guarded_check`] and [`Last::found_blind`]
+/// driven as [`Staging::refresh_timed`] drives them for a guarded texture in
+/// committed memory, over a model of title memory, the guard and the staging
+/// buffer.
+#[cfg(test)]
+mod backoff_tests {
+    use super::{BACKOFF_EVERY, Last, digest};
+
+    /// The frames between two turns of a texture (`HASH_EVERY` in
+    /// [`Last::guarded_check`]).
+    const TURN: u64 = 8;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn one_in(&mut self, n: u64) -> bool {
+            self.next().is_multiple_of(n)
+        }
+    }
+
+    /// The rule before the switch, as `refresh_timed` had it: read on a
+    /// write the guard saw, on the texture's turn, while hot, or exact.
+    #[derive(Default)]
+    struct Before {
+        asked: u64,
+        hot_until: u64,
+        hash: Option<super::Digest>,
+    }
+
+    enum Rule {
+        Now { last: Last, on: fn(u64) -> bool },
+        Before(Before),
+    }
+
+    /// One texture: its title memory, its staging buffer, what the guard saw
+    /// since it was asked, and the rule that refreshes it.
+    struct Tex {
+        memory: Vec<u8>,
+        staging: Vec<u8>,
+        seen: bool,
+        phase: u64,
+        rule: Rule,
+        /// The first frame its staging differed from title memory.
+        stale_since: Option<u64>,
+    }
+
+    impl Tex {
+        /// A check in `frame`; returns the bytes read.
+        fn check(&mut self, frame: u64, exact: bool) -> u64 {
+            let changed = std::mem::take(&mut self.seen);
+            let now = frame + 1;
+            let read = match &mut self.rule {
+                Rule::Now { last, on } => {
+                    let on = *on;
+                    last.guarded_check(exact, changed, now, frame, self.phase, true, || on(frame))
+                }
+                Rule::Before(b) => {
+                    let unwritten = b.asked != 0 && !changed;
+                    b.asked = now;
+                    let turn = frame.wrapping_add(self.phase).is_multiple_of(TURN);
+                    if b.hot_until == 0 {
+                        b.hot_until = frame + super::HOT_FRAMES;
+                    }
+                    let hot = frame < b.hot_until;
+                    (exact || !unwritten || turn || hot).then_some(unwritten)
+                }
+            };
+            let Some(blind) = read else { return 0 };
+            let hash = Some(digest(&self.memory));
+            let held = match &mut self.rule {
+                Rule::Now { last, .. } => &mut last.hash,
+                Rule::Before(b) => &mut b.hash,
+            };
+            if *held != hash {
+                *held = hash;
+                self.staging.copy_from_slice(&self.memory);
+                match &mut self.rule {
+                    Rule::Now { last, .. } => {
+                        last.found_blind(blind, frame, true);
+                    }
+                    Rule::Before(b) => {
+                        if blind {
+                            b.hot_until = frame + super::HOT_FRAMES;
+                        }
+                    }
+                }
+            }
+            self.memory.len() as u64
+        }
+    }
+
+    /// What a run gives: the bytes read, and the digest of every texture's
+    /// staging buffer after each frame (to compare runs; within a run the
+    /// bytes themselves are compared with title memory).
+    struct Ran {
+        read: u64,
+        /// Of `read`: by textures seldom written (not videos, not the one in
+        /// five written often), after the videos' hot frames.
+        read_still: u64,
+        stagings: Vec<Vec<super::Digest>>,
+    }
+
+    const TEXTURES: usize = 48;
+    const FRAMES: u64 = 3000;
+    /// Textures 0..VIDEOS are written unseen every `VIDEO_EVERY` frames in
+    /// `VIDEO_FROM..VIDEO_TO` (a video through another view of its pages).
+    const VIDEOS: usize = 3;
+    const VIDEO_FROM: u64 = 900;
+    const VIDEO_TO: u64 = 1400;
+    const VIDEO_EVERY: u64 = 6;
+
+    /// Runs the model with `rule` for every texture and asserts what holds
+    /// under any rule: a write the guard saw is in the staging buffer after
+    /// the frame's checks, byte for byte; a write it did not see is there
+    /// within `stale_frames`; a video, once caught, is there every frame.
+    fn run(rule: impl Fn() -> Rule, stale_frames: u64) -> Ran {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut textures: Vec<Tex> = (0..TEXTURES)
+            .map(|i| {
+                let memory: Vec<u8> = (0..4096).map(|b| (b * 31 + i * 7) as u8).collect();
+                Tex { staging: vec![0; memory.len()], memory, seen: false, phase: (i as u64 * 5) % 13, rule: rule(), stale_since: None }
+            })
+            .collect();
+        let mut ran = Ran { read: 0, read_still: 0, stagings: Vec::new() };
+        let mut caught = [None::<u64>; VIDEOS];
+        for frame in 0..FRAMES {
+            let mut seen_now = [false; TEXTURES];
+            for (i, t) in textures.iter_mut().enumerate() {
+                let at = (rng.next() % 4096) as usize;
+                let flip = (rng.next() % 255 + 1) as u8;
+                if i < VIDEOS {
+                    // Videos are written only as one (below).
+                } else if rng.one_in(if i % 5 == 1 { 10 } else { 2000 }) {
+                    // A write the guard sees (one in four rewrites a byte as
+                    // it was); one texture in five is written often.
+                    if !rng.one_in(4) {
+                        t.memory[at] ^= flip;
+                    }
+                    t.seen = true;
+                    seen_now[i] = true;
+                } else if rng.one_in(2500) {
+                    // A write through another view: the guard sees nothing.
+                    t.memory[at] ^= flip;
+                } else if rng.one_in(1500) {
+                    // Changed unseen and back before a turn could see it.
+                    t.memory[at] ^= flip;
+                    t.memory[at] ^= flip;
+                }
+                let video = i < VIDEOS && (VIDEO_FROM..VIDEO_TO).contains(&frame) && frame.is_multiple_of(VIDEO_EVERY);
+                if video {
+                    t.memory[(frame as usize * 13) % 4096] ^= flip;
+                }
+            }
+            for (i, t) in textures.iter_mut().enumerate() {
+                let exact = i == 7 && frame.is_multiple_of(100);
+                let mut read = t.check(frame, exact);
+                // Some textures are in several lists of a frame.
+                if i.is_multiple_of(5) {
+                    read += t.check(frame, false);
+                }
+                ran.read += read;
+                if i >= VIDEOS && i % 5 != 1 && frame >= VIDEO_TO + super::HOT_FRAMES {
+                    ran.read_still += read;
+                }
+            }
+            for (i, t) in textures.iter_mut().enumerate() {
+                let same = t.staging == t.memory;
+                if seen_now[i] {
+                    assert!(same, "frame {frame}, texture {i}: a write the guard saw is not in the staging buffer");
+                }
+                if same {
+                    if i < VIDEOS && frame >= VIDEO_FROM && caught[i].is_none() {
+                        caught[i] = Some(frame);
+                    }
+                    t.stale_since = None;
+                } else {
+                    let since = *t.stale_since.get_or_insert(frame);
+                    assert!(
+                        frame - since < stale_frames,
+                        "frame {frame}, texture {i}: an unseen write stayed out of the staging buffer since frame {since}"
+                    );
+                    if i < VIDEOS && frame < VIDEO_TO {
+                        assert!(
+                            caught[i].is_none(),
+                            "frame {frame}, video {i}: caught in frame {:?}, then left out while it played",
+                            caught[i]
+                        );
+                    }
+                }
+            }
+            ran.stagings.push(textures.iter().map(|t| digest(&t.staging)).collect());
+        }
+        for (i, c) in caught.iter().enumerate() {
+            assert!(c.is_some(), "video {i} was never caught");
+        }
+        ran
+    }
+
+    /// The oracle. Off, the switch reads exactly what the rule before it
+    /// read, and every staging buffer holds the same bytes after every
+    /// frame. On, it reads far fewer bytes; a write the guard saw is read at
+    /// once and a video at every check, as off; an unseen write to a quiet
+    /// texture is there within one backed-off round ([`BACKOFF_EVERY`]
+    /// turns). The switch also flips while it runs (live).
+    #[test]
+    fn texture_backoff_reads_less_and_misses_only_unseen_writes_for_a_bounded_time() {
+        let before = run(|| Rule::Before(Before::default()), TURN);
+        let off = run(|| Rule::Now { last: Last::default(), on: |_| false }, TURN);
+        assert_eq!(off.read, before.read, "off: the bytes read differ from the rule before the switch");
+        assert!(off.stagings == before.stagings, "off: a staging buffer differs from the rule before the switch");
+        let on = run(|| Rule::Now { last: Last::default(), on: |_| true }, BACKOFF_EVERY * TURN);
+        let flipping = run(|| Rule::Now { last: Last::default(), on: |frame| (frame / 250).is_multiple_of(2) }, BACKOFF_EVERY * TURN);
+        eprintln!(
+            "texture backoff model: read off {} KB, on {} KB, flipping {} KB; of them textures seldom written, late: off {} KB, on {} KB",
+            off.read >> 10,
+            on.read >> 10,
+            flipping.read >> 10,
+            off.read_still >> 10,
+            on.read_still >> 10
+        );
+        // (Each unseen write makes a texture hot for 64 frames: at this
+        // model's rate those reads outweigh the turns that are left out.)
+        assert!(on.read_still * 3 < off.read_still, "on: textures seldom written read {} of {} bytes", on.read_still, off.read_still);
+        assert!(on.read < flipping.read && flipping.read < off.read);
     }
 }
