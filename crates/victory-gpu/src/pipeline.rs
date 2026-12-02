@@ -87,8 +87,19 @@ impl std::fmt::Debug for Shader {
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
 /// For the memory lines: containers kept and their bytes, translations
-/// kept and the bytes of their host code. None of them is ever let go.
+/// kept and the bytes of their host code. None of them is ever let go, but
+/// host code with `VICTORY_DROP_DXIL=1` ([`dxil`]).
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// What `VICTORY_DROP_DXIL` did to the host code in [`KEPT`].
+#[cfg(windows)]
+static DXIL: dxil::Counts = dxil::Counts::new();
+
+/// The same for the memory lines, while the switch is on.
+#[cfg(windows)]
+pub(crate) fn dxil_line() -> Option<String> {
+    dxil::drops().then(|| DXIL.line())
+}
 
 /// What the shader table and the pipeline library keep in memory:
 /// containers and their bytes, translations and their bytes, the bytes of
@@ -141,7 +152,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 /// A translated shader and the console resources its code reads.
 #[cfg(windows)]
 pub(crate) struct Translated {
+    /// Its bindings; its DXIL is in `code` (`host.dxil` is empty).
     pub(crate) host: victory_shader::emit::HostShader,
+    /// Its DXIL ([`Shader::dxil`]).
+    code: dxil::Code,
     /// Oversized mesh templates are linked to a pixel signature at PSO creation.
     mesh_requires_link: bool,
     /// A compute program's threads in a group.
@@ -180,13 +194,12 @@ impl Shader {
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
-                    if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                    if let Some(code) = done.as_ref().ok().and_then(|t| t.code.held()) {
+                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &code[..]);
                     }
                 }
-                if let Ok(t) = &done {
+                if done.is_ok() {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 if let Ok(t) = &done
                     && t.host.root_uavs.contains(&victory_shader::emit::SLOT_PAIR_MISSES)
@@ -217,6 +230,27 @@ impl Shader {
             })
             .as_ref()
     }
+
+    /// The translation's DXIL: held until a pipeline is made from it, with
+    /// `VICTORY_DROP_DXIL=1`, then read back from the shader cache.
+    pub(crate) fn dxil(&self) -> Option<dxil::Bytes> {
+        let code = &self.translated()?.code;
+        code.bytes(|hash| crate::shader_cache::reread(&self.container, self.masked, hash))
+            .inspect_err(|error| {
+                tracing::warn!(stage = self.stage, hash = %self.hash, error, "host code let go does not come back")
+            })
+            .ok()
+    }
+
+    /// A host pipeline has been made from it: its DXIL goes, with
+    /// `VICTORY_DROP_DXIL=1` and a shader cache to read it back from.
+    fn made(&self) {
+        if dxil::drops() && crate::shader_cache::is_open()
+            && let Some(t) = self.translated()
+        {
+            t.code.let_go();
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -244,7 +278,7 @@ impl Shader {
     /// This shader with `host` in place of its translation (`live`): the same container,
     /// hash and role, so that what picks shaders by them picks it too.
     pub(crate) fn with_translation(&self, host: victory_shader::emit::HostShader) -> Result<Arc<Shader>, String> {
-        let translated = translated_as(&self.container, host)?;
+        let translated = translated_as(&self.container, host, true)?;
         Ok(Arc::new(Shader {
             stage: self.stage,
             hash: self.hash.clone(),
@@ -277,13 +311,13 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
     } else {
         crate::shader_cache::host_shader(container)?
     };
-    translated_as(container, host)
+    translated_as(container, host, false)
 }
 
 /// What [`translate`] gives for `container` translated as `host` (by this run, or put in
-/// its place while the title runs: `live`).
+/// its place while the title runs, `overrides`: `live`).
 #[cfg(windows)]
-fn translated_as(container: &[u8], host: victory_shader::emit::HostShader) -> Result<Translated, String> {
+fn translated_as(container: &[u8], mut host: victory_shader::emit::HostShader, overrides: bool) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     let c = Container::parse(container).map_err(|e| e.to_string())?;
     let programs = match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
@@ -311,8 +345,15 @@ fn translated_as(container: &[u8], host: victory_shader::emit::HostShader) -> Re
     let mesh_requires_link = host.stage == HwStage::Ms
         && victory_shader::emit::mesh_link_enabled()
         && victory_shader::emit::mesh_requires_link(&host.dxil).map_err(|e| e.to_string())?;
+    let bytes = std::mem::take(&mut host.dxil);
+    let code = if overrides {
+        dxil::Code::pinned(bytes, &DXIL)
+    } else {
+        dxil::Code::new(bytes, mesh_requires_link, &KEPT[3], &DXIL)
+    };
     Ok(Translated {
         mesh_requires_link,
+        code,
         host,
         threads,
         used,
@@ -1305,6 +1346,8 @@ static FUNCTIONS: Table<24> = {
 };
 const _: () = assert!(object::slots(&FUNCTIONS) >= object::console_slots::PIPELINE);
 
+#[cfg(windows)]
+mod dxil;
 #[cfg(windows)]
 pub(crate) mod host;
 #[cfg(windows)]

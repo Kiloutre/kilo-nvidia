@@ -481,6 +481,13 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+/// A host pipeline is made from `stages`: their DXIL goes (`VICTORY_DROP_DXIL`).
+fn made_from(stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY)]) {
+    for (shader, _) in stages {
+        shader.made();
+    }
+}
+
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
@@ -533,6 +540,10 @@ impl HostPipeline {
             s.translated()?;
         }
         let host = host()?;
+        // Held until the pipeline is made (`VICTORY_DROP_DXIL`): another
+        // pipeline made with one of them may let its slot go meanwhile.
+        let held = stages.iter().map(|(s, _)| s.dxil()).collect::<Option<Vec<_>>>()?;
+        let dxils: Vec<&[u8]> = held.iter().map(|d| d.as_slice()).collect();
 
         let aniso_point_mip_supported = crate::sampler::aniso_point_mip(&host.device);
 
@@ -672,7 +683,6 @@ impl HostPipeline {
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
-                let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
                 super::refused::failed("root signature", shaders, &e, &dxils, driver_oom.as_deref_mut());
                 return None;
             }
@@ -688,11 +698,11 @@ impl HostPipeline {
         };
         let _samplers = super::library::with_static_samplers(!samplers.is_empty(), places.as_deref());
         let code = |i: usize| {
-            stages.get(i).and_then(|(s, _)| s.translated()).map_or(
+            dxils.get(i).map_or(
                 D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
+                |d| D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: d.as_ptr().cast(),
+                    BytecodeLength: d.len(),
                 },
             )
         };
@@ -715,7 +725,6 @@ impl HostPipeline {
                 Ok(pso) => pso,
                 Err(_) if super::library::naming_only() => return None,
                 Err(e) => {
-                    let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
                     if super::refused::failed("compute", shaders, &e, &dxils, driver_oom.as_deref_mut()) {
                         return None;
                     }
@@ -725,6 +734,7 @@ impl HostPipeline {
             };
             tracing::info!(?shaders, "host pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            made_from(&stages);
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
@@ -803,13 +813,13 @@ impl HostPipeline {
                 Ok(pso) => pso,
                 Err(_) if super::library::naming_only() => return None,
                 Err(e) => {
-                    let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
                     super::refused::failed("mesh", shaders, &e, &dxils, driver_oom.as_deref_mut());
                     return None;
                 }
             };
             tracing::info!(?shaders, "host mesh pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            made_from(&stages);
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
@@ -830,9 +840,7 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|(s, _)| s.translated());
-            let vs = &stages[0].0.translated()?.host.dxil;
-            match victory_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            match victory_shader::emit::rect_list_gs(dxils[0], dxils.get(1).copied()) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
             }
@@ -914,7 +922,6 @@ impl HostPipeline {
         let pso = match made {
             Ok(pso) => pso,
             Err(e) => {
-                let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
                 if super::refused::failed("graphics", shaders, &e, &dxils, driver_oom) {
                     return None;
                 }
@@ -937,6 +944,7 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host graphics state"
         );
+        made_from(&stages);
         Some(HostPipeline {
             compute: false,
             mesh: false,
@@ -1160,7 +1168,8 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     if code.pShaderBytecode.is_null() {
         return Vec::new();
     }
-    // SAFETY: a translation's own bytes, alive while its shader is.
+    // SAFETY: a translation's own bytes, alive while its pipeline is made
+    // (`HostPipeline::build` holds them).
     unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
 }
 
@@ -1946,7 +1955,7 @@ mod tests {
             host: victory_shader::emit::HostShader {
                 ray_queries: Default::default(),
                 stage: hw,
-                dxil,
+                dxil: Vec::new(),
                 user_data,
                 samplers: Vec::new(),
                 static_samplers,
@@ -1955,6 +1964,7 @@ mod tests {
                 root_uavs,
                 root_indexed_views: Vec::new(),
             },
+            code: super::super::dxil::Code::pinned(dxil, &super::super::DXIL),
             mesh_requires_link: false,
             threads: (hw == victory_shader::HwStage::Cs).then_some([1, 1, 1]),
             used: Vec::new(),

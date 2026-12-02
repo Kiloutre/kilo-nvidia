@@ -414,6 +414,9 @@ fn log() {
     let mb = |b: u64| b >> 20;
     let (free, _) = system_memory();
     let [shaders, shader_bytes, translated, translated_bytes, library, saved, trimmed] = crate::pipeline::kept();
+    if let Some(line) = crate::pipeline::dxil_line() {
+        tracing::info!(n, "process memory: translations (VICTORY_DROP_DXIL): {line}");
+    }
     let copies = crate::shadow::live_copies();
     let [mirror_file, mirror_private, system_sides, second_sides, spilled] = crate::shadow::copy_places();
     let lazy = crate::shadow::LAZY_CPU[0].load(Relaxed);

@@ -314,6 +314,25 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     shader_variant(container, None)
 }
 
+/// Whether translations are kept on disk (and so can be read back).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn is_open() -> bool {
+    CACHE.get().is_some()
+}
+
+/// The host code of `container`'s translation again, after it was let go
+/// (`VICTORY_DROP_DXIL`; counted with the shaders found in the cache or
+/// translated). Where the cache's is not what hashes to `hash`, translated
+/// again beside the cache.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn reread(container: &[u8], masked: bool, hash: &[u8; 32]) -> Result<Vec<u8>, String> {
+    let kept = shader_variant_as(container, None, masked)?.dxil;
+    if blake3::hash(&kept).as_bytes() == hash {
+        return Ok(kept);
+    }
+    Ok(shader_variant_from(None, container, None, masked)?.dxil)
+}
+
 pub(crate) enum MeshLink<'a> {
     Pixel { masked: bool },
     Mesh(Option<&'a [u8]>),
@@ -372,6 +391,15 @@ fn variant_key(
 }
 
 fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool) -> Result<HostShader, String> {
+    shader_variant_from(CACHE.get(), container, link, masked)
+}
+
+fn shader_variant_from(
+    cache: Option<&Cache>,
+    container: &[u8],
+    link: Option<MeshLink<'_>>,
+    masked: bool,
+) -> Result<HostShader, String> {
     let masked = variant_masked(link.as_ref(), masked);
     use victory_shader::emit;
     // (The container's name as run logs give it, for the settings that name programs.)
@@ -401,7 +429,7 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
         .map_err(|e| e.to_string())
     };
     let key = variant_key(build(), link.as_ref(), masked);
-    let shader = match CACHE.get() {
+    let shader = match cache {
         Some(cache) => cached(cache, &key, container, translate),
         None => translate(container),
     }?;

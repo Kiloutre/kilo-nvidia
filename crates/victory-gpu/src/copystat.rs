@@ -1127,6 +1127,9 @@ fn log_memory() {
         mb(kept[4]),
         mb(kept[5]),
     );
+    if let Some(line) = crate::pipeline::dxil_line() {
+        tracing::info!("memory of translations (VICTORY_DROP_DXIL): {line}");
+    }
     tracing::info!(
         "memory of textures: {} title textures have no host copy yet ({:.0} MB of title memory); \
          host copies the host renders to or writes: {} alive {:.0} MB; host copies the title \
