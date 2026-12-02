@@ -1945,9 +1945,10 @@ pub(crate) fn sampled_shrink() -> bool {
 /// switch turned off; gone from the list another way (let go, or made small
 /// for want of room since); and looked at but kept as they were (state
 /// changed since the look, a list holding the copy, its copy already that
-/// small, no smaller level to begin at).
+/// small, no smaller level to begin at); grown again for having been small
+/// [`SHRUNK_AGED_MS`] while slot eviction was calm ([`GROW_AGED`]).
 #[cfg(windows)]
-pub(crate) static SHRINK: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+pub(crate) static SHRINK: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
 /// Why [`grow_shrunk`] grows a texture: the index in [`SHRINK`].
 #[cfg(windows)]
@@ -1956,6 +1957,33 @@ const GROW_MARK: usize = 2;
 const GROW_WARM: usize = 3;
 #[cfg(windows)]
 const GROW_OFF: usize = 4;
+#[cfg_attr(not(windows), allow(dead_code))]
+const GROW_AGED: usize = 7;
+
+/// A texture made small by [`shrink_cold`] this long ago (ms) grows again once slot eviction is
+/// calm ([`eviction_calm`]), whatever the marks say: the marks are routed only for the slot
+/// indices eviction's look saw, so one written into a new index after the shrink was never
+/// grown by them, small until the switch went off (review of 0010, F4). Bounds that blur.
+#[cfg_attr(not(windows), allow(dead_code))]
+const SHRUNK_AGED_MS: u64 = 120_000;
+
+/// Slot eviction is calm: not evicting, and its last look at cold textures ([`crate::sampled::COLD_AT_MS`],
+/// 0: never) at least this long ago (ms).
+#[cfg_attr(not(windows), allow(dead_code))]
+const EVICTION_CALM_MS: u64 = 30_000;
+
+/// Whether slot eviction is calm at `now` (ms): see [`EVICTION_CALM_MS`].
+#[cfg_attr(not(windows), allow(dead_code))]
+fn eviction_calm(evicting: bool, now: u64, cold_at: u64) -> bool {
+    !evicting && (cold_at == 0 || now.saturating_sub(cold_at) >= EVICTION_CALM_MS)
+}
+
+/// Of the textures made small (`shrunk`: address → (level, when)), those `old` says were made
+/// small long enough ago, to grow for [`GROW_AGED`].
+#[cfg_attr(not(windows), allow(dead_code))]
+fn aged_due(shrunk: &std::collections::BTreeMap<usize, (u32, u64)>, old: impl Fn(u64) -> bool) -> Vec<(usize, usize)> {
+    shrunk.iter().filter(|(_, (_, when))| old(*when)).map(|(&at, _)| (at, GROW_AGED)).collect()
+}
 
 /// Textures made small by [`shrink_cold`] and not grown since, by address:
 /// the level they begin at, and when they were made small.
@@ -2255,6 +2283,17 @@ pub(crate) fn grow_shrunk(most: u64) -> u64 {
             crate::sampled::shrunk_forget();
         }
     }
+    // Small long enough while eviction is calm: grows (F4's bound). Looked at once a second.
+    if sampled_shrink() && SHRUNK_ANY.load(Relaxed) {
+        static LOOKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let now = crate::host::now_ms();
+        let evicting = SLOT_STATE[0].load(Relaxed) != 0;
+        if now.saturating_sub(LOOKED.load(Relaxed)) >= 1_000 && eviction_calm(evicting, now, crate::sampled::COLD_AT_MS.load(Relaxed)) {
+            LOOKED.store(now, Relaxed);
+            let map = SHRUNK.lock().unwrap_or_else(|e| e.into_inner());
+            due.extend(aged_due(&map, |when| crate::host::long_ago(when, SHRUNK_AGED_MS, 0)));
+        }
+    }
     if due.is_empty() {
         return 0;
     }
@@ -2342,7 +2381,8 @@ pub(crate) fn grow_shrunk(most: u64) -> u64 {
 #[cfg(windows)]
 fn grow_shrunk_later(due: Vec<(usize, usize)>) {
     let mut d = SHRINK_DUE.lock().unwrap_or_else(|e| e.into_inner());
-    d.1.extend(due.into_iter().filter(|&(_, why)| why != GROW_OFF));
+    // (Those for the switch off or for age are found again.)
+    d.1.extend(due.into_iter().filter(|&(_, why)| why != GROW_OFF && why != GROW_AGED));
     d.1.sort_unstable();
     d.1.dedup_by_key(|e| e.0);
     SHRINK_DUE_ANY.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -6855,6 +6895,22 @@ mod tests {
         assert_eq!(super::shrink_pick(cold.clone(), &copies, (5 << 20) + 1, 77).len(), 3);
         // No need, nothing.
         assert!(super::shrink_pick(cold, &copies, 0, 77).is_empty());
+    }
+
+    #[test]
+    fn shrunk_textures_age_out_only_while_eviction_is_calm() {
+        // Calm: not evicting, and no look at cold textures for 30 s (or never).
+        assert!(super::eviction_calm(false, 100_000, 0));
+        assert!(super::eviction_calm(false, 100_000, 70_000));
+        assert!(!super::eviction_calm(false, 100_000, 70_001), "a look 29.999 s ago");
+        assert!(!super::eviction_calm(true, 100_000, 0), "evicting");
+        assert!(!super::eviction_calm(false, 10, 20), "a look stamped after now counts as just now (no underflow)");
+        let shrunk: std::collections::BTreeMap<usize, (u32, u64)> = [(0x10, (2, 5)), (0x20, (1, 50)), (0x30, (3, 7))].into_iter().collect();
+        let due = super::aged_due(&shrunk, |when| when < 10);
+        assert_eq!(due, [(0x10, super::GROW_AGED), (0x30, super::GROW_AGED)]);
+        assert!(super::aged_due(&shrunk, |_| false).is_empty());
+        // A mark or a look wins over age when the same texture is due twice (`grow_shrunk` sorts by why).
+        const { assert!(super::GROW_MARK < super::GROW_AGED && super::GROW_WARM < super::GROW_AGED && super::GROW_OFF < super::GROW_AGED) };
     }
     use super::*;
     use crate::object::slot;

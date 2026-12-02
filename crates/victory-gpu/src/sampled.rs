@@ -388,11 +388,11 @@ fn consume_readback(m: &Marks, frame: u64) {
             }
         );
         if crate::resource::sampled_shrink() {
-            let [shrunk, bytes, mark, look, off, gone, kept] = crate::resource::SHRINK.each_ref().map(|c| c.load(Relaxed));
+            let [shrunk, bytes, mark, look, off, gone, kept, aged] = crate::resource::SHRINK.each_ref().map(|c| c.load(Relaxed));
             tracing::info!(
                 "textures made small for being cold (VICTORY_SAMPLED_SHRINK=1), since the start: {shrunk} from {} MB of copies, \
                  {} small now; grown again {mark} on a shader's mark, {look} on a look or a later view, {off} with the switch off; {gone} gone another way, \
-                 {kept} looked at and kept",
+                 {kept} looked at and kept; {aged} grown after 120 s small with eviction calm",
                 bytes >> 20,
                 crate::resource::shrunk_now(),
             );
