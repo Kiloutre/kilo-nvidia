@@ -9073,6 +9073,9 @@ impl Host {
                         let bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
                         crate::shadow::CARD_STATS[0].fetch_add(bytes, Ordering::Relaxed);
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+                        if shadow.mirrorless() {
+                            crate::shadow::SENT_MIRRORLESS.fetch_add(bytes, Ordering::Relaxed);
+                        }
                         #[cfg(feature = "diagnostics")]
                         traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
                         if own.is_none() && !streamed && before.is_some() && !ranges.is_empty() {
@@ -17750,6 +17753,17 @@ impl Meter {
                 );
                 // Which cap or line keeps copies' GPU sides in the PC's memory, by path.
                 tracing::info!("{}", crate::shadow::sides_line());
+                // What of the MB sent up above a compare in 4 KiB blocks could narrow.
+                let [same, differed] = [0, 1].map(|i| crate::shadow::BLOCKS[i].swap(0, Ordering::Relaxed) as f64 / frames / 1e6);
+                let mirrorless = crate::shadow::SENT_MIRRORLESS.swap(0, Ordering::Relaxed) as f64 / frames / 1e6;
+                tracing::info!(
+                    "host copies in the card's memory, per frame: {:.1} MB of the MB sent up went to copies with no CPU \
+                     mirror (VICTORY_MIRROR_LAZY), {:.1} MB to those with one; pages written compared 4 KiB at a time \
+                     (VICTORY_TAKE_BLOCKS={}): {same:.1} MB held the same and were not sent, {differed:.1} MB differed and were",
+                    mirrorless,
+                    (per_frame(0) / 1e6 - mirrorless).max(0.0),
+                    u8::from(crate::shadow::take_blocks_on()),
+                );
             }
             {
                 // What the copies' memo of ranges taken whole saved

@@ -5698,6 +5698,58 @@ pub(crate) static MEMO_SAVED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// bytes a landing was noted in that were the title's too.
 pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Whether a refresh of a copy in the card's memory that has its CPU mirror
+/// looks at every 4 KiB of the pages it held before and that are written
+/// since, as [`land_echo`] looks at the pages a landing wrote: the 4 KiB that
+/// title memory and the mirror hold alike are left, and only those that
+/// differ are put into the mirror and sent up (`VICTORY_TAKE_BLOCKS=1`; off
+/// unless asked for, and live: a refresh leaves the mirror as title memory
+/// and the card's side as what went up either way, so the switch may change
+/// between submissions).
+///
+/// Why: a page of 64 KiB that the watch or the guards count as written goes
+/// up whole, though the title mostly changed a few dwords of it. On the dev
+/// box the copies sent 55 MB a frame up in 29,000 ranges, against 9.2 MB in
+/// 115,000 for a layer that compares so (run 20261202-070912 against
+/// 20261202-075852); the submissions' own snapshots took 5.2 ms a frame of
+/// the submitting thread to fill, against 1.2. 4 KiB and not dwords: dwords
+/// are a range each, and many ranges cost the submitting thread more than
+/// the bytes they save.
+///
+/// Not for copies with no mirror ([`mirror_lazy`]): there is nothing to
+/// compare with (their sends read title memory). What it cannot know, as
+/// [`send_changed`]: a 4 KiB block the title wrote with the values the mirror
+/// holds is not sent, so a newer value on the card there (one no landing
+/// brought back) stays.
+fn take_blocks() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TAKE_BLOCKS_IN_TEST.get() {
+        return on;
+    }
+    crate::asked_for!("VICTORY_TAKE_BLOCKS")
+}
+
+/// [`take_blocks`], for the frame-rate lines.
+pub(crate) fn take_blocks_on() -> bool {
+    take_blocks()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`take_blocks`] for this thread's refreshes, whatever the environment.
+    pub(crate) static TAKE_BLOCKS_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Since the last frame-rate line, of [`take_blocks`]: bytes of pages written
+/// that held what the mirror held (left, not sent), and bytes that did not
+/// (put in and sent).
+pub(crate) static BLOCKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Since the last frame-rate line: bytes sent up to copies in the card's
+/// memory that have no CPU mirror ([`mirror_lazy`]), of all those the card
+/// line counts. [`take_blocks`] cannot narrow these.
+pub(crate) static SENT_MIRRORLESS: AtomicU64 = AtomicU64::new(0);
+
 /// Memory classes of title memory by the protection the title asked for
 /// (GDK `XMemVirtualAlloc`, graphics memory overview): who may read what
 /// the GPU writes there, on the console.
@@ -7232,7 +7284,7 @@ mod landing_tests {
         // Page 2: the title's too.
         write(2);
         let (from, to) = page(0, 6);
-        copy.take_landed(from, to);
+        copy.take_landed(from, to, false);
         let mut dirty = copy.take_dirty();
         dirty.sort_unstable();
         let part = |a: usize, b: usize| (a * KERNEL_PAGE, b * KERNEL_PAGE);
@@ -7240,13 +7292,13 @@ mod landing_tests {
         assert_eq!(side[2 * KERNEL_PAGE + 9], 8);
         // Looked at: from here on as any other.
         let (from, to) = page(1, 2);
-        copy.take_landed(from, to);
+        copy.take_landed(from, to, false);
         assert_eq!(copy.take_dirty(), [part(1, 2)]);
         // In part: looked at again when the rest is.
         copy.note_landing(3 * KERNEL_PAGE, 3 * KERNEL_PAGE + 1);
         let (from, to) = page(3, 4);
-        copy.take_landed(from, from + 100);
-        copy.take_landed(from, to);
+        copy.take_landed(from, from + 100, false);
+        copy.take_landed(from, to, false);
         assert_eq!(copy.take_dirty(), []);
         drop(room);
     }
@@ -7280,6 +7332,283 @@ mod landing_tests {
         // Unchanged diff path produces zero dirty runs.
         copy.take(title, title + PAGES * PAGE, true);
         assert_eq!(copy.take_dirty(), []);
+    }
+
+    /// A small generator of the tests' own (xorshift64*).
+    struct Random(u64);
+
+    impl Random {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// [`super::take_blocks`] set for this thread while it lives.
+    struct Blocks(Option<bool>);
+
+    impl Blocks {
+        fn set(on: bool) -> Self {
+            Self(super::TAKE_BLOCKS_IN_TEST.replace(Some(on)))
+        }
+    }
+
+    impl Drop for Blocks {
+        fn drop(&mut self) {
+            super::TAKE_BLOCKS_IN_TEST.set(self.0);
+        }
+    }
+
+    /// The card's side as a send leaves it: `dirty` (offsets) copied from the
+    /// CPU's side into it.
+    fn send(card: &mut [u8], side: &[u8], dirty: &[(usize, usize)]) -> usize {
+        let mut bytes = 0;
+        for &(a, b) in dirty {
+            card[a..b].copy_from_slice(&side[a..b]);
+            bytes += b - a;
+        }
+        bytes
+    }
+
+    /// The 4 KiB blocks of `[0, len)` in which `a` and `b` differ, as joined runs.
+    fn differing_blocks(a: &[u8], b: &[u8]) -> Vec<(usize, usize)> {
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        for (i, (x, y)) in a.chunks(KERNEL_PAGE).zip(b.chunks(KERNEL_PAGE)).enumerate() {
+            if x != y {
+                let (lo, hi) = (i * KERNEL_PAGE, i * KERNEL_PAGE + x.len());
+                match out.last_mut() {
+                    Some(last) if last.1 == lo => last.1 = hi,
+                    _ => out.push((lo, hi)),
+                }
+            }
+        }
+        out
+    }
+
+    /// The oracle of `VICTORY_TAKE_BLOCKS`: rounds of the title's writes into
+    /// a copy in the card's memory with its CPU mirror (dwords changed, dwords
+    /// written with the value they held, whole blocks rewritten, a landing's
+    /// bytes put into title memory and the mirror alike), each followed by the
+    /// refresh of every 64 KiB page written (held before) and a send of what
+    /// it noted. Byte for byte, after every round, with the switch off and on:
+    /// the mirror is title memory and the card's side is title memory. With it
+    /// on, what was sent is exactly the 4 KiB blocks title memory changed in;
+    /// off, every page written goes up whole, as before.
+    #[test]
+    fn take_blocks_sends_the_changed_blocks_and_the_card_ends_as_title_memory() {
+        use super::PAGE;
+        const PAGES: usize = 6;
+        for on in [false, true] {
+            let _blocks = Blocks::set(on);
+            let mut random = Random(0x7a4e_b10c_0000_0001 + u64::from(on));
+            let mut room = vec![0u8; (PAGES + 1) * PAGE];
+            let base = (room.as_ptr() as usize).next_multiple_of(PAGE) - room.as_ptr() as usize;
+            for (i, b) in room[base..base + PAGES * PAGE].iter_mut().enumerate() {
+                *b = (i * 7 + i / 4096) as u8;
+            }
+            let title = room.as_ptr() as usize + base;
+            let mut side = room[base..base + PAGES * PAGE].to_vec();
+            let mut card = side.clone();
+            let copy = Shadow::unbacked(title as u64, side.as_mut_ptr(), side.len() as u64, true);
+            let (mut sent_total, mut changed_total) = (0usize, 0usize);
+            for round in 0..64 {
+                let mut written = [false; PAGES];
+                for _ in 0..1 + random.below(12) {
+                    let at = random.below(PAGES * PAGE / 4) * 4;
+                    written[at / PAGE] = true;
+                    let word = &mut room[base + at..base + at + 4];
+                    match random.below(4) {
+                        // The same value written again.
+                        0 => {}
+                        // A whole block rewritten, mostly with what it held.
+                        1 => {
+                            let block = at / KERNEL_PAGE * KERNEL_PAGE;
+                            let last = random.below(KERNEL_PAGE);
+                            room[base + block + last] ^= 1;
+                        }
+                        _ => word.copy_from_slice(&(random.next() as u32).to_le_bytes()),
+                    }
+                }
+                if round % 8 == 3 {
+                    // A landing: what shaders wrote, put into title memory and
+                    // into the mirror and the card's side alike.
+                    let at = random.below(PAGES * PAGE / KERNEL_PAGE) * KERNEL_PAGE;
+                    let value = random.next() as u8;
+                    for o in at..at + 64 {
+                        room[base + o] = value;
+                        side[o] = value;
+                        card[o] = value;
+                    }
+                    copy.note_landing(at, at + 64);
+                    written[at / PAGE] = true;
+                }
+                // What the mirror holds unlike title memory, 4 KiB at a time
+                // (a landing's bytes are on both already).
+                let changed = differing_blocks(&side, &room[base..base + PAGES * PAGE]);
+                for page in (0..PAGES).filter(|&p| written[p]) {
+                    copy.take(title + page * PAGE, title + (page + 1) * PAGE, true);
+                }
+                let mut dirty = super::joined(copy.take_dirty());
+                dirty.sort_unstable();
+                let sent = send(&mut card, &side, &dirty);
+                assert!(side == room[base..base + PAGES * PAGE], "on={on} round {round}: the mirror is not title memory");
+                assert!(card == room[base..base + PAGES * PAGE], "on={on} round {round}: the card's side is not title memory");
+                if on {
+                    // Exactly the blocks that changed: nothing else goes up.
+                    assert_eq!(dirty, changed, "on={on} round {round}");
+                } else if round % 8 != 3 {
+                    // (In a landing's round its block is looked at as before,
+                    // `VICTORY_LAND_ECHO`.)
+                    let pages: Vec<(usize, usize)> = super::joined(
+                        (0..PAGES).filter(|&p| written[p]).map(|p| (p * PAGE, (p + 1) * PAGE)).collect(),
+                    );
+                    assert_eq!(dirty, pages, "on={on} round {round}: off, a page written goes up whole");
+                }
+                sent_total += sent;
+                changed_total += changed.iter().map(|&(a, b)| b - a).sum::<usize>();
+            }
+            if on {
+                assert!(sent_total <= changed_total, "on: {sent_total} bytes sent for {changed_total} changed in blocks");
+            }
+        }
+    }
+
+    /// Copies with no CPU mirror are not narrowed: there is nothing to
+    /// compare with, and the range goes up as noted.
+    #[test]
+    fn take_blocks_leaves_copies_with_no_mirror_as_they_were() {
+        use super::PAGE;
+        let _blocks = Blocks::set(true);
+        let room = vec![3u8; 3 * PAGE];
+        let title = (room.as_ptr() as usize).next_multiple_of(PAGE);
+        let copy = Shadow::unbacked_lazy(title as u64, PAGE as u64);
+        assert!(copy.mirrorless());
+        copy.take(title, title + PAGE, true);
+        assert_eq!(copy.take_dirty(), [(0, PAGE)]);
+        drop(room);
+    }
+
+    /// Native replay of the refreshes and sends of copies in the card's
+    /// memory with their CPU mirror, the game's scale by default: a frame
+    /// writes `BENCH_PAGES` (default 1000) 64 KiB pages of `BENCH_COPIES`
+    /// (default 64) copies of 4 MiB; in each page `BENCH_BLOCKS` (default 5)
+    /// of its 16 blocks get 1 to 8 dwords changed, and as many get dwords
+    /// written with what they held. Each written page is refreshed as held
+    /// before, and what it noted is sent: copied from the mirror into a
+    /// snapshot, as the submission's own snapshots are. By turns of
+    /// `VICTORY_TAKE_BLOCKS` off and on (A B B A, `BENCH_ROUNDS` frames each,
+    /// default 30): MB and ranges noted, ms refreshing, ms sending, per frame.
+    /// Run alone: `--ignored --nocapture take_blocks_replay_bench`.
+    #[test]
+    #[ignore = "benchmark; run in its own process"]
+    fn take_blocks_replay_bench() {
+        use super::PAGE;
+        use std::time::Instant;
+        let env = |name: &str, default: usize| std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default);
+        let (copies, pages, blocks, rounds) =
+            (env("BENCH_COPIES", 64), env("BENCH_PAGES", 1000), env("BENCH_BLOCKS", 5), env("BENCH_ROUNDS", 30));
+        const SIZE: usize = 4 << 20;
+        let mut random = Random(0x6b5e_7c11_0000_0042);
+        let mut rooms: Vec<Vec<u8>> = (0..copies).map(|_| vec![0u8; SIZE + PAGE]).collect();
+        let mut sides: Vec<Vec<u8>> = Vec::with_capacity(copies);
+        let mut set = Vec::with_capacity(copies);
+        for room in &mut rooms {
+            let base = (room.as_ptr() as usize).next_multiple_of(PAGE) - room.as_ptr() as usize;
+            for (i, b) in room[base..base + SIZE].iter_mut().enumerate() {
+                *b = (i * 13 + i / 977) as u8;
+            }
+            let mut side = room[base..base + SIZE].to_vec();
+            let title = room.as_ptr() as usize + base;
+            let copy = Shadow::unbacked(title as u64, side.as_mut_ptr(), SIZE as u64, true);
+            sides.push(side);
+            set.push((copy, title, base));
+        }
+        let mut snapshot = vec![0u8; 128 << 20];
+        let mut frame = |on: bool, random: &mut Random| -> [f64; 4] {
+            let _blocks = Blocks::set(on);
+            let mut written: Vec<(usize, usize)> = Vec::with_capacity(pages);
+            for _ in 0..pages {
+                let (c, page) = (random.below(copies), random.below(SIZE / PAGE));
+                let (_, _, base) = set[c];
+                let room = &mut rooms[c];
+                for k in 0..2 * blocks {
+                    let block = random.below(PAGE / KERNEL_PAGE);
+                    for _ in 0..1 + random.below(8) {
+                        let at = base + page * PAGE + block * KERNEL_PAGE + random.below(KERNEL_PAGE / 4) * 4;
+                        if k < blocks {
+                            let value = random.next() as u32;
+                            room[at..at + 4].copy_from_slice(&value.to_le_bytes());
+                        } else {
+                            // Written with what it held.
+                            let held = u32::from_le_bytes(room[at..at + 4].try_into().unwrap());
+                            room[at..at + 4].copy_from_slice(&held.to_le_bytes());
+                        }
+                    }
+                }
+                written.push((c, page));
+            }
+            written.sort_unstable();
+            written.dedup();
+            let started = Instant::now();
+            for &(c, page) in &written {
+                let (copy, title, _) = &set[c];
+                copy.take(title + page * PAGE, title + (page + 1) * PAGE, true);
+            }
+            let took = started.elapsed();
+            let started = Instant::now();
+            let (mut bytes, mut ranges, mut at) = (0usize, 0usize, 0usize);
+            for (c, (copy, _, _)) in set.iter().enumerate() {
+                let dirty = super::joined(copy.take_dirty());
+                for (a, b) in dirty {
+                    let n = b - a;
+                    if at + n > snapshot.len() {
+                        at = 0;
+                    }
+                    snapshot[at..at + n].copy_from_slice(&sides[c][a..b]);
+                    at += n;
+                    bytes += n;
+                    ranges += 1;
+                }
+            }
+            let sent = started.elapsed();
+            [bytes as f64 / 1e6, ranges as f64, took.as_secs_f64() * 1e3, sent.as_secs_f64() * 1e3]
+        };
+        // Warm up both ways.
+        for on in [false, true] {
+            for _ in 0..3 {
+                frame(on, &mut random);
+            }
+        }
+        let mut sums = [[0f64; 4]; 2];
+        for on in [false, true, true, false] {
+            for _ in 0..rounds {
+                let got = frame(on, &mut random);
+                for i in 0..4 {
+                    sums[usize::from(on)][i] += got[i];
+                }
+            }
+        }
+        let n = (2 * rounds) as f64;
+        for on in [false, true] {
+            let s = sums[usize::from(on)];
+            println!(
+                "VICTORY_TAKE_BLOCKS={}: {:.1} MB noted and sent per frame in {:.0} ranges; refreshing {:.2} ms, sending {:.2} ms, both {:.2} ms",
+                u8::from(on),
+                s[0] / n,
+                s[1] / n,
+                s[2] / n,
+                s[3] / n,
+                (s[2] + s[3]) / n
+            );
+        }
+        drop(set);
+        drop(sides);
     }
 }
 
@@ -9508,8 +9837,9 @@ impl Shadow {
     /// [`Shadow::take`] of `[from, to)`, which the copy held before and which
     /// is written since: where it may be only the landing that wrote it, the
     /// 4 KiB that title memory and the CPU's side have alike are left as they
-    /// are, and nothing of them is sent ([`land_echo`]).
-    fn take_landed(&self, from: usize, to: usize) -> usize {
+    /// are, and nothing of them is sent ([`land_echo`]). With `all`
+    /// ([`take_blocks`]), every 4 KiB of it is looked at so, landed or not.
+    fn take_landed(&self, from: usize, to: usize, all: bool) -> usize {
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -9523,11 +9853,12 @@ impl Shadow {
             while at < to {
                 let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
                 let page = at / KERNEL_PAGE - first;
-                let noted = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
+                let landed = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
                 // (A page looked at in part is looked at again.)
-                if noted && next - at == KERNEL_PAGE {
+                if landed && next - at == KERNEL_PAGE {
                     bits[page / 64] &= !(1 << (page % 64));
                 }
+                let noted = landed || all;
                 match runs.last_mut() {
                     Some(last) if last.2 == noted && next - last.0 <= PAGE => last.1 = next,
                     _ => runs.push((at, next, noted)),
@@ -9579,11 +9910,12 @@ impl Shadow {
                 }
             }
         });
+        let echo = if all { &BLOCKS } else { &ECHO };
         if echo_same != 0 {
-            ECHO[0].fetch_add(echo_same, Ordering::Relaxed);
+            echo[0].fetch_add(echo_same, Ordering::Relaxed);
         }
         if echo_diff != 0 {
-            ECHO[1].fetch_add(echo_diff, Ordering::Relaxed);
+            echo[1].fetch_add(echo_diff, Ordering::Relaxed);
         }
         if !dirty_runs.is_empty() {
             self.changed_runs(dirty_runs.iter().copied());
@@ -9600,8 +9932,11 @@ impl Shadow {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let Some(card) = self.card.as_ref().filter(|_| !self.mirrorless() && (self.changes_only.load(Ordering::Relaxed) || send_changed())) else {
-            if known && !self.mirrorless() && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
-                return self.take_landed(from, to);
+            if known && !self.mirrorless() && self.card.is_some() && !crate::host::upcheck::on() {
+                let all = take_blocks();
+                if all || (self.landing.load(Ordering::Acquire) && land_echo()) {
+                    return self.take_landed(from, to, all);
+                }
             }
             return self.copy(from, to);
         };
