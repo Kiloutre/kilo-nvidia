@@ -323,25 +323,29 @@ pub fn run(
             std::thread::scope(|s| {
                 for _ in 0..workers {
                     s.spawn(|| {
-                        let mut t = Tally {
-                            list,
-                            ..Tally::default()
-                        };
-                        let mut checks = Checks {
-                            pairs: &pairs,
-                            keep: (!pairs.is_empty()).then(|| kept.clone()),
-                            validator: validate
-                                .then(|| Validator::load(dll.as_deref()).ok())
-                                .flatten(),
-                            host: pipelines
-                                .then(|| Host::new(false).ok().map(|h| (h, host::stub_ps())))
-                                .flatten(),
-                        };
-                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            translate(job, entry.path(), &seen, &mut t, &mut checks);
-                        }
-                        lock(&total).merge(t);
-                        drop(checks);
+                        // (With the probe, a panic is held until the probe's steps are over, so that
+                        // the other workers do not wait for it at a barrier for ever.)
+                        let worked = catch_unwind(AssertUnwindSafe(|| {
+                            let mut t = Tally {
+                                list,
+                                ..Tally::default()
+                            };
+                            let mut checks = Checks {
+                                pairs: &pairs,
+                                keep: (!pairs.is_empty()).then(|| kept.clone()),
+                                validator: validate
+                                    .then(|| Validator::load(dll.as_deref()).ok())
+                                    .flatten(),
+                                host: pipelines
+                                    .then(|| Host::new(false).ok().map(|h| (h, host::stub_ps())))
+                                    .flatten(),
+                            };
+                            while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                                translate(job, entry.path(), &seen, &mut t, &mut checks);
+                            }
+                            lock(&total).merge(t);
+                            drop(checks);
+                        }));
                         if probe {
                             // 1. Just done; 2. the purge delay later, after a normal collect on
                             // one thread (what idle workers' own heaps keep, as in a run once
@@ -367,6 +371,9 @@ pub fn run(
                                 heap_probe_log("each idle worker collected its own heap (forced)", false);
                             }
                             said.wait();
+                        }
+                        if let Err(e) = worked {
+                            std::panic::resume_unwind(e);
                         }
                     });
                 }
@@ -470,11 +477,12 @@ pub fn run(
     Ok(())
 }
 
-/// Skip known texture, media, and metadata packs that cannot contain shader containers.
 /// The heap probe of the offline batch: with `VICTORY_HEAP_SITES=1` or `VICTORY_HEAP_COUNT=1`
-/// (exported before the start), our heap is said before translating, once every worker of a
-/// file is done (alive, then after a forced collect), and after they ended; `VICTORY_MI_PURGE_MS`
-/// applies as in a run. It measures what translation leaves in mimalloc's arenas.
+/// (exported before the start), our heap is said before translating; once every worker of a
+/// file is done (alive; idle 2.5 s, after a normal collect on one; after each worker's own normal
+/// collect; after each one's forced collect: about 4 s a file, so give it one file of
+/// containers); and after they ended. `VICTORY_MI_PURGE_MS` applies as in a run. It measures
+/// what translation leaves in mimalloc's arenas.
 fn heap_probe() -> bool {
     let on = |name| std::env::var_os(name).is_some_and(|v| v == "1");
     if !cfg!(windows) || !(on("VICTORY_HEAP_SITES") || on("VICTORY_HEAP_COUNT")) {
@@ -499,6 +507,7 @@ fn heap_collect_own(force: bool) {
     let _ = force;
 }
 
+/// Skip known texture, media, and metadata packs that cannot contain shader containers.
 fn may_hold_shaders(path: &std::path::Path) -> bool {
     match path.extension().and_then(|e| e.to_str()) {
         None => true,

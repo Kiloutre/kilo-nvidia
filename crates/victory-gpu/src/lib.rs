@@ -86,8 +86,8 @@ pub fn heap_probe_start() {
 
 /// One line now at target `victory_gpu::heap_sites`: mimalloc's committed, peak and reserved
 /// bytes, the exact live bytes with `VICTORY_HEAP_COUNT=1`, and, with `VICTORY_HEAP_SITES=1`, a
-/// sites report. With `collect`, mimalloc first collects (forced: this thread's heap, abandoned
-/// pages, and the arenas' expired purges), so that the line after it tells what was kept only
+/// sites report. With `collect`, mimalloc first collects (forced: this thread's heap and every
+/// scheduled purge of the arenas), so that the line after it tells what was kept only
 /// for want of a collect.
 #[cfg(windows)]
 pub fn heap_probe_log(label: &str, collect: bool) {

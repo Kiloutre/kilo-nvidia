@@ -1721,13 +1721,19 @@ fn next(screens_only: bool, asked_only: bool) -> Arc<Pending> {
             return p;
         }
         if !collected {
-            drop(queue);
-            let again = crate::mipurge::worker_idle();
-            queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-            match again {
-                None => collected = true,
+            // Decided under the lock (a thread-local read), so that a wait follows the queue's
+            // check without the lock let go in between: no wakeup is missed.
+            match crate::mipurge::worker_collect_wait() {
+                None => {
+                    collected = true;
+                    drop(queue);
+                    crate::mipurge::worker_idle();
+                    queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                }
                 // Collected less than a second ago: wait that long for work, then collect.
-                Some(wait) => queue = AVAILABLE.wait_timeout(queue, wait).unwrap_or_else(|e| e.into_inner()).0,
+                Some(wait) => {
+                    queue = AVAILABLE.wait_timeout(queue, wait).unwrap_or_else(|e| e.into_inner()).0;
+                }
             }
             continue;
         }

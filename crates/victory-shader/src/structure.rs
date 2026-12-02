@@ -104,8 +104,9 @@ const TERMINAL: u32 = u32::MAX;
 const MAX_NODES: usize = 1 << 21;
 
 /// `VICTORY_BDD_MEMO=<entries>` (read once; unset, `0` or not a number: no limit, as before):
-/// [`Bools::ite`]'s memo is emptied whenever it holds that many results, so it never grows past
-/// one table of that size. The memo is a cache of a pure function: the diagram's nodes are
+/// [`Bools::ite`]'s memo is emptied when an `ite` starts and it holds that many results, so it
+/// stays about one table of that size (one call's own results come on top; within a call each
+/// subproblem is still worked out once, so a call costs no more than before). The memo is a cache of a pure function: the diagram's nodes are
 /// hash-consed ([`Bools::mk`]), so an `ite` worked out again returns the very same node, and no
 /// result, node count or overflow changes; only the time can. Shaders near [`MAX_NODES`] made
 /// memos of 2-4 million entries (68-136 MiB a translating thread; the heap sites of a native
@@ -241,6 +242,11 @@ impl Bools {
             low_result: Option<Bool>,
         }
 
+        // Emptied (its table kept) only between calls, never in the middle of one: within a
+        // call every subproblem is still worked out once. See `memo_cap`.
+        if self.memo.len() >= self.memo_cap {
+            self.memo.clear();
+        }
         let mut pending: Vec<Branch> = Vec::new();
         'descend: loop {
             let Some(mut result) = self.known_ite(f, g, h) else {
@@ -261,10 +267,6 @@ impl Bools {
             while let Some(branch) = pending.last_mut() {
                 if let Some(low) = branch.low_result {
                     result = self.mk(branch.variable, low, result);
-                    if self.memo.len() >= self.memo_cap {
-                        // Emptied, its table kept: see `memo_cap`.
-                        self.memo.clear();
-                    }
                     self.memo.insert(branch.key, result);
                     pending.pop();
                 } else {
@@ -1633,7 +1635,6 @@ mod tests {
                 };
                 f.push(made);
             }
-            assert!(b.memo.len() <= cap.max(1));
             (f, b.nodes.clone())
         };
         let whole = run(usize::MAX);

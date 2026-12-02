@@ -85,7 +85,7 @@ pub(crate) fn worker_collect() -> u8 {
     *MODE.get_or_init(|| {
         let mode = parse_worker_collect(std::env::var("VICTORY_WORKER_COLLECT").ok().as_deref());
         if mode > 0 {
-            tracing::info!(mode, gap_ms = WORKER_GAP.as_millis() as u64,
+            tracing::info!(mode, gap_ms = u64::try_from(WORKER_GAP.as_millis()).unwrap_or(u64::MAX),
                 "pipeline workers collect their own heap when they find no work (VICTORY_WORKER_COLLECT; 1 normal, 2 forced)");
         }
         mode
@@ -112,25 +112,30 @@ std::thread_local! {
     static LAST_COLLECT: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
 }
 
-/// A pipeline worker found no work ([`worker_collect`]). Called without any lock held.
-/// `None`: done (collected now, or the switch is off). `Some(wait)`: its last collect was less
-/// than [`WORKER_GAP`] ago; the caller waits at most `wait` for work and, still finding none,
-/// calls again, so the collect after the last job of a burst is never skipped.
-pub(crate) fn worker_idle() -> Option<std::time::Duration> {
-    worker_idle_with(worker_collect())
-}
-
-fn worker_idle_with(mode: u8) -> Option<std::time::Duration> {
-    if mode == 0 {
+/// A pipeline worker found no work ([`worker_collect`]): `Some(wait)` while its last collect
+/// was less than [`WORKER_GAP`] ago (the caller waits at most `wait` for work and asks again,
+/// so the collect after the last job of a burst is never skipped); `None` when it is due (the
+/// caller then calls [`worker_idle`]) or the switch is off. Reads only a thread-local: callable
+/// under the queue's lock.
+pub(crate) fn worker_collect_wait() -> Option<std::time::Duration> {
+    if worker_collect() == 0 {
         return None;
     }
-    let now = std::time::Instant::now();
-    if let Some(last) = LAST_COLLECT.get() {
-        let since = now.duration_since(last);
-        if since < WORKER_GAP {
-            return Some(WORKER_GAP - since);
-        }
+    let since = LAST_COLLECT.get()?.elapsed();
+    (since < WORKER_GAP).then(|| WORKER_GAP - since)
+}
+
+/// The idle worker's collect ([`worker_collect`]'s mode; nothing when off). Called without
+/// any lock held.
+pub(crate) fn worker_idle() {
+    worker_idle_with(worker_collect());
+}
+
+fn worker_idle_with(mode: u8) {
+    if mode == 0 {
+        return;
     }
+    let began = std::time::Instant::now();
     if mode == 2 {
         collect_forced();
     } else {
@@ -138,9 +143,9 @@ fn worker_idle_with(mode: u8) -> Option<std::time::Duration> {
     }
     let done = std::time::Instant::now();
     LAST_COLLECT.set(Some(done));
-    WORKER_COLLECTS[0].fetch_add(done.duration_since(now).as_micros() as u64, Ordering::Relaxed);
+    let us = u64::try_from(done.duration_since(began).as_micros()).unwrap_or(u64::MAX);
+    WORKER_COLLECTS[0].fetch_add(us, Ordering::Relaxed);
     WORKER_COLLECTS[1].fetch_add(1, Ordering::Relaxed);
-    None
 }
 
 /// At the sweep, on the submitting thread: its heap collected (with the switch), and every
@@ -185,8 +190,8 @@ pub(crate) fn collect() {
 }
 
 /// A forced collect of the calling thread's heap: its free lists, the pages other threads freed
-/// into, abandoned pages it can take, and every purge scheduled in the arenas, due or not
-/// (the offline probe, `crate::heap_probe_log`).
+/// into, its retired and full pages with nothing used, and every purge scheduled in the arenas,
+/// due or not, program-wide (`VICTORY_WORKER_COLLECT=2`, the offline probe).
 pub(crate) fn collect_forced() {
     // SAFETY: as in `collect`.
     unsafe { mi_collect(true) };
@@ -260,6 +265,7 @@ mod tests {
     /// bytes at each step. (The real workload: `victory translate` with `VICTORY_HEAP_COUNT=1`,
     /// whose probe lines say the same steps; see [`worker_collect`].)
     #[test]
+    #[ignore = "measures process-wide memory (a few hundred MB, 4 s): run alone, --ignored --test-threads=1"]
     fn idle_workers_own_forced_collects_give_back_what_they_freed() {
         use std::sync::{Arc, Barrier, Mutex, mpsc};
         const WORKERS: usize = 4;
@@ -289,7 +295,7 @@ mod tests {
                             let block = vec![i as u8; 32 + (i as usize % 13) * 96];
                             if i % 12 == 0 {
                                 // Freed by whichever worker takes it.
-                                let mut pool = shared.lock().unwrap();
+                                let mut pool = shared.lock().unwrap_or_else(|e| e.into_inner());
                                 pool.push(block);
                                 if pool.len() > 2_000 {
                                     pool.drain(..1_000);
@@ -309,7 +315,8 @@ mod tests {
                         1 => collect(),
                         2 => {
                             LAST_COLLECT.set(None);
-                            assert_eq!(worker_idle_with(2), None);
+                            assert_eq!(worker_collect_wait(), None);
+                            worker_idle_with(2);
                         }
                         _ => break,
                     }
@@ -318,7 +325,7 @@ mod tests {
             }));
         }
         done.wait();
-        shared.lock().unwrap().clear();
+        shared.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let wait = || std::thread::sleep(std::time::Duration::from_millis(1300));
         let step = |n: u8| {
             for s in &steps {
