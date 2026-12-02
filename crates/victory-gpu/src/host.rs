@@ -8303,6 +8303,7 @@ mod panel;
 pub(crate) mod place;
 mod pacing;
 mod recycle;
+mod refresh_steps;
 
 /// A buffer of at least `size` bytes for one recording of a list: taken
 /// again from [`recycle`] (`VICTORY_BUFFER_POOL=1`) or made by `make`. Its
@@ -13915,6 +13916,9 @@ impl HostList {
         let (mut us, mut bytes) = (std::time::Duration::ZERO, 0u64);
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
+        if refresh_steps::on() {
+            refresh_steps::list(self.deferred().copies.iter());
+        }
         for (i, step) in self.deferred().copies.iter().enumerate() {
             // The refreshes in front, on the kept threads, waited for first
             // where this step needs them done (`VICTORY_REFRESH_ASYNC`).
@@ -14309,6 +14313,7 @@ fn submit_split_line(frames: f64) {
         ms[14],
         ms[15],
     );
+    refresh_steps::line(frames);
     refresh_async_line(frames);
     refresh_kinds_line(frames);
     let g = crate::watch::guard_parts();
