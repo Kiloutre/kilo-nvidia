@@ -799,7 +799,7 @@ mod tests {
         .unwrap();
         assert!(!off.windows);
         assert_eq!(off.cut_reserve, 8192 * MIB);
-        assert_eq!(off, Settings { windows: false, cut_reserve: 8192 * MIB, ..Settings::default() });
+        assert_eq!(off, Settings { windows: false, cut_reserve: 8192 * MIB, ..before() });
     }
 
     #[test]
@@ -886,7 +886,7 @@ mod tests {
         assert!(!Settings::default().move_held);
         let on = settings_from(env(&[("VICTORY_CARD_BUFFERS_ADAPTIVE", "1"), ("VICTORY_CARD_BUFFERS_ADAPTIVE_MOVE", "1")])).unwrap();
         assert!(on.move_held);
-        assert_eq!(on, Settings { move_held: true, ..Settings::default() });
+        assert_eq!(on, Settings { move_held: true, ..before() });
         // Not with the switch itself turned off.
         assert_eq!(settings_from(env(&[("VICTORY_CARD_BUFFERS_ADAPTIVE", "0"), ("VICTORY_CARD_BUFFERS_ADAPTIVE_MOVE", "1")])), None);
     }

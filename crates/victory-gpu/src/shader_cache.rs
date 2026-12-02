@@ -1083,6 +1083,9 @@ mod tests {
         // and its tests'.
         const NOT_TRANSLATION: &[&str] = &[
             "VICTORY_WAVE_WHY",
+            // Caps the lane-mask diagram's memo (memory only): the same nodes, the same
+            // output (heapowners: 14,592 shaders hashed the same at every cap tried).
+            "VICTORY_BDD_MEMO",
             "VICTORY_HW_RT_WHY",
             "VICTORY_KNOWN_SHADERS",
             "VICTORY_FOLD_DUMP",
