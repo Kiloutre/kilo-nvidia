@@ -73,10 +73,15 @@ pub(crate) enum Owner {
     /// The shared buffer of zeros textures are cleared from, with those it outgrew while they are
     /// kept (`texture::shared_zeros_bytes`, `VICTORY_SHARED_ZEROS_LET_GO`).
     SharedZeros,
+    /// DLSS's own resources, measured: the growth of the card's use (DXGI local) across the
+    /// evaluate that made them after the last change of mode, size or network
+    /// ([`dlss_made`]; 0 after the title's upscaler is destroyed). Allocations other threads made
+    /// during that call land in it too.
+    DlssMeasured,
 }
 
 impl Owner {
-    pub(crate) const ALL: [Owner; 17] = [
+    pub(crate) const ALL: [Owner; 18] = [
         Owner::TexturesFilled,
         Owner::TextureTiles,
         Owner::TexturesWritten,
@@ -94,6 +99,7 @@ impl Owner {
         Owner::SwapChain,
         Owner::ViewHeaps,
         Owner::SharedZeros,
+        Owner::DlssMeasured,
     ];
 
     /// The key the line gives it.
@@ -116,6 +122,7 @@ impl Owner {
             Owner::SwapChain => "swap_chain",
             Owner::ViewHeaps => "view_heaps",
             Owner::SharedZeros => "shared_zeros",
+            Owner::DlssMeasured => "dlss_measured",
         }
     }
 }
@@ -329,8 +336,8 @@ fn shared_walk() {
     }
 }
 
-/// The owners counted only here: the swap chain, the view heaps.
-static OWN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// The owners counted only here: the swap chain, the view heaps, DLSS as measured.
+static OWN: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Whether the census is on (`VICTORY_VRAM_CENSUS=1`), read once.
 pub(crate) fn on() -> bool {
@@ -346,6 +353,26 @@ pub(crate) fn swap_chain(width: u32, height: u32, format: u32, buffers: u32) {
 /// A shader-visible descriptor heap of `bytes` was made.
 pub(crate) fn view_heap_made(bytes: u64) {
     OWN[1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// DLSS's resources across the evaluate that made them: the card's use `before` and `after` it.
+/// What it measures is the growth, none if the use fell ([`dlss_grown`]).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn dlss_made(before: u64, after: u64) {
+    OWN[2].store(dlss_grown(before, after), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// DLSS let go of its resources (the title's upscaler was destroyed).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn dlss_freed() {
+    OWN[2].store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The card's use grown from `before` to `after`; 0 if it fell (DLSS let an old set go in the
+/// same call, or another thread let memory go).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn dlss_grown(before: u64, after: u64) -> u64 {
+    after.saturating_sub(before)
 }
 
 /// Host textures this large and larger are noted for the largest list.
@@ -406,6 +433,7 @@ fn parts() -> Vec<(Owner, u64)> {
                 Owner::SwapChain => OWN[0].load(Relaxed),
                 Owner::ViewHeaps => OWN[1].load(Relaxed),
                 Owner::SharedZeros => crate::texture::shared_zeros_bytes(),
+                Owner::DlssMeasured => OWN[2].load(Relaxed),
             };
             (owner, bytes)
         })
@@ -514,6 +542,14 @@ mod tests {
         let over = line(&[(Owner::Windows, 10 * MIB)], 20 * MIB, 4 * MIB, 0, &[]);
         assert!(over.contains("counted by owner 10, not counted -6 (-150.0 % of the use);"), "{over}");
         assert!(over.ends_with("largest 0:"), "{over}");
+    }
+
+    /// What DLSS is counted as: the growth across the evaluate that made its resources.
+    #[test]
+    fn dlss_is_the_growth_across_its_evaluate() {
+        assert_eq!(dlss_grown(12_000 * MIB, 12_180 * MIB), 180 * MIB);
+        assert_eq!(dlss_grown(12_180 * MIB, 12_000 * MIB), 0);
+        assert_eq!(dlss_grown(0, 0), 0);
     }
 
     #[test]

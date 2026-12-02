@@ -2335,8 +2335,29 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
         .collect();
     let mut inputs: Vec<*const abi::BaseStructure> = vec![std::ptr::from_ref(&viewport.base)];
     inputs.extend(tags.iter_mut().map(|t| std::ptr::from_ref(&t.base)));
+    // The census (`VICTORY_VRAM_CENSUS=1`): DLSS makes its resources in the evaluate after a
+    // change of mode, size or network; the card's use across that call is what they take.
+    let census = (changed || preset_changed) && crate::vramcensus::on();
+    let before = census.then(|| crate::host::host().and_then(|h| h.video_memory())).flatten();
     // SAFETY: an open command list; inputs that live through the call.
     let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token, inputs.as_ptr(), inputs.len() as u32, list) };
+    if let Some([_, before, ..]) = before
+        && let Some([_, after, ..]) = crate::host::host().and_then(|h| h.video_memory())
+    {
+        crate::vramcensus::dlss_made(before, after);
+        tracing::info!(
+            target: "victory_gpu::vramcensus",
+            "VRAM census: DLSS evaluated after a change (mode {mode}, render {}x{}, output {}x{}): the card's own use went from {} to {} MB across the call ({}{} MB, counted as dlss_measured)",
+            camera.render[0],
+            camera.render[1],
+            output[0],
+            output[1],
+            before >> 20,
+            after >> 20,
+            if after < before { "-" } else { "+" },
+            after.abs_diff(before) >> 20
+        );
+    }
     let Some(over_budget) = evaluated(code) else {
         return Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)));
     };
@@ -2365,6 +2386,7 @@ pub fn upscaler_destroyed(context: usize) {
     // SAFETY: our viewport; nothing that names it is in flight.
     let code = unsafe { (sl.free_resources)(abi::FEATURE_DLSS, &viewport) };
     calls.last = None;
+    crate::vramcensus::dlss_freed();
     tracing::info!(code, result = abi::result_name(code), "DLSS: the title's upscaler was destroyed; DLSS let go of its resources");
 }
 
