@@ -264,11 +264,35 @@ pub(crate) fn ahead_snapshot_into(out: &mut Vec<(usize, usize)>) {
     out.extend_from_slice(&journal().ahead);
 }
 
+/// Whether a multi-page look at the write epochs passes a group of 16 pages
+/// (1 MiB) on the group's newest epoch without reading its pages
+/// (`VICTORY_NOTE_BLOCKS=1`; off by default: page by page, as before). The
+/// groups' newest epochs are kept in every build; this only reads them.
+fn note_blocks_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::live_once!("VICTORY_NOTE_BLOCKS", ON, |live| crate::live::var_os(&live, "VICTORY_NOTE_BLOCKS").is_some_and(|v| v == "1"))
+}
+
 /// 3-level lock-free page-write epoch table mirroring [`Journal::written`] for 128 TiB of 64 KiB pages.
 /// Level 0: 32,768 × 4 GiB; Level 1: 64 × 64 MiB; Level 2: 1,024 × 64 KiB.
 struct PageEpochs([std::sync::atomic::AtomicPtr<EpochMid>; PageEpochs::L0_LEN]);
 
-type EpochLeaf = [std::sync::atomic::AtomicU64; PageEpochs::L2_LEN];
+/// A leaf: the page epochs, and the newest epoch of each group of
+/// [`PageEpochs::GROUP`] pages (raised before the page's, so it is never below
+/// any of them; read only with [`note_blocks_on`]).
+struct EpochLeaf {
+    pages: [std::sync::atomic::AtomicU64; PageEpochs::L2_LEN],
+    groups: [std::sync::atomic::AtomicU64; PageEpochs::L2_LEN >> PageEpochs::G_SHIFT],
+}
+
+impl EpochLeaf {
+    const fn new() -> Self {
+        Self {
+            pages: [const { std::sync::atomic::AtomicU64::new(0) }; PageEpochs::L2_LEN],
+            groups: [const { std::sync::atomic::AtomicU64::new(0) }; PageEpochs::L2_LEN >> PageEpochs::G_SHIFT],
+        }
+    }
+}
 type EpochMid = [std::sync::atomic::AtomicPtr<EpochLeaf>; PageEpochs::L1_LEN];
 
 impl PageEpochs {
@@ -277,6 +301,8 @@ impl PageEpochs {
     const L2_LEN: usize = 1 << 10;
     const L1_SHIFT: usize = 10;
     const L0_SHIFT: usize = 16;
+    /// Pages a group of a leaf holds: 16, 1 MiB.
+    const G_SHIFT: usize = 4;
     const MAX_PAGES: usize = Self::L0_LEN * Self::L1_LEN * Self::L2_LEN;
 
     const fn new() -> Self {
@@ -307,7 +333,7 @@ impl PageEpochs {
         let slot1 = &mid[l1];
         let mut leaf_ptr = slot1.load(Acquire);
         if leaf_ptr.is_null() {
-            let fresh = Box::into_raw(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; Self::L2_LEN]));
+            let fresh = Box::into_raw(Box::new(EpochLeaf::new()));
             match slot1.compare_exchange(std::ptr::null_mut(), fresh, AcqRel, Acquire) {
                 Ok(_) => leaf_ptr = fresh,
                 Err(existing) => {
@@ -320,10 +346,19 @@ impl PageEpochs {
         // SAFETY: `leaf_ptr` is non-null and permanently allocated.
         // Exclusive `JOURNAL` write lock serializes writers; plain Release store avoids x86 CAS loop.
         let leaf = unsafe { &*leaf_ptr };
-        leaf[page & (Self::L2_LEN - 1)].store(now, Release);
+        // The group's newest first: a reader that skips the group on it has
+        // read it before this page's epoch is in, and so before the write.
+        leaf.groups[(page & (Self::L2_LEN - 1)) >> Self::G_SHIFT].fetch_max(now, AcqRel);
+        leaf.pages[page & (Self::L2_LEN - 1)].store(now, Release);
     }
 
     fn all_within(&self, first: usize, last: usize, taken: &[std::sync::atomic::AtomicU64], ranged: u64) -> bool {
+        self.all_within_by(first, last, taken, ranged, note_blocks_on())
+    }
+
+    /// [`Self::all_within`]; with `groups`, a group of pages whose newest
+    /// epoch is not after `ranged` is passed without reading its pages.
+    fn all_within_by(&self, first: usize, last: usize, taken: &[std::sync::atomic::AtomicU64], ranged: u64, groups: bool) -> bool {
         use std::sync::atomic::Ordering::Acquire;
         if last > Self::MAX_PAGES {
             return false;
@@ -347,7 +382,7 @@ impl PageEpochs {
             }
             // SAFETY: non-null and permanently allocated.
             let leaf = unsafe { &*leaf_ptr };
-            let w = leaf[first & (Self::L2_LEN - 1)].load(Acquire);
+            let w = leaf.pages[first & (Self::L2_LEN - 1)].load(Acquire);
             return w <= t;
         }
         if ranged == 0 && taken.iter().any(|at| at.load(Acquire) == 0) {
@@ -375,14 +410,21 @@ impl PageEpochs {
                 // SAFETY: non-null and permanently allocated.
                 let leaf = unsafe { &*leaf_ptr };
                 while page < l1_end {
-                    let w = leaf[page & (Self::L2_LEN - 1)].load(Acquire);
-                    if w != 0 {
-                        let t = taken[page - first].load(Acquire).max(ranged);
-                        if w > t {
-                            return false;
-                        }
+                    let g_end = (((page >> Self::G_SHIFT) + 1) << Self::G_SHIFT).min(l1_end);
+                    if groups && leaf.groups[(page & (Self::L2_LEN - 1)) >> Self::G_SHIFT].load(Acquire) <= ranged {
+                        page = g_end;
+                        continue;
                     }
-                    page += 1;
+                    while page < g_end {
+                        let w = leaf.pages[page & (Self::L2_LEN - 1)].load(Acquire);
+                        if w != 0 {
+                            let t = taken[page - first].load(Acquire).max(ranged);
+                            if w > t {
+                                return false;
+                            }
+                        }
+                        page += 1;
+                    }
                 }
             }
         }
@@ -408,7 +450,7 @@ impl PageEpochs {
             }
             // SAFETY: non-null and permanently allocated.
             let leaf = unsafe { &*leaf_ptr };
-            let w = leaf[first & (Self::L2_LEN - 1)].load(Acquire);
+            let w = leaf.pages[first & (Self::L2_LEN - 1)].load(Acquire);
             return if w != 0 { vec![(first, w)] } else { Vec::new() };
         }
         let mut out = Vec::new();
@@ -434,7 +476,7 @@ impl PageEpochs {
                 // SAFETY: non-null and permanently allocated.
                 let leaf = unsafe { &*leaf_ptr };
                 while page < l1_end {
-                    let w = leaf[page & (Self::L2_LEN - 1)].load(Acquire);
+                    let w = leaf.pages[page & (Self::L2_LEN - 1)].load(Acquire);
                     if w != 0 {
                         out.push((page, w));
                     }
@@ -446,6 +488,12 @@ impl PageEpochs {
     }
 
     fn any_after(&self, first: usize, last: usize, since: u64) -> bool {
+        self.any_after_by(first, last, since, note_blocks_on())
+    }
+
+    /// [`Self::any_after`]; with `groups`, a group whose newest epoch is not
+    /// after `since` is passed without reading its pages.
+    fn any_after_by(&self, first: usize, last: usize, since: u64, groups: bool) -> bool {
         use std::sync::atomic::Ordering::Acquire;
         if first >= last || last > Self::MAX_PAGES {
             return false;
@@ -464,7 +512,7 @@ impl PageEpochs {
             }
             // SAFETY: non-null and permanently allocated.
             let leaf = unsafe { &*leaf_ptr };
-            return leaf[first & (Self::L2_LEN - 1)].load(Acquire) > since;
+            return leaf.pages[first & (Self::L2_LEN - 1)].load(Acquire) > since;
         }
         let mut page = first;
         while page < last {
@@ -488,10 +536,17 @@ impl PageEpochs {
                 // SAFETY: non-null and permanently allocated.
                 let leaf = unsafe { &*leaf_ptr };
                 while page < l1_end {
-                    if leaf[page & (Self::L2_LEN - 1)].load(Acquire) > since {
-                        return true;
+                    let g_end = (((page >> Self::G_SHIFT) + 1) << Self::G_SHIFT).min(l1_end);
+                    if groups && leaf.groups[(page & (Self::L2_LEN - 1)) >> Self::G_SHIFT].load(Acquire) <= since {
+                        page = g_end;
+                        continue;
                     }
-                    page += 1;
+                    while page < g_end {
+                        if leaf.pages[page & (Self::L2_LEN - 1)].load(Acquire) > since {
+                            return true;
+                        }
+                        page += 1;
+                    }
                 }
             }
         }
@@ -4892,6 +4947,73 @@ mod parts_tests {
         let one = [AtomicU64::new(11)];
         assert!(!table.all_within(high, high + 1, &one, 0));
         assert!(table.all_within(high, high + 1, &one, 12));
+    }
+
+    /// `VICTORY_NOTE_BLOCKS`: the group walk answers as the page walk and as a
+    /// plain model, over random note sets (epochs out of order too) and random
+    /// ranges across group, leaf and level-0 bounds.
+    #[test]
+    fn page_epochs_groups_answer_as_pages() {
+        use std::sync::atomic::AtomicU64;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let bases = [0usize, 1000, (1 << 16) - 40, 5 << 10];
+        let (mut checked, mut skipped_some) = (0u32, 0u32);
+        for round in 0..60 {
+            let table = PageEpochs::new();
+            let mut model = std::collections::HashMap::<usize, u64>::new();
+            let base = bases[round % bases.len()];
+            let span = 2200usize;
+            let notes = 1 + (next() % 40) as usize;
+            for _ in 0..notes {
+                let page = base + (next() as usize % span);
+                let now = 1 + next() % 50;
+                table.set(page, now);
+                let e = model.entry(page).or_insert(0);
+                // The table keeps the last epoch noted, as `Journal::note` does.
+                *e = now;
+            }
+            for _ in 0..200 {
+                let first = base + (next() as usize % span);
+                let len = 1 + (next() as usize % 300);
+                let last = (first + len).min(base + span);
+                if last <= first {
+                    continue;
+                }
+                let flat = next() % 3 == 0;
+                let taken: Vec<AtomicU64> = (first..last)
+                    .map(|_| AtomicU64::new(if flat { 25 } else { next() % 55 }))
+                    .collect();
+                let ranged = if next() % 2 == 0 { 0 } else { next() % 55 };
+                let since = next() % 55;
+                let want_within = (ranged != 0 || taken.iter().all(|t| t.load(std::sync::atomic::Ordering::Relaxed) != 0))
+                    && (first..last).all(|p| {
+                        let w = model.get(&p).copied().unwrap_or(0);
+                        w == 0 || w <= taken[p - first].load(std::sync::atomic::Ordering::Relaxed).max(ranged)
+                    });
+                let want_after = (first..last).any(|p| model.get(&p).copied().unwrap_or(0) > since);
+                if last == first + 1 {
+                    // The single-page path never reads the groups.
+                    assert_eq!(table.all_within_by(first, last, &taken, ranged, true), table.all_within_by(first, last, &taken, ranged, false));
+                    continue;
+                }
+                assert_eq!(table.all_within_by(first, last, &taken, ranged, false), want_within, "pages {first}..{last} ranged {ranged}");
+                assert_eq!(table.all_within_by(first, last, &taken, ranged, true), want_within, "groups {first}..{last} ranged {ranged}");
+                assert_eq!(table.any_after_by(first, last, since, false), want_after, "pages after {first}..{last} since {since}");
+                assert_eq!(table.any_after_by(first, last, since, true), want_after, "groups after {first}..{last} since {since}");
+                checked += 1;
+                if want_within && model.keys().any(|&p| p >= first && p < last) {
+                    skipped_some += 1;
+                }
+            }
+        }
+        assert!(checked > 5000, "{checked}");
+        assert!(skipped_some > 100, "{skipped_some}");
     }
 }
 
