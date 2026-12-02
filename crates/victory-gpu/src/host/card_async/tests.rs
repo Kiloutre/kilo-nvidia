@@ -509,6 +509,36 @@ fn rounds_differing(a: &[CompareRound], b: &[CompareRound]) -> Vec<usize> {
     a.iter().zip(b).enumerate().filter(|(_, (x, y))| x != y).map(|(i, _)| i).collect()
 }
 
+/// What differs in round `r` of `b` from `a`: per copy, the card side's first differing byte and
+/// count, the hashes' first differing byte and count; and the compare's results that differ.
+fn describe_round(a: &[CompareRound], b: &[CompareRound], r: usize) -> String {
+    let first = |x: &[u8], y: &[u8]| {
+        let n = x.iter().zip(y).filter(|(p, q)| p != q).count();
+        (n > 0).then(|| (x.iter().zip(y).position(|(p, q)| p != q).unwrap(), n))
+    };
+    let mut out = Vec::new();
+    for (copy, (x, y)) in a[r].0.iter().zip(&b[r].0).enumerate() {
+        if let Some((at, n)) = first(&x.0, &y.0) {
+            out.push(format!("copy {copy} card side: {n} bytes from {at:#x}"));
+        }
+        if let Some((at, n)) = first(&x.1, &y.1) {
+            out.push(format!("copy {copy} hashes: {n} bytes from {at:#x}"));
+        }
+    }
+    let results: Vec<String> = a[r]
+        .1
+        .iter()
+        .zip(&b[r].1)
+        .enumerate()
+        .filter(|(_, (p, q))| p != q)
+        .map(|(i, (p, q))| format!("#{i} {p:#x}/{q:#x}"))
+        .collect();
+    if !results.is_empty() || a[r].1.len() != b[r].1.len() {
+        out.push(format!("results ({} and {}): {}", a[r].1.len(), b[r].1.len(), results.join(" ")));
+    }
+    out.join("; ")
+}
+
 /// The oracle of `VICTORY_CARD_COPY_ASYNC=2`: with the compare noted on the submitting thread and
 /// recorded and put behind the submission's lists by the recording thread, the card sides, the
 /// hashes of their pieces and the compare's results are byte for byte those of levels 0 and 1,
@@ -535,7 +565,8 @@ fn handed_over_compares_find_the_same_pieces_and_the_mutants_are_caught() {
     assert!(flagged > 0 && unflagged > 0, "the rounds flag some pieces and not others ({flagged} and {unflagged})");
     for level in [1usize, 2, 3, 4] {
         let wrong = rounds_differing(&runs[0], &runs[level]);
-        assert!(wrong.is_empty(), "level {level}: rounds {wrong:?} differ from level 0");
+        let what: Vec<String> = wrong.iter().map(|&r| format!("round {r}: {}", describe_round(&runs[0], &runs[level], r))).collect();
+        assert!(wrong.is_empty(), "level {level}: rounds {wrong:?} differ from level 0: {}", what.join(" | "));
     }
     eprintln!(
         "compare oracle: {ROUNDS} rounds x {} copies, levels 0, 1, 2, 3 and 4 byte-exact (card sides, hashes, {} results: {flagged} \
@@ -588,7 +619,12 @@ fn joined_and_handed_over_sends_byte_exact_and_ordered_and_the_mutant_is_caught(
             compare_rounds_ahead(host, &set, &SIZES, SEED, ROUNDS, if level == 4 { 2 } else { level }, 5, Some(true));
         send::TAKE_NTA.store(false, Ordering::Relaxed);
         let wrong = rounds_differing(&reference, &got);
-        assert!(wrong.is_empty(), "join on, level {level}: rounds {wrong:?} differ from level 0 without the join");
+        let what: Vec<String> = wrong.iter().map(|&r| format!("round {r}: {}", describe_round(&reference, &got, r))).collect();
+        assert!(
+            wrong.is_empty(),
+            "join on, level {level}: rounds {wrong:?} differ from level 0 without the join: {}",
+            what.join(" | ")
+        );
         if level == 0 {
             // Joined: a reader ahead of the submission's call sees the previous round's end.
             let early: Vec<usize> =
