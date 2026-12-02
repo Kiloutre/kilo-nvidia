@@ -20794,6 +20794,16 @@ mod refresh_tests {
     /// never taken goes up whole.
     #[test]
     fn only_what_differs_goes_up() {
+        // Whole pages, as this test has them: `VICTORY_TAKE_BLOCKS=1` in the
+        // environment would send only the 4 KiB that differ (its own oracle).
+        let was = crate::shadow::TAKE_BLOCKS_IN_TEST.replace(Some(false));
+        struct Back(Option<bool>);
+        impl Drop for Back {
+            fn drop(&mut self) {
+                crate::shadow::TAKE_BLOCKS_IN_TEST.set(self.0);
+            }
+        }
+        let _back = Back(was);
         let region = title(4 * PAGE, true);
         let data = memory(4 * PAGE);
         let copy = Shadow::unbacked(region as u64, data, (4 * PAGE) as u64, true);
