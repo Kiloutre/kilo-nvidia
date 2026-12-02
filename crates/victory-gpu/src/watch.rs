@@ -7975,6 +7975,11 @@ mod beside_parts_tests {
         // SAFETY: the view and section `view` made.
         unsafe {
             UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut _ });
+        }
+        // Before the handle can be another's: our own view of it goes.
+        crate::title_memory_section_gone(section);
+        // SAFETY: as above.
+        unsafe {
             CloseHandle(section as *mut std::ffi::c_void);
         }
     }
@@ -8004,7 +8009,8 @@ mod beside_parts_tests {
         for mode in 0..3 {
             let mut seed = 0x9e37_79b9_7f4a_7c15u64 ^ mode as u64;
             let (section, one) = view(SIZE);
-            let mut side = vec![0u8; SIZE];
+            // (Never let go, as the copy is: `Shadow::unbacked`.)
+            let side: &'static mut [u8] = Box::leak(vec![0u8; SIZE].into_boxed_slice());
             let data = side.as_mut_ptr() as usize;
             let copy = crate::shadow::Shadow::unbacked(one as u64, side.as_mut_ptr(), SIZE as u64, false);
             // SAFETY: the view, readable whether guarded or not; and the copy's bytes.
@@ -8128,7 +8134,8 @@ mod beside_parts_tests {
         const FRAMES: usize = 60;
         let _one = one_view_test();
         let _copies = Copies(crate::titlewrite::ON_IN_TEST.replace(true));
-        let mut sides: Vec<Vec<u8>> = (0..COPIES).map(|_| vec![0u8; SIZE]).collect();
+        // (Never let go, as the copies are: `Shadow::unbacked`.)
+        let sides: &'static mut [Vec<u8>] = Box::leak((0..COPIES).map(|_| vec![0u8; SIZE]).collect::<Vec<_>>().into_boxed_slice());
         let views: Vec<(usize, usize)> = (0..COPIES).map(|_| view(SIZE)).collect();
         let copies: Vec<_> = views
             .iter()
