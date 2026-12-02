@@ -5015,6 +5015,44 @@ mod parts_tests {
         assert!(checked > 5000, "{checked}");
         assert!(skipped_some > 100, "{skipped_some}");
     }
+
+    /// `VICTORY_NOTE_BLOCKS` timed natively: multi-page looks over a leaf with
+    /// 3 % of its pages noted, page walk against group walk, taken whole
+    /// (`ranged` after every note) and page by page (`ranged` 0).
+    #[test]
+    fn page_epochs_groups_bench() {
+        use std::sync::atomic::AtomicU64;
+        let table = PageEpochs::new();
+        let base = 7usize << 10;
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..31 {
+            table.set(base + (next() as usize % 1024), 1 + next() % 40);
+        }
+        let taken: Vec<AtomicU64> = (0..1024).map(|_| AtomicU64::new(45)).collect();
+        for len in [16usize, 64, 256, 1024] {
+            for ranged in [0u64, 50] {
+                let mut line = format!("note-blocks bench: {len:>4} pages, ranged {ranged:>2}:");
+                for groups in [false, true] {
+                    let rounds = 2_000_000 / len;
+                    let t = std::time::Instant::now();
+                    let mut yes = 0usize;
+                    for r in 0..rounds {
+                        let first = base + (r * 16) % (1024 - len + 1);
+                        yes += usize::from(table.all_within_by(first, first + len, &taken[..len], std::hint::black_box(ranged), groups));
+                    }
+                    let ns = t.elapsed().as_nanos() as f64 / rounds as f64;
+                    line += &format!(" {} {ns:.1} ns/look ({yes} within)", if groups { "groups" } else { "pages" });
+                }
+                println!("{line}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
