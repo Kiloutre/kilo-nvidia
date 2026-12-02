@@ -1657,6 +1657,8 @@ const INTEGRATION_CANDIDATES: &[(&str, &str)] = &[
     ("VICTORY_LIST_LAZY", "1"),
     // landing5 (live): a refresh within one its list noted already is left out of the list
     ("VICTORY_COVERED_REFRESH", "1"),
+    // preludebeside (live): a submission's preludes recorded by the kept threads beside its preparing
+    ("VICTORY_PRELUDE_BESIDE", "0"),
 ];
 
 /// [`INTEGRATION_CANDIDATES`] as `NAME=value` (`NAME=[default]` when unset), from `value` (an
@@ -2063,6 +2065,7 @@ mod tests {
         assert!(line.contains("VICTORY_SPARSE_LET_GO=[1]"), "{line}");
         assert!(line.contains("VICTORY_SUBMIT_SPLIT=[1]"), "{line}");
         assert!(line.contains("VICTORY_BDD_MEMO=[1048576]"), "{line}");
+        assert!(line.contains("VICTORY_PRELUDE_BESIDE=[0]"), "{line}");
         assert_eq!(line.split(' ').count(), super::INTEGRATION_CANDIDATES.len());
     }
 
@@ -8309,6 +8312,7 @@ pub use menu::{settings_pad_capture, settings_pad_key};
 mod panel;
 pub(crate) mod place;
 mod pacing;
+mod prelude_beside;
 mod recycle;
 mod refresh_steps;
 mod covered;
@@ -10779,6 +10783,8 @@ impl Host {
             h.firsts.iter_mut().for_each(|first| *first += 1);
         }
         let cuts: Vec<usize> = h.parts.iter().filter_map(|&n| h.firsts.get(n).copied()).collect();
+        #[cfg(test)]
+        prelude_beside::tests::sent(&h.lists);
         // SAFETY: closed lists; the fence is ours, and its value was given
         // under the submission lock, in the order of this thread's sends.
         let signalled = unsafe {
@@ -11288,6 +11294,9 @@ impl Host {
         next("submit: the lists' steps");
         batch.forwards = place::forwards(&air, runs);
         let mut pending_preludes: Vec<(usize, PreludeJob)> = Vec::new();
+        // (`VICTORY_PRELUDE_BESIDE=1`: recorded by the kept threads beside all
+        // that follows, up to the sending.)
+        let mut preludes = prelude_beside::begin(runs);
         for (run_idx, list) in runs.iter().enumerate() {
             let prelude_uploads = list.has_prelude_uploads.load(Ordering::Relaxed);
             if prelude_uploads {
@@ -11304,10 +11313,21 @@ impl Host {
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
             let uploads = list.prelude_uploads(&mut batch);
             if let Some(plan) = list.prepare_prelude(uploads, this_submission) {
-                pending_preludes.push((run_idx, PreludeJob { list: *list, plan }));
+                let job = PreludeJob { list: *list, plan };
+                match &mut preludes {
+                    Some(preludes) => {
+                        if preludes.put(run_idx, job) {
+                            preludes.hand_over();
+                        }
+                    }
+                    None => pending_preludes.push((run_idx, job)),
+                }
             }
         }
         let recorded = record_preludes(&pending_preludes);
+        if let Some(preludes) = &mut preludes {
+            preludes.hand_over();
+        }
         let mut recorded_iter = pending_preludes.into_iter().zip(recorded).peekable();
         for (run_idx, list) in runs.iter().enumerate() {
             firsts.push(lists.len());
@@ -11315,6 +11335,9 @@ impl Host {
                 && let Some(prelude) = prelude
             {
                 lists.push(Some(prelude));
+            }
+            if let Some(preludes) = &mut preludes {
+                preludes.place(run_idx, &mut lists);
             }
             lists.push(list.list.cast().ok());
         }
@@ -11387,6 +11410,10 @@ impl Host {
         // join it before `placed_copy` or the next submission mutates those CPU sides.
         if let Some(own) = take.as_ref().and_then(|t| t.own.as_ref()) {
             own.copied();
+        }
+        // Before anything is put in front of the lists, or they are handed on.
+        if let Some(preludes) = preludes {
+            preludes.join(&mut lists);
         }
         if let Some(probe) = probe {
             let finished = FINISHED.load(Ordering::Acquire);
@@ -11524,6 +11551,8 @@ impl Host {
             // With the relay, a joined send's number is published once it is
             // on the queue (`QUEUE_ORDER`): a fetch before that is ahead of it.
             let mut order = joined_as.filter(|_| relay()).map(|_| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
+            #[cfg(test)]
+            prelude_beside::tests::sent(&lists);
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;
@@ -11603,6 +11632,8 @@ impl Host {
             }
         }
         submitting(2, runs.len());
+        #[cfg(test)]
+        prelude_beside::tests::sent(&lists);
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
@@ -14325,6 +14356,7 @@ fn submit_split_line(frames: f64) {
         ms[15],
     );
     refresh_steps::line(frames);
+    prelude_beside::line(frames);
     refresh_async_line(frames);
     refresh_kinds_line(frames);
     let g = crate::watch::guard_parts();

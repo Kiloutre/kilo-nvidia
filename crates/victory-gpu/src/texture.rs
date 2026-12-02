@@ -1695,6 +1695,13 @@ fn prelude_recheck() -> bool {
 }
 
 impl PreludeUpload {
+    /// For tests: of the title's texture `resource` into its host copy.
+    #[cfg(test)]
+    pub(crate) fn for_test(resource: This, copy: Arc<crate::resource::HostTexture>) -> Option<PreludeUpload> {
+        let staging = staging(resource, &copy, 0)?;
+        Some(PreludeUpload { staging, copy, on_demand: None, resource: resource as usize })
+    }
+
     /// The staging buffer, for the submission's check (`Step::Texture`).
     pub(crate) fn staging(&self) -> Arc<Staging> {
         self.staging.clone()

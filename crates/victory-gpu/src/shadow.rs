@@ -4704,6 +4704,19 @@ pub(crate) fn run_beside(jobs: Vec<Box<dyn FnOnce() + Send>>) -> Beside {
     Beside(Some(queued(jobs, 0)))
 }
 
+/// `job` put on the kept threads' queue, for one of them that is idle (or
+/// for a thread that takes jobs off the queue, [`Beside`]). Nobody waits for
+/// it, and it may run late: it holds what it needs, and does not panic.
+pub(crate) fn run_detached(job: Box<dyn FnOnce() + Send>) {
+    let workers = workers();
+    {
+        let mut q = workers.queue.lock().unwrap_or_else(|e| e.into_inner());
+        workers.there.fetch_add(1, Ordering::AcqRel);
+        q.jobs.push_back(job);
+    }
+    workers.more.notify_one();
+}
+
 /// The kept threads there are (0: none, all work is done by the caller).
 pub(crate) fn kept_threads() -> usize {
     wide_threads()

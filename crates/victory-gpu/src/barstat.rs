@@ -92,8 +92,51 @@ pub(crate) unsafe fn rb(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESO
             }
         }
     }
+    #[cfg(test)]
+    seen::note(list, barriers);
     // SAFETY: the caller's.
     unsafe { list.ResourceBarrier(barriers) };
+}
+
+/// For tests: the barriers recorded, by list, while something looks.
+#[cfg(test)]
+pub(crate) mod seen {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::core::Interface;
+
+    /// A barrier: its type, its resource, and the states a transition goes
+    /// from and to (else 0).
+    pub(crate) type Barrier = (i32, usize, i32, i32);
+
+    /// By list, its calls in order.
+    pub(crate) type Calls = HashMap<usize, Vec<Vec<Barrier>>>;
+
+    pub(crate) static SEEN: Mutex<Option<Calls>> = Mutex::new(None);
+
+    /// What tells a list apart, as whatever interface it is held.
+    pub(crate) fn name(list: &impl Interface) -> usize {
+        list.cast::<windows::core::IUnknown>().expect("every object is one").as_raw() as usize
+    }
+
+    pub(super) fn note(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESOURCE_BARRIER]) {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(calls) = seen.as_mut() else { return };
+        let raw = |r: &Option<ID3D12Resource>| r.as_ref().map_or(0, |r| r.as_raw() as usize);
+        // SAFETY: the type says which member is set.
+        let one = |b: &D3D12_RESOURCE_BARRIER| unsafe {
+            match b.Type {
+                D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
+                    let t = &b.Anonymous.Transition;
+                    (b.Type.0, raw(&t.pResource), t.StateBefore.0, t.StateAfter.0)
+                }
+                D3D12_RESOURCE_BARRIER_TYPE_ALIASING => (b.Type.0, raw(&b.Anonymous.Aliasing.pResourceAfter), 0, 0),
+                _ => (b.Type.0, raw(&b.Anonymous.UAV.pResource), 0, 0),
+            }
+        };
+        calls.entry(name(list)).or_default().push(barriers.iter().map(one).collect());
+    }
 }
 
 /// An enhanced `Barrier` call with this many global, buffer and texture barriers.
