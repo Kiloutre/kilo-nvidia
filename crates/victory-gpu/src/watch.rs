@@ -2390,8 +2390,9 @@ fn put_count(block: usize) -> &'static std::sync::atomic::AtomicU32 {
 
 /// Whether a guarded block the title's bytes were put into beside its guard
 /// ([`put_beside_parts`]), and that nothing else wrote, is told as written in
-/// the 4 KiB parts those bytes went to, not whole (`VICTORY_BESIDE_PARTS=1`,
-/// live; off unless asked for: whole, as before).
+/// the 4 KiB parts those bytes went to, not whole (`VICTORY_BESIDE_PARTS`,
+/// live; on unless `=0` since the s19 test window, where the two frame-time
+/// winners were measured with it on; `=0`: whole, as before).
 ///
 /// The block stays read-only and clean through such puts: a store or a copy
 /// of the title's is all that changed it, and we made each one, so we know
@@ -2411,7 +2412,7 @@ pub(crate) fn beside_parts() -> bool {
     if let Some(on) = BESIDE_PARTS_IN_TEST.get() {
         return on;
     }
-    crate::asked_for!("VICTORY_BESIDE_PARTS")
+    crate::toggled!("VICTORY_BESIDE_PARTS")
 }
 
 #[cfg(test)]

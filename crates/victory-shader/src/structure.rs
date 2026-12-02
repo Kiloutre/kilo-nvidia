@@ -162,7 +162,8 @@ impl Hasher for Fx {
 const TERMINAL: u32 = u32::MAX;
 const MAX_NODES: usize = 1 << 21;
 
-/// `VICTORY_BDD_MEMO=<entries>` (read once; unset, `0` or not a number: no limit, as before):
+/// `VICTORY_BDD_MEMO=<entries>` (read once; unset or not a number: [`MEMO_CAP_DEFAULT`] since the
+/// s19 test window; `0`: no limit, as before):
 /// [`Bools::ite`]'s memo is emptied when an `ite` starts and it holds that many results, so it
 /// stays about one table of that size (one call's own results come on top; within a call each
 /// subproblem is still worked out once, so a call costs no more than before). The memo is a cache of a pure function: the diagram's nodes are
@@ -176,11 +177,16 @@ pub fn memo_cap() -> usize {
     *CAP.get_or_init(|| parse_memo_cap(std::env::var("VICTORY_BDD_MEMO").ok().as_deref()))
 }
 
+/// [`memo_cap`] when `VICTORY_BDD_MEMO` is unset: 1,048,576 entries (~34 MiB a translating
+/// thread at most), the value measured in the s19 test window's RAM bundle.
+pub const MEMO_CAP_DEFAULT: usize = 1 << 20;
+
 fn parse_memo_cap(value: Option<&str>) -> usize {
-    value
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(usize::MAX)
+    match value.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(0) => usize::MAX,
+        Some(n) => n,
+        None => MEMO_CAP_DEFAULT,
+    }
 }
 /// Case splits [`Bools::meet`] makes before it gives up.
 const MAX_MEET: usize = 1 << 16;
@@ -1662,9 +1668,12 @@ mod tests {
 
     #[test]
     fn the_memo_switch_is_a_positive_count_or_no_limit() {
-        assert_eq!(parse_memo_cap(None), usize::MAX);
+        // Unset or not a number: the default cap; `0`: no limit (the rollback).
+        assert_eq!(parse_memo_cap(None), MEMO_CAP_DEFAULT);
+        assert_eq!(MEMO_CAP_DEFAULT, 1_048_576);
         assert_eq!(parse_memo_cap(Some("0")), usize::MAX);
-        assert_eq!(parse_memo_cap(Some("x")), usize::MAX);
+        assert_eq!(parse_memo_cap(Some(" 0 ")), usize::MAX);
+        assert_eq!(parse_memo_cap(Some("x")), MEMO_CAP_DEFAULT);
         assert_eq!(parse_memo_cap(Some(" 262144 ")), 262_144);
     }
 

@@ -160,12 +160,12 @@ pub(crate) const IDLE_WINDOW: Duration = Duration::from_secs(10);
 /// makes none again.
 pub(crate) const PRESSED_WINDOW: Duration = Duration::from_millis(500);
 
-/// The policies for the switch's value, or `None` (off): unset or exactly
-/// `0`, as `crate::switch::on` (so `off` or `no` are on). A number from 2 is
+/// The policies for the switch's value, or `None` (off): exactly `0` (on by
+/// default since the s19 test window; so `off` or `no` are on). A number from 2 is
 /// the steps' pool's ceiling in MiB (16 to 4096), the ranges' being 3/8 of
 /// it; any other value is the default ceiling ([`STEPS_MOST_MIB`]).
 pub(crate) fn policies(value: Option<&str>) -> Option<Policies> {
-    let value = value?;
+    let value = value.unwrap_or("1");
     if value == "0" {
         return None;
     }
@@ -446,11 +446,10 @@ mod tests {
 
     #[test]
     fn the_switch_reads_off_on_and_a_size() {
-        // As `crate::switch::on`: off unset or `0`, on otherwise.
-        for off in [None, Some("0")] {
-            assert_eq!(policies(off), None, "{off:?}");
-        }
+        // Off only with `0`; unset is on (the default since the s19 test window).
+        assert_eq!(policies(Some("0")), None);
         let on = policies(Some("1")).unwrap();
+        assert_eq!(policies(None), Some(on));
         for default in ["", "yes", "true", "off", "-3", " 0 ", "00"] {
             assert_eq!(policies(Some(default)), Some(on), "{default:?}");
         }

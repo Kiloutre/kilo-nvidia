@@ -2133,10 +2133,9 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
 /// again. The buffer grows by powers of two ([`zeros_len`]). `list`, which
 /// records a copy from it, keeps it until it is reset
 /// (`HostList::keep`), so an outgrown buffer is let go here at once and
-/// lives as long as a list that read it may still run, with
-/// `VICTORY_SHARED_ZEROS_LET_GO=1` (opt-in in the integration build; unset or
-/// `0`: every outgrown one stays, as before, up to 252 MiB of card memory once
-/// the buffer is 256 MiB).
+/// lives as long as a list that read it may still run
+/// (`VICTORY_SHARED_ZEROS_LET_GO=0`: every outgrown one stays, as before,
+/// up to 252 MiB of card memory once the buffer is 256 MiB).
 fn shared_zeros(host: &crate::host::Host, list: &HostList, size: u64) -> Option<ID3D12Resource> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !crate::live_once!("VICTORY_SHARED_ZEROS", ON, |live| crate::live::var_os(&live, "VICTORY_SHARED_ZEROS").is_none_or(|v| v != "0")) || size > 256 << 20 {
@@ -2185,7 +2184,7 @@ fn shared_zeros(host: &crate::host::Host, list: &HostList, size: u64) -> Option<
     };
     crate::host::name(&buffer, || format!("zeros {len:#x}"));
     static LET_GO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let let_go = crate::live_once!("VICTORY_SHARED_ZEROS_LET_GO", LET_GO, |live| crate::live::var_os(&live, "VICTORY_SHARED_ZEROS_LET_GO").is_some_and(|v| v == "1"));
+    let let_go = crate::live_once!("VICTORY_SHARED_ZEROS_LET_GO", LET_GO, |live| crate::live::var_os(&live, "VICTORY_SHARED_ZEROS_LET_GO").is_none_or(|v| v != "0"));
     if let Some((outgrown, outgrown_len)) = zeros.0.take() {
         if let_go {
             // Lists that read it keep it (above); the last one reset lets it go.

@@ -1596,21 +1596,30 @@ fn inplace_notes(level: u8, late: bool) -> (bool, bool) {
     (level >= 1, level >= 2 && late)
 }
 
-/// The integration build's candidate switches with the value each has at launch (unset: the
-/// default in brackets, which is the landing candidate's behaviour). Live ones (`live`) can be
-/// changed later from the live file or menu; their own lines say so.
+/// Candidate switches with the value each has at launch (unset: the default in brackets). The
+/// s19 test window's winners are on by default (`=0` rolls each back); the rest stay off until
+/// decided. Live ones (`live`) can be changed later from the live file or menu; their own lines
+/// say so.
 const INTEGRATION_CANDIDATES: &[(&str, &str)] = &[
+    // s19 frame-time winners, on by default (live)
+    ("VICTORY_SUBMIT_SPLIT", "1"),
+    ("VICTORY_TAKE_BLOCKS", "1"),
+    ("VICTORY_BESIDE_PARTS", "1"),
+    // s19 RAM bundle, on by default (launch-time)
+    ("VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_MB", "512"),
+    ("VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_YIELD", "1"),
+    ("VICTORY_CARD_BUFFERS_ADAPTIVE_WINDOWS_YIELD", "1"),
+    ("VICTORY_CARD_ROOM_FOR_TARGETS_PEAK_SETTLE", "1"),
+    ("VICTORY_SHARED_ZEROS_LET_GO", "1"),
+    ("VICTORY_SPARSE_LET_GO", "1"),
+    ("VICTORY_WORKER_COLLECT", "2"),
+    ("VICTORY_BDD_MEMO", "1048576"),
+    ("VICTORY_DEFLIST_POOL", "1"),
     // refreshoff (live)
     ("VICTORY_REFRESH_ASYNC", "0"),
     ("VICTORY_NOTE_BLOCKS", "0"),
-    // vramcensus: the census and the five default changes made opt-in
+    // vramcensus
     ("VICTORY_VRAM_CENSUS", "0"),
-    ("VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_MB", "0"),
-    ("VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_YIELD", "0"),
-    ("VICTORY_CARD_BUFFERS_ADAPTIVE_WINDOWS_YIELD", "1"),
-    ("VICTORY_CARD_ROOM_FOR_TARGETS_PEAK_SETTLE", "0"),
-    ("VICTORY_SHARED_ZEROS_LET_GO", "0"),
-    ("VICTORY_SPARSE_LET_GO", "0"),
     ("VICTORY_SAMPLED_SHRINK", "0"),
     ("VICTORY_SPARSE_CARD_WINDOWS", "0"),
     ("VICTORY_SPARSE_CARD_WEIGH_TILES", "0"),
@@ -1620,12 +1629,8 @@ const INTEGRATION_CANDIDATES: &[(&str, &str)] = &[
     ("VICTORY_HEAP_COUNT", "0"),
     ("VICTORY_TITLE_PAGES", "0"),
     ("VICTORY_HEAP_DIRECT_MB", "0"),
-    ("VICTORY_WORKER_COLLECT", "0"),
-    ("VICTORY_BDD_MEMO", "0"),
     // copygap (live)
-    ("VICTORY_TAKE_BLOCKS", "0"),
     ("VICTORY_TEXTURE_BACKOFF", "0"),
-    ("VICTORY_BESIDE_PARTS", "0"),
 ];
 
 /// [`INTEGRATION_CANDIDATES`] as `NAME=value` (`NAME=[default]` when unset), from `value` (an
@@ -1679,7 +1684,7 @@ fn say_separation_switches() {
     }
     let adaptive_textures = crate::cardadmit::settings_from(|name| std::env::var(name).ok());
     tracing::info!(
-        "memory separation: effective defaults: VICTORY_SPARSE_WINDOWS={} VICTORY_MIRROR_LAZY={} VICTORY_CARD_BUFFERS_ADAPTIVE={} VICTORY_CARD_SYNC_JOIN={} VICTORY_CARD_COPY_ASYNC={} (=0 turns each off; lazy also needs file mirrors, own sends, no VICTORY_SEND_CHANGED, which the copies line reports); adaptive copies leave textures VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_MB={} and yield while they are short VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_YIELD={} (unset or both =0: the rule of 7ed2584, the landing candidate's; opt in with =512 and =1), windows too VICTORY_CARD_BUFFERS_ADAPTIVE_WINDOWS_YIELD={} (=0: windows weigh only the textures' room; nothing without TEXTURES_YIELD=1); the texture queue's room for targets settles VICTORY_CARD_ROOM_FOR_TARGETS_PEAK_SETTLE={} (unset or =0: kept whole; =1 opts in); integration candidates (each off unless set; switch=value as this run has it): {}",
+        "memory separation: effective defaults: VICTORY_SPARSE_WINDOWS={} VICTORY_MIRROR_LAZY={} VICTORY_CARD_BUFFERS_ADAPTIVE={} VICTORY_CARD_SYNC_JOIN={} VICTORY_CARD_COPY_ASYNC={} (=0 turns each off; lazy also needs file mirrors, own sends, no VICTORY_SEND_CHANGED, which the copies line reports); adaptive copies leave textures VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_MB={} and yield while they are short VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_YIELD={} (both =0: the rule of 7ed2584), windows too VICTORY_CARD_BUFFERS_ADAPTIVE_WINDOWS_YIELD={} (=0: windows weigh only the textures' room; nothing without TEXTURES_YIELD=1); the texture queue's room for targets settles VICTORY_CARD_ROOM_FOR_TARGETS_PEAK_SETTLE={} (=0: kept whole); candidate switches (unset: [default]; the s19 winners on, =0 rolls each back): {}",
         crate::sparse::windows_on(),
         std::env::var_os("VICTORY_MIRROR_LAZY").is_none_or(|v| v != "0"),
         value("VICTORY_CARD_BUFFERS_ADAPTIVE").is_none_or(|v| v.trim() != "0"),
@@ -1688,7 +1693,7 @@ fn say_separation_switches() {
         adaptive_textures.map_or(0, |s| s.texture_reserve >> 20),
         adaptive_textures.is_some_and(|s| s.yield_to_textures),
         adaptive_textures.is_some_and(|s| s.windows_yield),
-        value("VICTORY_CARD_ROOM_FOR_TARGETS_PEAK_SETTLE").is_some_and(|v| v == "1")
+        value("VICTORY_CARD_ROOM_FOR_TARGETS_PEAK_SETTLE").is_none_or(|v| v != "0")
             && value("VICTORY_CARD_ROOM_FOR_TARGETS_MB").is_none()
             && value("VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS").is_none_or(|v| v.trim() != "0"),
         integration_candidates(value)
@@ -2016,7 +2021,11 @@ mod tests {
         assert!(line.contains("VICTORY_REFRESH_ASYNC=2 "), "{line}");
         assert!(line.contains("VICTORY_TITLE_PAGES=1 "), "{line}");
         assert!(line.contains("VICTORY_NOTE_BLOCKS=[0]"), "{line}");
-        assert!(line.contains("VICTORY_SPARSE_LET_GO=[0]"), "{line}");
+        assert!(line.contains("VICTORY_VRAM_CENSUS=[0]"), "{line}");
+        // The s19 winners: on by default.
+        assert!(line.contains("VICTORY_SPARSE_LET_GO=[1]"), "{line}");
+        assert!(line.contains("VICTORY_SUBMIT_SPLIT=[1]"), "{line}");
+        assert!(line.contains("VICTORY_BDD_MEMO=[1048576]"), "{line}");
         assert_eq!(line.split(' ').count(), super::INTEGRATION_CANDIDATES.len());
     }
 
@@ -5253,8 +5262,8 @@ static RANGE_SPARES: Mutex<deflist::Spares<Ranges>> = Mutex::new(deflist::Spares
 
 /// Whether host lists keep only a small buffer of steps and of refreshed
 /// ranges over a reset, a recording that needs more taking a big one from a
-/// pool all lists share (`VICTORY_DEFLIST_POOL=1`, or the steps' pool's
-/// ceiling in MiB; off by default). The pool keeps what the recordings in
+/// pool all lists share (`VICTORY_DEFLIST_POOL`, or the steps' pool's
+/// ceiling in MiB; on by default since the s19 test window, `=0` off). The pool keeps what the recordings in
 /// flight need, of the sizes they reach: buffers untaken for 10 s are freed,
 /// for 0.5 s under memory pressure ([`deflist_sweep`]). Read once, when a list or the sweep first
 /// needs it.
@@ -5908,8 +5917,9 @@ pub(crate) fn off_line() -> bool {
 }
 
 /// Whether a submission's preparing and its sending are done by two threads
-/// in a row (opt-in with `VICTORY_SUBMIT_SPLIT=1`; unset or anything else:
-/// one thread does both, exactly as before): the line's thread prepares the
+/// in a row (on by default since the s19 test window, -2.8 ms a frame on the
+/// dev box; `VICTORY_SUBMIT_SPLIT=0`, live too: one thread does both, exactly
+/// as before): the line's thread prepares the
 /// next submission while [`sender`] sends this one. Only with the relay's
 /// second stage, its fetches on the copy queue and the sends taken at
 /// preparing (`relay_exact`, `relay_copy` = `VICTORY_RELAY_COPY=1`,
@@ -5921,7 +5931,8 @@ pub(crate) fn off_line() -> bool {
 ///
 /// Ported from Biskwit/VIctory-reloaded (commit d5bd9d8, "perf(host): prepare
 /// a submission while one is sent", GPL-3.0-or-later), where it is on by
-/// default; here it is off until measured on more machines. It was also
+/// default; here too since 2026-12-02 (Bench s19, run
+/// 20261202-122401-s19-W1-integdeflist: live ABBA, 49.4 -> 46.6 ms a frame). It was also
 /// carried, off by default, in Keel62155/VIctoryUnified.
 ///
 /// One thread did both, 45 of a 47 ms frame (timeline split-tl-1), some 7 ms
@@ -5977,7 +5988,7 @@ fn split_send() -> bool {
     // The copy queue is asked for last: only a run with the switch on makes
     // it here, before the first submission is published, and the answer
     // stays (the thread that lands flights takes the same one).
-    crate::asked_for!("VICTORY_SUBMIT_SPLIT")
+    crate::toggled!("VICTORY_SUBMIT_SPLIT")
         && relay_exact()
         && relay_copy()
         && send::own()
@@ -6324,7 +6335,7 @@ fn publish(handoff: Box<Handoff>) {
 
 /// Whether anything was ever published ([`publish`]); until then
 /// [`wait_sent`] has nothing to wait for and does not take [`SENDS`], so a run
-/// without `VICTORY_SUBMIT_SPLIT` never touches it.
+/// with `VICTORY_SUBMIT_SPLIT=0` never touches it.
 static EVER_PUBLISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Waits until [`sender`] has sent every submission published so far.
@@ -10978,7 +10989,7 @@ impl Host {
         };
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         // What goes to the queue from here goes behind what was published
-        // (with `VICTORY_SUBMIT_SPLIT` unset nothing ever is, and this
+        // (with `VICTORY_SUBMIT_SPLIT=0` nothing ever is, and this
         // returns at once).
         if !publish {
             wait_sent();

@@ -23,14 +23,12 @@
 //!   Under sustained pressure the coldest card copies may go back to the PC ([`Pressure::Shed`]).
 //! - [`pick`]: copies that were turned down, and that nothing holds now, are let go a few at a
 //!   time while the card has room for them. The next ask makes them again, through [`admit`].
-//! - Textures first ([`Settings::texture_reserve`], [`Settings::yield_to_textures`]; opt-in in
-//!   the integration build, `VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_MB=512` with
-//!   `VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_YIELD=1`): copies past today's rule leave
-//!   `VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_MB` under the texture queue's line to textures, and
-//!   none are admitted while the queue has no room or makes textures from their small levels
-//!   ([`Pressure::Yield`]). What today's rule admits is still admitted. Unset (or both `0`) is
-//!   `7ed2584`'s rule, the landing candidate's. [`Settings::default`] is the textures-first set
-//!   (what the two switches above give); [`settings_from`] starts from the landing rule.
+//! - Textures first ([`Settings::texture_reserve`], [`Settings::yield_to_textures`], on by
+//!   default): copies past today's rule leave `VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_MB` (512)
+//!   under the texture queue's line to textures, and none are admitted while the queue has no room
+//!   or makes textures from their small levels ([`Pressure::Yield`]). What today's rule admits is
+//!   still admitted. `VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_MB=0` with `..._TEXTURES_YIELD=0` is
+//!   `7ed2584`'s rule.
 //! - [`way`], [`pick_both`]: with `VICTORY_CARD_BUFFERS_ADAPTIVE_MOVE=1`, turned-down copies a
 //!   descriptor slot or a list holds are moved as well: taken over, as `grow` takes over windows,
 //!   and kept until nothing shows them, while the next ask makes the new copy.
@@ -90,8 +88,8 @@ pub(crate) struct Settings {
     /// default; 0: the budget as it is).
     pub cut_reserve: u64,
     /// Room under the texture queue's line that copies past today's rule (the floor) leave to
-    /// textures (`VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_MB`; unset or 0: none, as in `7ed2584`;
-    /// 512 in [`Settings::default`], the opt-in value). Copies and textures weigh the card's use against the same line (`line` here is
+    /// textures (`VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_MB`, 512 by default; 0: none, as in
+    /// `7ed2584`). Copies and textures weigh the card's use against the same line (`line` here is
     /// the queue's line less targets and a margin as large as the queue's face headroom), so
     /// without it the first to ask wins: in the S14 landing smoke run (2026-12-02 05:55) windows
     /// went 1,902 MB past their fixed cap in the world-load burst, the texture queue reached "no
@@ -100,8 +98,8 @@ pub(crate) struct Settings {
     pub texture_reserve: u64,
     /// Whether copies past the floor stop while textures are short of room
     /// ([`Pressure::Yield`]): the texture queue says no room, or textures were made from their
-    /// small levels since the last look (`VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_YIELD=1`; unset or
-    /// `0`: they do not, as in `7ed2584`; on in [`Settings::default`]). What today's rule admits is still admitted.
+    /// small levels since the last look (`VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_YIELD=0`: they do
+    /// not, as in `7ed2584`). What today's rule admits is still admitted.
     pub yield_to_textures: bool,
     /// Whether windows (`VICTORY_CARD_BUFFERS_ADAPTIVE_WINDOWS`) yield too
     /// (`VICTORY_CARD_BUFFERS_ADAPTIVE_WINDOWS_YIELD=0`: they do not, and weigh only
@@ -116,9 +114,6 @@ pub(crate) struct Settings {
     pub windows_yield: bool,
 }
 
-/// The textures-first set (`VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_MB=512`,
-/// `VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_YIELD=1`); the environment's default, [`settings_from`]
-/// with neither set, has no texture reserve and no Yield (`7ed2584`'s rule).
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -164,9 +159,8 @@ pub(crate) fn settings_from(get: impl Fn(&str) -> Option<String>) -> Option<Sett
         move_held: get("VICTORY_CARD_BUFFERS_ADAPTIVE_MOVE").is_some_and(|v| v.trim() == "1"),
         windows: get("VICTORY_CARD_BUFFERS_ADAPTIVE_WINDOWS").is_none_or(|v| v.trim() != "0"),
         cut_reserve: num("VICTORY_CARD_BUFFERS_ADAPTIVE_CUT_MB").map_or(d.cut_reserve, |mb| mb.min(8192) * MIB),
-        // Textures first is opt-in in the integration build: unset is `7ed2584`'s rule.
-        texture_reserve: num("VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_MB").map_or(0, |mb| mb.min(8192) * MIB),
-        yield_to_textures: get("VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_YIELD").is_some_and(|v| v.trim() == "1"),
+        texture_reserve: num("VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_MB").map_or(d.texture_reserve, |mb| mb.min(8192) * MIB),
+        yield_to_textures: get("VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_YIELD").is_none_or(|v| v.trim() != "0"),
         windows_yield: get("VICTORY_CARD_BUFFERS_ADAPTIVE_WINDOWS_YIELD").is_none_or(|v| v.trim() != "0"),
     })
 }
@@ -561,12 +555,12 @@ mod tests {
 
     #[test]
     fn on_unless_turned_off() {
-        assert_eq!(settings_from(env(&[])), Some(before()));
+        assert_eq!(settings_from(env(&[])), Some(Settings::default()));
         assert_eq!(settings_from(env(&[("VICTORY_CARD_BUFFERS_ADAPTIVE", "0")])), None);
-        assert_eq!(settings_from(env(&[("VICTORY_CARD_BUFFERS_ADAPTIVE", "1")])), Some(before()));
-        assert_eq!(settings_from(env(&[("VICTORY_CARD_BUFFERS_ADAPTIVE", " 1 ")])), Some(before()));
+        assert_eq!(settings_from(env(&[("VICTORY_CARD_BUFFERS_ADAPTIVE", "1")])), Some(Settings::default()));
+        assert_eq!(settings_from(env(&[("VICTORY_CARD_BUFFERS_ADAPTIVE", " 1 ")])), Some(Settings::default()));
         let floorless = settings_from(env(&[("VICTORY_CARD_BUFFERS_ADAPTIVE", "1"), ("VICTORY_CARD_BUFFERS_ADAPTIVE_FLOOR", "0")]));
-        assert_eq!(floorless, Some(Settings { floor: false, ..before() }));
+        assert_eq!(floorless, Some(Settings { floor: false, ..Settings::default() }));
     }
 
     #[test]
@@ -799,7 +793,7 @@ mod tests {
         .unwrap();
         assert!(!off.windows);
         assert_eq!(off.cut_reserve, 8192 * MIB);
-        assert_eq!(off, Settings { windows: false, cut_reserve: 8192 * MIB, ..before() });
+        assert_eq!(off, Settings { windows: false, cut_reserve: 8192 * MIB, ..Settings::default() });
     }
 
     #[test]
@@ -886,7 +880,7 @@ mod tests {
         assert!(!Settings::default().move_held);
         let on = settings_from(env(&[("VICTORY_CARD_BUFFERS_ADAPTIVE", "1"), ("VICTORY_CARD_BUFFERS_ADAPTIVE_MOVE", "1")])).unwrap();
         assert!(on.move_held);
-        assert_eq!(on, Settings { move_held: true, ..before() });
+        assert_eq!(on, Settings { move_held: true, ..Settings::default() });
         // Not with the switch itself turned off.
         assert_eq!(settings_from(env(&[("VICTORY_CARD_BUFFERS_ADAPTIVE", "0"), ("VICTORY_CARD_BUFFERS_ADAPTIVE_MOVE", "1")])), None);
     }
@@ -931,26 +925,18 @@ mod tests {
         assert_eq!(pick_both(reask, moved, 2_000, 100 * MIB), (vec![1], vec![]));
     }
     #[test]
-    fn textures_first_is_opt_in_and_both_switches_turn_it_on() {
+    fn textures_first_is_on_by_default_and_both_switches_roll_it_back() {
         let d = Settings::default();
         assert_eq!(d.texture_reserve, 512 * MIB);
         assert!(d.yield_to_textures);
-        // Unset or both 0: the landing candidate's rule (7ed2584's).
-        assert_eq!(settings_from(env(&[])), Some(before()));
         let off = settings_from(env(&[
             ("VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_MB", "0"),
             ("VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_YIELD", "0"),
         ]));
         assert_eq!(off, Some(before()));
-        // The opt-in pair gives the textures-first set.
-        let on = settings_from(env(&[
-            ("VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_MB", "512"),
-            ("VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_YIELD", "1"),
-        ]));
-        assert_eq!(on, Some(d));
         let big = settings_from(env(&[("VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_MB", "99999")])).unwrap();
         assert_eq!(big.texture_reserve, 8192 * MIB);
-        assert!(!big.yield_to_textures);
+        assert!(big.yield_to_textures);
     }
 
     /// Windows in the S14 landing smoke run at 04:57:28, after the budget cut: 14,473 MB budget,
@@ -1031,12 +1017,7 @@ mod tests {
     fn windows_may_skip_yield_but_keep_the_texture_reserve() {
         let d = Settings::default();
         assert!(d.windows_yield);
-        let off = settings_from(env(&[
-            ("VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_MB", "512"),
-            ("VICTORY_CARD_BUFFERS_ADAPTIVE_TEXTURES_YIELD", "1"),
-            ("VICTORY_CARD_BUFFERS_ADAPTIVE_WINDOWS_YIELD", "0"),
-        ]))
-        .unwrap();
+        let off = settings_from(env(&[("VICTORY_CARD_BUFFERS_ADAPTIVE_WINDOWS_YIELD", "0")])).unwrap();
         assert_eq!(off, Settings { windows_yield: false, ..d });
         // On (the default): windows yield as title buffers do.
         for p in [Pressure::Calm, Pressure::Hold, Pressure::Shed, Pressure::Yield] {

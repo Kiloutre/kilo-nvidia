@@ -67,11 +67,13 @@ pub(crate) fn apply() {
 /// Microseconds the sweeps' collects took, and how many, since the last stats line.
 static COLLECTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// `VICTORY_WORKER_COLLECT` (read once; launch-time; off by default): a pipeline worker that
+/// `VICTORY_WORKER_COLLECT` (read once; launch-time; `2` by default since the s19 test window,
+/// part of its -1.07 GiB game private commit bundle; `=0` rolls back): a pipeline worker that
 /// finds no work collects its own mimalloc heap before it waits, at most once a second.
 /// `2` (the one to use): forced: every page of its own with nothing used goes back to the arenas,
 /// retired and full-queue pages too, and the arenas' scheduled purges are done at once. `1`: a
-/// normal collect (pages lately retired and the full queue left alone). Anything else: off.
+/// normal collect (pages lately retired and the full queue left alone). Unset: `2`. Anything
+/// else (`0` too): off.
 ///
 /// Why: a worker translates shaders (the translator's decision-diagram tables reach tens of MB a
 /// shader: `structure::Bools`) and then idles for minutes once loading is over. mimalloc frees a
@@ -94,8 +96,8 @@ pub(crate) fn worker_collect() -> u8 {
 
 fn parse_worker_collect(value: Option<&str>) -> u8 {
     match value.map(str::trim) {
+        None | Some("2") => 2,
         Some("1") => 1,
-        Some("2") => 2,
         _ => 0,
     }
 }
@@ -250,7 +252,8 @@ mod tests {
 
     #[test]
     fn the_worker_switch_is_one_two_or_off() {
-        assert_eq!(parse_worker_collect(None), 0);
+        // Unset: forced (2), the default since the s19 test window.
+        assert_eq!(parse_worker_collect(None), 2);
         assert_eq!(parse_worker_collect(Some("")), 0);
         assert_eq!(parse_worker_collect(Some("0")), 0);
         assert_eq!(parse_worker_collect(Some("3")), 0);
