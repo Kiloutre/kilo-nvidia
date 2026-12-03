@@ -55,7 +55,7 @@ const FSR_FILES: [&str; 2] = ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_
 const SETTINGS: &[(&str, &str)] = &[
     // Submission and copy machinery
     ("VICTORY_THIN", "1"),
-    ("VICTORY_JOIN_PARTS", "8"),
+    ("VICTORY_JOIN_PARTS", "16"),
     ("VICTORY_RELAY", "2"),
     ("VICTORY_RELAY_COPY", "1"),
     ("VICTORY_WIDE_BACK", "1"),

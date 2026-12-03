@@ -230,7 +230,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_CARD_BUFFERS_MIN_KB", label: "CARD COMPARES FROM (KB)", values: &[("64", "64"), ("1024", "1024")], live: false },
     Item { var: "VICTORY_PORT_CONSTANTS", label: "CONSTANTS HEAP IN PLACE", values: UNSET_ON, live: false },
     Item { var: "VICTORY_THIN", label: "THIN LISTS", values: ON_UNSET, live: false },
-    Item { var: "VICTORY_JOIN_PARTS", label: "JOIN PARTS", values: &[("8", "8"), ("", "1 (OFF)")], live: false },
+    Item { var: "VICTORY_JOIN_PARTS", label: "JOIN PARTS", values: &[("", "16"), ("1", "1 (OFF)")], live: false },
     Item { var: "VICTORY_ASYNC_SUBMIT", label: "ASYNC SUBMIT (FRAME GEN WITHOUT THIN)", values: UNSET_ON, live: false },
 ];
 
@@ -441,8 +441,8 @@ fn about_item(var: &str) -> [&'static str; 3] {
         ],
         "VICTORY_JOIN_PARTS" => [
             "HOW MANY PARTS OF THE GAME WORK ARE SENT TO THE CARD AS",
-            "ONE. 8 SENDS FEWER, BIGGER PIECES: LESS CPU TIME.",
-            "",
+            "ONE. 16 (DEFAULT) SENDS FEWER, BIGGER PIECES: LESS CPU",
+            "TIME. 1 IS OFF.",
         ],
         "VICTORY_ASYNC_SUBMIT" => [
             "ON: WORK FOR THE CARD IS SENT FROM A THREAD OF OURS, IN",

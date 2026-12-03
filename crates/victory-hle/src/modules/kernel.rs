@@ -931,9 +931,16 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
 }
 
 /// How the title's thread affinities are applied (`VICTORY_TITLE_AFFINITY`):
-/// `fast` (the default) maps the title's processor numbers onto the host's
-/// fastest processors first, `free` leaves the title's threads to the host's
-/// scheduler, `keep` applies them as asked.
+/// `free` (the default; landing11) leaves the title's threads to the host's
+/// scheduler, `fast` maps the title's processor numbers onto the host's
+/// fastest processors first (`=fast` rolls the default back), `keep` applies
+/// them as asked.
+///
+/// Why `free` is the default: on the dev box's Ryzen 9 5900X all cores are
+/// alike, so `fast` has nothing to rank and only pins the title's busiest
+/// workers to logical processors 0-7, which are four SMT cores. s44 (`free`)
+/// against s41: p95 65.0 -> 58.1 ms, seconds with a frame of 100 ms or more
+/// 3 -> 1, median flat.
 ///
 /// The title pins its threads by processor number, as on the console's eight
 /// cores that are all alike: its busiest workers (at "highest") to 0-7, one
@@ -958,9 +965,9 @@ fn title_affinity() -> TitleAffinity {
             .as_deref()
             .map(str::trim)
         {
-            Some("free") => TitleAffinity::Free,
+            Some("fast") => TitleAffinity::Fast,
             Some("keep") => TitleAffinity::Keep,
-            _ => TitleAffinity::Fast,
+            _ => TitleAffinity::Free,
         }
     })
 }
