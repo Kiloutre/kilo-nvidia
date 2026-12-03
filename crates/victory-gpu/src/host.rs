@@ -915,15 +915,25 @@ fn idle_reclaim() -> bool {
 /// host copies of textures the title fills).
 /// `VICTORY_SWEEP=0` keeps everything, as before.
 fn sweep() {
+    use sweep_time::Stage;
+    let began = std::time::Instant::now();
+    // (The part at every submission, timed: [`sweep_time`].)
+    let mut every = Some(began);
+    let every_done = |every: &mut Option<std::time::Instant>| {
+        if let Some(since) = every.take() {
+            sweep_time::add(Stage::EverySubmission, since);
+        }
+    };
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
     static ON: OnceLock<bool> = OnceLock::new();
     if !crate::live_once!("VICTORY_SWEEP", ON, |live| crate::live::var_os(&live, "VICTORY_SWEEP").is_none_or(|v| v != "0")) {
+        every_done(&mut every);
         return;
     }
     let mut reclaimed_request = false;
     if crate::draw::take_idle_reclaim_request() {
-        crate::resource::let_go_idle();
+        sweep_time::time(Stage::Resources, crate::resource::let_go_idle);
         reclaimed_request = true;
     }
     // Slot eviction chosen off this thread since the last sweep: carried out
@@ -937,16 +947,19 @@ fn sweep() {
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
     {
+        every_done(&mut every);
         return;
     }
+    every_done(&mut every);
+    let whole = std::time::Instant::now();
     #[cfg(feature = "diagnostics")]
     crate::book::check();
-    crate::residency::refresh();
+    sweep_time::time(Stage::Residency, crate::residency::refresh);
     // (Every sweep: the send memory in use lately, which its trim keeps.)
     send::tick();
     bulk::trim();
     // (Every sweep: this thread's mimalloc heap collected with `VICTORY_MI_PURGE_MS`.)
-    crate::mipurge::tick();
+    sweep_time::time(Stage::Purge, crate::mipurge::tick);
     let pressured = crate::residency::pressured();
     if pressured {
         if idle_reclaim() {
@@ -961,15 +974,18 @@ fn sweep() {
     crate::shadow::trim_snapshot_pool(pressured);
     deflist_sweep(pressured && idle_reclaim());
     uav_pool::sweep_uav_spare();
-    let video = host().and_then(|h| h.video_memory());
-    crate::pool::room(video);
-    memory_now(video);
+    sweep_time::time(Stage::Memory, || {
+        let video = host().and_then(|h| h.video_memory());
+        crate::pool::room(video);
+        memory_now(video);
+    });
     crate::pipeline::trim_library();
-    crate::shadow::let_go_idle();
-    crate::texture::let_go_idle();
+    sweep_time::time(Stage::Shadows, crate::shadow::let_go_idle);
+    sweep_time::time(Stage::Textures, crate::texture::let_go_idle);
     if !reclaimed_request {
-        crate::resource::let_go_idle();
+        sweep_time::time(Stage::Resources, crate::resource::let_go_idle);
     }
+    sweep_time::add(Stage::Sweep, whole);
 }
 
 /// Once a second at info: the process's committed memory and the card's
@@ -8377,6 +8393,7 @@ fn recycled(
 }
 mod send;
 mod splitcheck;
+mod sweep_time;
 pub(crate) use send::{goes_as_words, own as own_sends, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
@@ -17702,6 +17719,8 @@ impl Meter {
         if elapsed < std::time::Duration::from_secs(1) {
             return;
         }
+        // (This line's own work, timed for the next one: [`sweep_time`].)
+        let _summary = sweep_time::Summary::begin();
         #[cfg(feature = "diagnostics")]
         self.each.add(&self.intervals);
         frame_times_line(&mut self.intervals);
@@ -17766,6 +17785,7 @@ impl Meter {
         crate::descriptor::sync_line(frames);
         late_line(frames);
         splitcheck::line();
+        sweep_time::line(CLOSE_RECOVERED.load(Ordering::Relaxed));
         crate::queue::behind_line(frames);
         crate::streamline::line(frames);
         crate::resource::slot_evict_line();
