@@ -382,6 +382,11 @@ pub(crate) fn trim_idle(now: u64) {
         retired
     };
     TRIMMED_LISTS.fetch_add(retired.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    crate::host::churn::let_go(
+        crate::host::churn::Kind::HostLists,
+        retired.len() as u64,
+        retired.iter().map(|entry| entry.1).sum(),
+    );
     // Releasing D3D12 objects and returning scratch must not hold the pool lock.
     crate::host::sweep_free::let_go_all(retired);
 }
@@ -457,7 +462,10 @@ fn fresh_list() -> Option<crate::host::HostList> {
     };
     match idle {
         Some(Idle(list, _, _)) => Some(list),
-        None => crate::host::host().and_then(|h| h.new_list().ok()),
+        None => {
+            crate::host::churn::made(crate::host::churn::Kind::HostLists, 0);
+            crate::host::host().and_then(|h| h.new_list().ok())
+        }
     }
 }
 

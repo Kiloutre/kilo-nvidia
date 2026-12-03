@@ -1700,6 +1700,8 @@ const INTEGRATION_CANDIDATES: &[(&str, &str)] = &[
     ("VICTORY_CLOSE_RECOVER", "1"),
     // landing9 (live, read once a sweep): what the sweep lets go is dropped on a thread of its own
     ("VICTORY_SWEEP_FREE_ASIDE", "1"),
+    // integ16 (live, read once a look): the idle-texture walks take smaller parts, bounded in time
+    ("VICTORY_IDLE_WALK_PAGED", "0"),
 ];
 
 /// [`INTEGRATION_CANDIDATES`] as `NAME=value` (`NAME=[default]` when unset), from `value` (an
@@ -2111,6 +2113,7 @@ mod tests {
         assert!(line.contains("VICTORY_SPLIT_CHECK=[0]"), "{line}");
         assert!(line.contains("VICTORY_CLOSE_RECOVER=[1]"), "{line}");
         assert!(line.contains("VICTORY_SWEEP_FREE_ASIDE=[1]"), "{line}");
+        assert!(line.contains("VICTORY_IDLE_WALK_PAGED=[0]"), "{line}");
         assert_eq!(line.split(' ').count(), super::INTEGRATION_CANDIDATES.len());
     }
 
@@ -3816,6 +3819,7 @@ fn take_chunk_kind(host: &Host, size: u64, wb: bool, shared: bool) -> Option<(Ch
         host.upload_buffer_maybe_wb(size, wb)?
     };
     name(&buffer, || if shared { "list shared scratch" } else { "list scratch" }.into());
+    churn::made(churn::Kind::ScratchChunks, size);
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
@@ -3990,6 +3994,7 @@ fn trim_spare_uploads() {
     let most = spare_trim_to(keeps_under_pressure(), crate::residency::critical_commit());
     for spare in &UPLOAD_SPARE {
         let freed = spare.lock().unwrap_or_else(|e| e.into_inner()).trim_to(most);
+        churn::let_go(churn::Kind::CopySources, freed.len() as u64, freed.iter().map(|(_, size)| *size).sum());
         sweep_free::let_go_all(freed); // Release D3D12 objects outside the lock.
     }
 }
@@ -4062,6 +4067,7 @@ pub fn trim_spare_chunks() -> u64 {
     ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
     ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
+    churn::let_go(churn::Kind::ScratchChunks, count, bytes);
     sweep_free::let_go_all(freed);
     bytes
 }
@@ -8402,6 +8408,7 @@ mod send;
 mod splitcheck;
 mod sweep_time;
 pub(crate) mod sweep_free;
+pub(crate) mod churn;
 pub(crate) use send::{goes_as_words, own as own_sends, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
@@ -13582,6 +13589,7 @@ impl HostList {
                 Some(chunk) => chunk,
                 None => {
                     let (buffer, data) = if shared { host.shared_buffer(class)? } else { host.upload_buffer(class)? };
+                    churn::made(churn::Kind::CopySources, class);
                     name(&buffer, || format!("list upload, pooled {class:#x}"));
                     {
                         // SAFETY: a live buffer.

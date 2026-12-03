@@ -101,6 +101,9 @@ pub(super) fn take_uav(host: &Host, size: u64) -> Option<ID3D12Resource> {
         return Some(buffer);
     }
     UAV_SPARE_STATS[1].fetch_add(1, Ordering::Relaxed);
+    if size <= UAV_SPARE_MAX_ITEM {
+        super::churn::made(super::churn::Kind::UavSpares, size);
+    }
     host.uav_buffer(size)
 }
 
@@ -256,6 +259,7 @@ fn account_trimmed(trimmed: Vec<(ID3D12Resource, u64)>) {
     UAV_SPARE_STATS[2].fetch_sub(count, Ordering::Relaxed);
     UAV_SPARE_STATS[3].fetch_sub(bytes, Ordering::Relaxed);
     UAV_SPARE_STATS[4].fetch_add(bytes, Ordering::Relaxed);
+    super::churn::let_go(super::churn::Kind::UavSpares, count, bytes);
     super::sweep_free::let_go_all(trimmed);
 }
 

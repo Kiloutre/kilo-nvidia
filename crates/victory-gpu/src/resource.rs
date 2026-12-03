@@ -1538,6 +1538,9 @@ struct Hosted {
     creation: std::sync::atomic::AtomicU8,
     /// Its host copy was let go as idle once.
     gone: std::sync::atomic::AtomicBool,
+    /// When the sweep last let its host copy go for the PC's memory
+    /// (`crate::host::churn::stamp`; 0: not since it was made).
+    pressed: std::sync::atomic::AtomicU64,
     /// A texture of [`PLACED_TEXTURES`].
     placed: std::sync::atomic::AtomicBool,
     /// The lowest level a view asked for since it had no host copy
@@ -2957,6 +2960,10 @@ fn hosted_with(
             KINDS[4].fetch_add(1, Relaxed);
             KINDS[5].fetch_add(host.bytes, Relaxed);
         }
+        let pressed = r.host.pressed.swap(0, Relaxed);
+        if pressed != 0 {
+            crate::host::churn::made_again_since(crate::host::churn::Kind::TextureCopies, pressed, host.bytes);
+        }
         KINDS[6].fetch_add(1, Relaxed);
         *made = Some((std::sync::Arc::new(host), None));
         // Slots the title wrote with views of it while it had no host copy
@@ -4069,6 +4076,10 @@ pub(crate) fn let_go_idle() {
     if !crate::live_once!("VICTORY_TEXTURE_SWEEP", ON, |live| crate::live::var_os(&live, "VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return;
     }
+    // (`VICTORY_IDLE_WALK_PAGED`, live, read once a look: both walks over
+    // the table take smaller parts, bounded in time, [`walk_part`].)
+    let paged = crate::asked_for!("VICTORY_IDLE_WALK_PAGED");
+    let part_began = std::time::Instant::now();
     // Copies replaced by ones with more levels, as any let go.
     {
         let mut replaced = REPLACED.lock().unwrap_or_else(|e| e.into_inner());
@@ -4080,6 +4091,7 @@ pub(crate) fn let_go_idle() {
             crate::host::retire(made);
         }
     }
+    walk_time(WalkPart::Replaced, part_began);
     let memory = crate::host::host().and_then(|h| h.video_memory());
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let keep = crate::live_once!("VICTORY_TEXTURE_KEEP", KEEP, |live| !matches!(crate::live::var(&live, "VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
@@ -4120,7 +4132,10 @@ pub(crate) fn let_go_idle() {
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
+    let part_began = std::time::Instant::now();
     let all = textures();
+    walk_time(WalkPart::Lock, part_began);
+    WALK_LOOKED[2].store(all.len() as u64, Relaxed);
     // First, whatever the card's use: copies of placed textures the title
     // streamed out (their first page unmapped) that nothing holds and nothing
     // asked for in `STREAMED_OUT_IDLE_MS`. The title cannot read them, and by
@@ -4129,24 +4144,26 @@ pub(crate) fn let_go_idle() {
     // while the sweep let go older copies still mapped and 9,224 of those were
     // made and uploaded again). A part of the table at each look.
     if sweep_unmapped_on() {
+        let part_began = std::time::Instant::now();
         const PART: usize = 8192;
         static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let (mut looked, mut next) = (0, 0);
-        for &at in all.range(FROM.load(Relaxed)..).take(PART) {
-            looked += 1;
-            next = at + 1;
+        // One texture: the bytes of its copy let go, if it went.
+        let look = |at: usize| -> Option<u64> {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
-            if !streamed_out_candidate(
-                r.host.placed.load(Relaxed),
-                fills(&r.desc),
-                used,
-                used != 0 && crate::host::long_ago(used, STREAMED_OUT_IDLE_MS, IDLE_FRAMES),
-                crate::texture::host_wrote(at),
-            ) || crate::texture::committed(r.data().cast_const(), 1)
-            {
-                continue;
+            let idle = used != 0 && crate::host::long_ago(used, STREAMED_OUT_IDLE_MS, IDLE_FRAMES);
+            let placed = r.host.placed.load(Relaxed);
+            let fills = fills(&r.desc);
+            // (Paged: the host's writes asked after the rest, as they
+            // decide alike.)
+            let candidate = if paged {
+                streamed_out_candidate(placed, fills, used, idle, false) && !crate::texture::host_wrote(at)
+            } else {
+                streamed_out_candidate(placed, fills, used, idle, crate::texture::host_wrote(at))
+            };
+            if !candidate || crate::texture::committed(r.data().cast_const(), 1) {
+                return None;
             }
             let gone = {
                 let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
@@ -4156,7 +4173,7 @@ pub(crate) fn let_go_idle() {
                         && crate::host::references(&host.texture) == 1
                 });
                 if free {
-                    let Some(copy) = r.take_unmapped_host(&mut made) else { continue };
+                    let copy = r.take_unmapped_host(&mut made)?;
                     crate::texture::unstage(at as This);
                     r.host.wanted.store(u32::MAX, Relaxed);
                     r.host.used.store(0, Relaxed);
@@ -4165,21 +4182,48 @@ pub(crate) fn let_go_idle() {
                     None
                 }
             };
-            if let Some((host, _)) = gone {
-                r.host.gone.store(true, Relaxed);
-                KINDS[2].fetch_add(1, Relaxed);
-                KINDS[3].fetch_add(host.bytes, Relaxed);
-                STREAMED_OUT[0].fetch_add(1, Relaxed);
-                STREAMED_OUT[1].fetch_add(host.bytes, Relaxed);
+            let (host, _) = gone?;
+            r.host.gone.store(true, Relaxed);
+            KINDS[2].fetch_add(1, Relaxed);
+            KINDS[3].fetch_add(host.bytes, Relaxed);
+            STREAMED_OUT[0].fetch_add(1, Relaxed);
+            STREAMED_OUT[1].fetch_add(host.bytes, Relaxed);
+            let bytes = host.bytes;
+            crate::host::retire(host);
+            Some(bytes)
+        };
+        let mut took = |at: usize, gone: Option<u64>| {
+            if let Some(gone) = gone {
                 went += 1;
-                bytes += host.bytes;
+                bytes += gone;
                 if first.is_none() {
                     first = Some(at);
                 }
-                crate::host::retire(host);
             }
-        }
-        FROM.store(if looked == PART { next } else { 0 }, Relaxed);
+        };
+        let looked = if paged {
+            let (looked, next) = walk_part(
+                &all,
+                FROM.load(Relaxed),
+                PAGED_PART,
+                PAGED_EVERY,
+                || part_began.elapsed().as_micros() >= PAGED_US,
+                |at| took(at, look(at)),
+            );
+            FROM.store(next, Relaxed);
+            looked
+        } else {
+            let (mut looked, mut next) = (0, 0);
+            for &at in all.range(FROM.load(Relaxed)..).take(PART) {
+                looked += 1;
+                next = at + 1;
+                took(at, look(at));
+            }
+            FROM.store(if looked == PART { next } else { 0 }, Relaxed);
+            looked
+        };
+        WALK_LOOKED[0].fetch_add(looked as u64, Relaxed);
+        walk_time(WalkPart::StreamedOut, part_began);
     }
     let began = std::time::Instant::now();
     const PART: usize = 8192;
@@ -4225,28 +4269,15 @@ pub(crate) fn let_go_idle() {
     } else {
         PART
     };
-    let mut looked = 0usize;
-    for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
-        if bytes >= most {
-            break;
-        }
-        looked += 1;
-        if !full_scan && most == u64::MAX {
-            FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
-        }
-        if !full_scan && (looked & 255) == 0 && began.elapsed().as_micros() >= MAX_SWEEP_US {
-            if most == u64::MAX {
-                FROM.store(at + 1, Relaxed);
-            }
-            break;
-        }
+    // One texture: the bytes of its copy let go, if it went.
+    let look = |at: usize| -> Option<u64> {
         // SAFETY: a texture leaves the table before it is freed, under the
         // lock held here (`Drop for Resource`).
         let r = unsafe { &*(at as *const Resource) };
         // (Without its lock first: most were used lately or have none.)
         let used = r.host.used.load(Relaxed);
         if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
-            continue;
+            return None;
         }
         if unmapped_only {
             // All of the placed texture's range, not just its first page:
@@ -4260,12 +4291,12 @@ pub(crate) fn let_go_idle() {
                 });
             if !unmapped {
                 // Mapped, hot: the card's rule still decides when it may go.
-                continue;
+                return None;
             }
         }
         let gone = {
             let mut made = if unmapped_only {
-                let Ok(made) = r.host.made.try_lock() else { continue };
+                let Ok(made) = r.host.made.try_lock() else { return None };
                 made
             } else {
                 r.host.made.lock().unwrap_or_else(|e| e.into_inner())
@@ -4277,19 +4308,19 @@ pub(crate) fn let_go_idle() {
             });
             if idle {
                 let pressure_gone = if unmapped_only {
-                    let Backing::Address(address) = r.backing else { continue };
+                    let Backing::Address(address) = r.backing else { return None };
                     if !r.host.placed.load(Relaxed) || crate::texture::host_wrote(at) {
-                        continue;
+                        return None;
                     }
                     let Some(size) = texture_layout(&r.desc)
                         .and_then(|layout| layout_footprint(&r.desc, &layout))
                         .and_then(|footprint| usize::try_from(footprint.size).ok())
                     else {
-                        continue;
+                        return None;
                     };
-                    let Some(reading) = crate::watch::title_memory_reading_now() else { continue };
+                    let Some(reading) = crate::watch::title_memory_reading_now() else { return None };
                     if !crate::texture::wholly_unmapped(address as usize, size, &reading) {
-                        continue;
+                        return None;
                     }
                     // Detach before the remap guard goes away. The guard is
                     // released before taking the staging lock.
@@ -4312,28 +4343,76 @@ pub(crate) fn let_go_idle() {
                 None
             }
         };
-        if let Some((host, _)) = gone {
-            r.host.gone.store(true, Relaxed);
-            KINDS[2].fetch_add(1, Relaxed);
-            KINDS[3].fetch_add(host.bytes, Relaxed);
-            went += 1;
-            bytes += host.bytes;
-            if first.is_none() {
-                first = Some(at);
+        let (host, _) = gone?;
+        r.host.gone.store(true, Relaxed);
+        KINDS[2].fetch_add(1, Relaxed);
+        KINDS[3].fetch_add(host.bytes, Relaxed);
+        if unmapped_only {
+            HOST_PRESSURE[0].fetch_add(1, Relaxed);
+            HOST_PRESSURE[1].fetch_add(host.bytes, Relaxed);
+            crate::host::churn::let_go(crate::host::churn::Kind::TextureCopies, 1, host.bytes);
+            r.host.pressed.store(crate::host::churn::stamp(), Relaxed);
+        }
+        let bytes = host.bytes;
+        crate::host::retire(host);
+        Some(bytes)
+    };
+    let mut looked = 0usize;
+    if paged && most == u64::MAX && !full_scan {
+        // (`VICTORY_IDLE_WALK_PAGED`: a smaller part, bounded in time, and
+        // resumed where it stopped.)
+        let (walked, next) = walk_part(
+            &all,
+            from,
+            PAGED_PART,
+            PAGED_EVERY,
+            || began.elapsed().as_micros() >= PAGED_US,
+            |at| {
+                if let Some(gone) = look(at) {
+                    went += 1;
+                    bytes += gone;
+                    if first.is_none() {
+                        first = Some(at);
+                    }
+                }
+            },
+        );
+        FROM.store(next, Relaxed);
+        looked = walked;
+    } else {
+        for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
+            if bytes >= most {
+                break;
             }
-            if unmapped_only {
-                HOST_PRESSURE[0].fetch_add(1, Relaxed);
-                HOST_PRESSURE[1].fetch_add(host.bytes, Relaxed);
+            looked += 1;
+            if !full_scan && most == u64::MAX {
+                FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
             }
-            crate::host::retire(host);
+            if !full_scan && (looked & 255) == 0 && began.elapsed().as_micros() >= MAX_SWEEP_US {
+                if most == u64::MAX {
+                    FROM.store(at + 1, Relaxed);
+                }
+                break;
+            }
+            if let Some(gone) = look(at) {
+                went += 1;
+                bytes += gone;
+                if first.is_none() {
+                    first = Some(at);
+                }
+            }
         }
     }
+    WALK_LOOKED[1].fetch_add(looked as u64, Relaxed);
+    walk_time(WalkPart::Walk, began);
     // The table of textures is let go first: `reclaim_dead_render_targets`
     // takes `TARGETS_AT` before `textures()` and queries descriptor heaps
     // outside `textures()`, and `slot_evict` takes `textures()` itself (a lock
     // taken twice by one thread waits for ever).
     drop(all);
+    let part_began = std::time::Instant::now();
     reclaim_dead_render_targets();
+    walk_time(WalkPart::DeadTargets, part_began);
     if most != u64::MAX {
         SWEEP_LIMITED[0].fetch_add(1, Relaxed);
         SWEEP_LIMITED[1].fetch_add(most, Relaxed);
@@ -4346,7 +4425,9 @@ pub(crate) fn let_go_idle() {
     // Memory stack by skornuta (skornuta/victory-memory-stack 57fb136,
     // GPL-3.0): `VICTORY_SLOT_EVICT=1`; without it, nothing.
     let slot_idle_ms = if flush != 0 { flush_idle_ms(flush).1 } else { card_rule.0 };
+    let part_began = std::time::Instant::now();
     let (slot_went, slot_bytes) = slot_evict(memory, slot_idle_ms, IDLE_FRAMES, flush);
+    walk_time(WalkPart::SlotEvict, part_began);
     if flush == FLUSH_HARD {
         let (staged, staged_bytes) = crate::texture::let_go_staging(flush_idle_ms(flush).0);
         crate::host::drop_spare_chunks();
@@ -4380,6 +4461,117 @@ pub(crate) fn let_go_idle() {
             )
         });
     }
+}
+
+/// With `VICTORY_IDLE_WALK_PAGED`: the entries a walk of [`let_go_idle`]
+/// looks at, at most, in one look; the time it may take (µs); and how often
+/// the time is asked (entries; also the fewest a look takes, so every walk
+/// goes on).
+const PAGED_PART: usize = 2048;
+const PAGED_US: u128 = 1_000;
+const PAGED_EVERY: usize = 64;
+
+/// One part of a walk over `all` from `from` (an address; the table is
+/// ordered by it): `each` for at most `most` entries in order, stopping
+/// before the next once `over` says the time is up (asked every `every`
+/// entries, never before `every` of them). The entries looked at, and where
+/// the next part starts: the entry not reached, else just past the last one,
+/// else (the end of the table reached) 0, the start. Entries added or taken
+/// out in between change nothing: the next part starts from an address, and
+/// every entry still in the table is reached within a lap.
+#[cfg(any(windows, test))]
+fn walk_part(
+    all: &std::collections::BTreeSet<usize>,
+    from: usize,
+    most: usize,
+    every: usize,
+    mut over: impl FnMut() -> bool,
+    mut each: impl FnMut(usize),
+) -> (usize, usize) {
+    let every = every.max(1);
+    let mut looked = 0;
+    let mut next = 0;
+    for &at in all.range(from..).take(most) {
+        if looked > 0 && looked % every == 0 && over() {
+            return (looked, at);
+        }
+        each(at);
+        looked += 1;
+        next = at + 1;
+    }
+    (looked, if looked == most { next } else { 0 })
+}
+
+/// The parts of [`let_go_idle`], timed in every build.
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+enum WalkPart {
+    Replaced,
+    Lock,
+    StreamedOut,
+    Walk,
+    DeadTargets,
+    SlotEvict,
+}
+
+#[cfg(windows)]
+const WALK_PARTS: usize = 6;
+
+#[cfg(windows)]
+const WALK_NAMES: [&str; WALK_PARTS] = [
+    "replaced copies",
+    "table lock",
+    "streamed-out pass",
+    "idle walk",
+    "dead render targets",
+    "slot eviction",
+];
+
+/// This second, per part of [`let_go_idle`]: runs, nanoseconds, the longest.
+#[cfg(windows)]
+static WALK_NS: [[std::sync::atomic::AtomicU64; 3]; WALK_PARTS] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; WALK_PARTS];
+
+/// This second: entries the streamed-out pass and the idle walk looked at;
+/// and the table's entries at the last look.
+#[cfg(windows)]
+static WALK_LOOKED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+#[cfg(windows)]
+fn walk_time(part: WalkPart, since: std::time::Instant) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let ns = since.elapsed().as_nanos() as u64;
+    let [runs, total, longest] = &WALK_NS[part as usize];
+    runs.fetch_add(1, Relaxed);
+    total.fetch_add(ns, Relaxed);
+    longest.fetch_max(ns, Relaxed);
+}
+
+/// For the sweep's line, once a second: this second's parts of
+/// [`let_go_idle`] and what its walks looked at.
+#[cfg(windows)]
+pub(crate) fn idle_walk_said() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let parts: Vec<String> = WALK_NS
+        .iter()
+        .zip(WALK_NAMES)
+        .map(|([runs, total, longest], name)| {
+            format!(
+                "{name} {} runs {:.2} ms (longest {:.2} ms)",
+                runs.swap(0, Relaxed),
+                total.swap(0, Relaxed) as f64 / 1e6,
+                longest.swap(0, Relaxed) as f64 / 1e6
+            )
+        })
+        .collect();
+    format!(
+        "idle resources let go, by part (VICTORY_IDLE_WALK_PAGED {}): {}; looked at {} streamed-out and {} in the walk of {} textures",
+        if crate::asked_for!("VICTORY_IDLE_WALK_PAGED") { "on" } else { "off" },
+        parts.join(", "),
+        WALK_LOOKED[0].swap(0, Relaxed),
+        WALK_LOOKED[1].swap(0, Relaxed),
+        WALK_LOOKED[2].load(Relaxed)
+    )
 }
 
 /// Decides `(idle_ms, most, unmapped_only)` for [`let_go_idle`].
@@ -6122,6 +6314,7 @@ fn hand_out_resource(
             used: std::sync::atomic::AtomicU64::new(0),
             creation: std::sync::atomic::AtomicU8::new(0),
             gone: std::sync::atomic::AtomicBool::new(false),
+            pressed: std::sync::atomic::AtomicU64::new(0),
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
@@ -9042,6 +9235,135 @@ float4 lit() : SV_Target { return 1.0; }
         // Never asked for (no copy made yet) or asked for lately.
         assert!(!streamed_out_candidate(true, true, 0, true, false));
         assert!(!streamed_out_candidate(true, true, 7, false, false));
+    }
+
+    #[test]
+    fn host_writes_asked_last_decide_alike() {
+        // The paged pass asks about the host's writes after the rest.
+        for bits in 0u32..32 {
+            let [placed, fills, used, idle, wrote] = std::array::from_fn(|i| bits & (1 << i) != 0);
+            let used = if used { 7 } else { 0 };
+            assert_eq!(
+                streamed_out_candidate(placed, fills, used, idle, false) && !wrote,
+                streamed_out_candidate(placed, fills, used, idle, wrote),
+                "{bits:05b}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_walk_in_parts_reaches_each_entry_once_a_lap_and_resumes_where_it_stopped() {
+        let all: std::collections::BTreeSet<usize> = (1..=1000).map(|i| i * 16).collect();
+        for (most, every, stop_after) in [(2048, 64, usize::MAX), (2048, 64, 0), (300, 64, 3), (8192, 1, 0), (1000, 64, usize::MAX)] {
+            let mut seen = std::collections::BTreeMap::<usize, u32>::new();
+            let mut from = 0;
+            let mut laps = 0;
+            for _ in 0..10_000 {
+                let mut asked = 0;
+                let (looked, next) = walk_part(
+                    &all,
+                    from,
+                    most,
+                    every,
+                    || {
+                        asked += 1;
+                        asked > stop_after
+                    },
+                    |at| *seen.entry(at).or_default() += 1,
+                );
+                // Every look goes on: at least `every` entries, or to the end.
+                assert!(looked >= every.min(all.range(from..).count()), "{looked}");
+                if next == 0 {
+                    laps += 1;
+                    // One lap: each entry once, none skipped.
+                    assert_eq!(seen.len(), all.len());
+                    assert!(seen.values().all(|&n| n == 1), "{most} {every} {stop_after}");
+                    seen.clear();
+                    if laps == 3 {
+                        break;
+                    }
+                }
+                from = next;
+            }
+            assert_eq!(laps, 3, "{most} {every} {stop_after}");
+        }
+        // An empty table: nothing, from the start.
+        assert_eq!(walk_part(&Default::default(), 40, 64, 8, || true, |_| unreachable!()), (0, 0));
+    }
+
+    #[test]
+    fn paged_walks_let_go_every_idle_copy_and_none_in_use() {
+        // A table that changes between looks: copies made, dropped, used again
+        // and gone idle. The pass's own rule decides ([`streamed_out_candidate`]);
+        // what the walk changes is only which entries a look reaches.
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum State {
+            InUse,
+            Idle,
+            Gone,
+        }
+        let mut table: std::collections::BTreeMap<usize, State> = (1..=5000usize).map(|i| (i * 16, if i % 3 == 0 { State::Idle } else { State::InUse })).collect();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rand = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut from = 0;
+        let mut next_at = 5001 * 16;
+        for look in 0..400 {
+            let changing = look < 200;
+            if changing {
+                for _ in 0..40 {
+                    let at = (rand() as usize % 5000 + 1) * 16;
+                    match rand() % 4 {
+                        0 => {
+                            table.remove(&at);
+                        }
+                        1 => {
+                            table.insert(at, State::InUse);
+                        }
+                        2 => {
+                            if let Some(c) = table.get_mut(&at).filter(|c| **c == State::InUse) {
+                                *c = State::Idle;
+                            }
+                        }
+                        _ => {
+                            table.insert(next_at, if rand() % 2 == 0 { State::Idle } else { State::InUse });
+                            next_at += 16;
+                        }
+                    }
+                }
+            }
+            let all: std::collections::BTreeSet<usize> = table.keys().copied().collect();
+            let mut asked = 0;
+            let stop_after = (rand() % 40) as usize;
+            let (_, next) = walk_part(
+                &all,
+                from,
+                PAGED_PART,
+                PAGED_EVERY,
+                || {
+                    asked += 1;
+                    asked > stop_after
+                },
+                |at| {
+                    let copy = table[&at];
+                    let idle = copy == State::Idle;
+                    let used = if copy == State::Gone { 0 } else { 7 };
+                    if streamed_out_candidate(true, true, used, idle, false) {
+                        assert_eq!(copy, State::Idle, "{at:#x}: a copy in use let go");
+                        table.insert(at, State::Gone);
+                    }
+                },
+            );
+            from = next;
+        }
+        // Long after the changes stopped: every idle copy went.
+        let left: Vec<_> = table.iter().filter(|(_, c)| **c == State::Idle).collect();
+        assert!(left.is_empty(), "{} idle copies kept: {:?}", left.len(), &left[..left.len().min(5)]);
+        assert!(table.values().any(|c| *c == State::InUse));
     }
 
     #[test]

@@ -190,9 +190,11 @@ pub(super) fn line(closed_empty: u64) {
     let pressured = PRESSURED.swap(0, Ordering::Relaxed);
     tracing::info!(
         "once-a-second work on the submitting thread this second: {}; {pressured} sweeps under the PC's memory pressure; \
-         host lists closed empty after a failed close (VICTORY_CLOSE_RECOVER): {closed_empty} in the run; {}",
+         host lists closed empty after a failed close (VICTORY_CLOSE_RECOVER): {closed_empty} in the run; {}; {}; {}",
         describe(&times),
-        super::sweep_free::said()
+        super::sweep_free::said(),
+        crate::resource::idle_walk_said(),
+        super::churn::said()
     );
 }
 
