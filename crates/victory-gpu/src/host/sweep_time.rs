@@ -32,9 +32,35 @@ pub(super) enum Stage {
     EverySubmission,
     /// The frame-rate line's own work, the previous second.
     Summary,
+    /// Of the sweep: the send memory's window rolled (`send::tick`).
+    SendTick,
+    /// Of it: the bounded slots' ring let go when idle (`bulk::trim`).
+    BulkTrim,
+    /// Of it, under pressure: idle host lists destroyed (`list::trim_idle`).
+    ListTrim,
+    /// Of it, under pressure: spare copy sources trimmed (`trim_spare_uploads`).
+    SpareUploads,
+    /// Of it, under pressure: spare scratch chunks and UAV spares trimmed (`trim_spare_chunks`).
+    SpareChunks,
+    /// Of it, under pressure: idle read-back buffers trimmed (`texback::sweep_read_backs`).
+    ReadBacks,
+    /// Of it, under pressure: send memory's spares trimmed (`send::trim`).
+    SendTrim,
+    /// Of it, under pressure: spare detile targets let go (`texture::trim_spare_linear`).
+    SpareLinear,
+    /// Of it: the snapshot pool swept (`shadow::trim_snapshot_pool`).
+    SnapshotPool,
+    /// Of it: the spare step and range lists swept (`deflist_sweep`).
+    Deflist,
+    /// Of it: the UAV spares swept (`uav_pool::sweep_uav_spare`).
+    UavSpare,
+    /// Of it: the pipeline library's pages let go once (`pipeline::trim_library`).
+    Library,
+    /// Of it: what none of the parts above names (the sweep less their sum).
+    Rest,
 }
 
-const STAGES: usize = 9;
+const STAGES: usize = 22;
 
 const NAMES: [&str; STAGES] = [
     "the sweep",
@@ -46,18 +72,30 @@ const NAMES: [&str; STAGES] = [
     "allocator purge",
     "the sweep's part at every submission",
     "the frame-rate line's own work",
+    "send window",
+    "bounded ring trim",
+    "idle host lists destroyed",
+    "spare copy sources trimmed",
+    "spare chunks and UAV spares trimmed",
+    "read-backs trimmed",
+    "send spares trimmed",
+    "spare detile targets let go",
+    "snapshot pool",
+    "spare step and range lists",
+    "UAV spares swept",
+    "pipeline library trim",
+    "unnamed rest",
 ];
+
+/// Sweeps under the PC's memory pressure, since the last line.
+static PRESSURED: AtomicU64 = AtomicU64::new(0);
 
 /// Per stage: runs, total ns, longest ns.
 static TIMES: [[AtomicU64; 3]; STAGES] = [const { [const { AtomicU64::new(0) }; 3] }; STAGES];
 
 /// One run of `stage`, begun at `since`.
 pub(super) fn add(stage: Stage, since: Instant) {
-    let ns = since.elapsed().as_nanos() as u64;
-    let t = &TIMES[stage as usize];
-    t[0].fetch_add(1, Ordering::Relaxed);
-    t[1].fetch_add(ns, Ordering::Relaxed);
-    t[2].fetch_max(ns, Ordering::Relaxed);
+    add_ns(stage, since.elapsed().as_nanos() as u64);
 }
 
 /// `work`, timed as `stage`.
@@ -66,6 +104,46 @@ pub(super) fn time<R>(stage: Stage, work: impl FnOnce() -> R) -> R {
     let out = work();
     add(stage, since);
     out
+}
+
+/// One once-a-second sweep being timed: its parts' time is summed, so that what none of them
+/// names is counted as [`Stage::Rest`] when it ends.
+pub(super) struct Sweep {
+    began: Instant,
+    parts: u64,
+}
+
+impl Sweep {
+    pub(super) fn begin(pressured: bool) -> Self {
+        if pressured {
+            PRESSURED.fetch_add(1, Ordering::Relaxed);
+        }
+        Self { began: Instant::now(), parts: 0 }
+    }
+
+    /// `work`, timed as `stage`, a part of this sweep.
+    pub(super) fn part<R>(&mut self, stage: Stage, work: impl FnOnce() -> R) -> R {
+        let since = Instant::now();
+        let out = work();
+        let ns = since.elapsed().as_nanos() as u64;
+        add_ns(stage, ns);
+        self.parts += ns;
+        out
+    }
+
+    /// The sweep ends: it whole, and its unnamed rest.
+    pub(super) fn end(self) {
+        let ns = self.began.elapsed().as_nanos() as u64;
+        add_ns(Stage::Sweep, ns);
+        add_ns(Stage::Rest, ns.saturating_sub(self.parts));
+    }
+}
+
+fn add_ns(stage: Stage, ns: u64) {
+    let t = &TIMES[stage as usize];
+    t[0].fetch_add(1, Ordering::Relaxed);
+    t[1].fetch_add(ns, Ordering::Relaxed);
+    t[2].fetch_max(ns, Ordering::Relaxed);
 }
 
 /// Times the frame-rate line's own work until dropped.
@@ -109,9 +187,10 @@ fn describe(times: &[(u64, f64, f64); STAGES]) -> String {
 /// failed close in the run (`VICTORY_CLOSE_RECOVER`).
 pub(super) fn line(closed_empty: u64) {
     let times = take();
+    let pressured = PRESSURED.swap(0, Ordering::Relaxed);
     tracing::info!(
-        "once-a-second work on the submitting thread this second: {}; host lists closed empty after a failed close \
-         (VICTORY_CLOSE_RECOVER): {closed_empty} in the run",
+        "once-a-second work on the submitting thread this second: {}; {pressured} sweeps under the PC's memory pressure; \
+         host lists closed empty after a failed close (VICTORY_CLOSE_RECOVER): {closed_empty} in the run",
         describe(&times)
     );
 }
@@ -134,5 +213,19 @@ mod tests {
         let text = describe(&times);
         assert!(text.contains("allocator purge"), "{text}");
         assert!(text.contains("longest"), "{text}");
+    }
+
+    #[test]
+    fn what_no_part_names_is_the_rest() {
+        let mut sweep = Sweep::begin(false);
+        sweep.part(Stage::Library, || std::thread::sleep(std::time::Duration::from_millis(2)));
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        let (began, parts) = (sweep.began, sweep.parts);
+        sweep.end();
+        let whole = began.elapsed().as_nanos() as f64 / 1e6;
+        assert!(parts >= 2_000_000, "{parts}");
+        // (The rest is the whole less the parts; other tests may add to the totals.)
+        let (runs, _, longest) = take()[Stage::Rest as usize];
+        assert!(runs >= 1 && longest >= 3.0 && longest <= whole, "{runs} {longest} {whole}");
     }
 }

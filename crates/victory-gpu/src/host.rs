@@ -951,41 +951,42 @@ fn sweep() {
         return;
     }
     every_done(&mut every);
-    let whole = std::time::Instant::now();
+    // (Each part timed, and what none names: [`sweep_time`].)
+    let mut timed = sweep_time::Sweep::begin(crate::residency::pressured());
     #[cfg(feature = "diagnostics")]
     crate::book::check();
-    sweep_time::time(Stage::Residency, crate::residency::refresh);
+    timed.part(Stage::Residency, crate::residency::refresh);
     // (Every sweep: the send memory in use lately, which its trim keeps.)
-    send::tick();
-    bulk::trim();
+    timed.part(Stage::SendTick, send::tick);
+    timed.part(Stage::BulkTrim, bulk::trim);
     // (Every sweep: this thread's mimalloc heap collected with `VICTORY_MI_PURGE_MS`.)
-    sweep_time::time(Stage::Purge, crate::mipurge::tick);
+    timed.part(Stage::Purge, crate::mipurge::tick);
     let pressured = crate::residency::pressured();
     if pressured {
         if idle_reclaim() {
-            crate::list::trim_idle(now);
+            timed.part(Stage::ListTrim, || crate::list::trim_idle(now));
         }
-        trim_spare_uploads();
-        trim_spare_chunks();
-        crate::texback::sweep_read_backs();
-        send::trim();
-        crate::texture::trim_spare_linear();
+        timed.part(Stage::SpareUploads, trim_spare_uploads);
+        timed.part(Stage::SpareChunks, trim_spare_chunks);
+        timed.part(Stage::ReadBacks, crate::texback::sweep_read_backs);
+        timed.part(Stage::SendTrim, send::trim);
+        timed.part(Stage::SpareLinear, crate::texture::trim_spare_linear);
     }
-    crate::shadow::trim_snapshot_pool(pressured);
-    deflist_sweep(pressured && idle_reclaim());
-    uav_pool::sweep_uav_spare();
-    sweep_time::time(Stage::Memory, || {
+    timed.part(Stage::SnapshotPool, || crate::shadow::trim_snapshot_pool(pressured));
+    timed.part(Stage::Deflist, || deflist_sweep(pressured && idle_reclaim()));
+    timed.part(Stage::UavSpare, uav_pool::sweep_uav_spare);
+    timed.part(Stage::Memory, || {
         let video = host().and_then(|h| h.video_memory());
         crate::pool::room(video);
         memory_now(video);
     });
-    crate::pipeline::trim_library();
-    sweep_time::time(Stage::Shadows, crate::shadow::let_go_idle);
-    sweep_time::time(Stage::Textures, crate::texture::let_go_idle);
+    timed.part(Stage::Library, crate::pipeline::trim_library);
+    timed.part(Stage::Shadows, crate::shadow::let_go_idle);
+    timed.part(Stage::Textures, crate::texture::let_go_idle);
     if !reclaimed_request {
-        sweep_time::time(Stage::Resources, crate::resource::let_go_idle);
+        timed.part(Stage::Resources, crate::resource::let_go_idle);
     }
-    sweep_time::add(Stage::Sweep, whole);
+    timed.end();
 }
 
 /// Once a second at info: the process's committed memory and the card's
