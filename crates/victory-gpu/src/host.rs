@@ -953,7 +953,7 @@ fn sweep() {
     every_done(&mut every);
     // (Each part timed, and what none names: [`sweep_time`].)
     let mut timed = sweep_time::Sweep::begin(crate::residency::pressured());
-    // (With `VICTORY_SWEEP_FREE_ASIDE=1`, read once a sweep: what it lets go is dropped on a
+    // (With `VICTORY_SWEEP_FREE_ASIDE`, on by default, read once a sweep: what it lets go is dropped on a
     // thread of its own, [`sweep_free`].)
     let _aside = sweep_free::During::begin();
     #[cfg(feature = "diagnostics")]
@@ -1698,8 +1698,8 @@ const INTEGRATION_CANDIDATES: &[(&str, &str)] = &[
     ("VICTORY_SPLIT_CHECK", "0"),
     // integ14 (live): a host list that did not close is closed empty instead of ending the run
     ("VICTORY_CLOSE_RECOVER", "1"),
-    // integ15 (live, read once a sweep): what the sweep lets go is dropped on a thread of its own
-    ("VICTORY_SWEEP_FREE_ASIDE", "0"),
+    // landing9 (live, read once a sweep): what the sweep lets go is dropped on a thread of its own
+    ("VICTORY_SWEEP_FREE_ASIDE", "1"),
 ];
 
 /// [`INTEGRATION_CANDIDATES`] as `NAME=value` (`NAME=[default]` when unset), from `value` (an
@@ -2110,7 +2110,7 @@ mod tests {
         assert!(line.contains("VICTORY_TITLE_SPANS=[1]"), "{line}");
         assert!(line.contains("VICTORY_SPLIT_CHECK=[0]"), "{line}");
         assert!(line.contains("VICTORY_CLOSE_RECOVER=[1]"), "{line}");
-        assert!(line.contains("VICTORY_SWEEP_FREE_ASIDE=[0]"), "{line}");
+        assert!(line.contains("VICTORY_SWEEP_FREE_ASIDE=[1]"), "{line}");
         assert_eq!(line.split(' ').count(), super::INTEGRATION_CANDIDATES.len());
     }
 

@@ -1,4 +1,5 @@
-//! `VICTORY_SWEEP_FREE_ASIDE=1` (live, off by default, read once a sweep): what the
+//! `VICTORY_SWEEP_FREE_ASIDE` (on by default since landing9, `=0` rolls back; live, read once a
+//! sweep, in `live::PROVEN`): what the
 //! once-a-second sweep lets go (spare D3D12 buffers, idle host lists and their allocators,
 //! pooled CPU buffers) is dropped on a thread of its own instead of on the submitting thread.
 //!
@@ -20,9 +21,14 @@ use std::sync::OnceLock;
 use std::sync::mpsc::Sender;
 use std::time::Instant;
 
-/// `VICTORY_SWEEP_FREE_ASIDE=1`, live; read once a sweep ([`During::begin`]).
+/// `VICTORY_SWEEP_FREE_ASIDE`, on unless `0`; live, read once a sweep ([`During::begin`]).
+///
+/// On by default since landing9: s38 (run `20261203-032139-s38-sweepfree`, live ABBA, 6 rounds,
+/// 7 flips each way with no crash, hang, GPU loss or bad picture) took the sweep on the submitting
+/// thread from a median of 25.7 ms (max 52.7) to 9.2 ms (max 36.7), the p95 frame lower in 6 of 6
+/// rounds (-7.3 ms on average), the median frame flat.
 fn on() -> bool {
-    crate::asked_for!("VICTORY_SWEEP_FREE_ASIDE")
+    crate::toggled!("VICTORY_SWEEP_FREE_ASIDE")
 }
 
 thread_local! {
