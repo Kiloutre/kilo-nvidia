@@ -1657,8 +1657,8 @@ const INTEGRATION_CANDIDATES: &[(&str, &str)] = &[
     ("VICTORY_LIST_LAZY", "1"),
     // landing5 (live): a refresh within one its list noted already is left out of the list
     ("VICTORY_COVERED_REFRESH", "1"),
-    // preludebeside (live): a submission's preludes recorded by the kept threads beside its preparing
-    ("VICTORY_PRELUDE_BESIDE", "0"),
+    // landing6 (live): a submission's preludes recorded by the kept threads beside its preparing
+    ("VICTORY_PRELUDE_BESIDE", "1"),
 ];
 
 /// [`INTEGRATION_CANDIDATES`] as `NAME=value` (`NAME=[default]` when unset), from `value` (an
@@ -2065,7 +2065,7 @@ mod tests {
         assert!(line.contains("VICTORY_SPARSE_LET_GO=[1]"), "{line}");
         assert!(line.contains("VICTORY_SUBMIT_SPLIT=[1]"), "{line}");
         assert!(line.contains("VICTORY_BDD_MEMO=[1048576]"), "{line}");
-        assert!(line.contains("VICTORY_PRELUDE_BESIDE=[0]"), "{line}");
+        assert!(line.contains("VICTORY_PRELUDE_BESIDE=[1]"), "{line}");
         assert_eq!(line.split(' ').count(), super::INTEGRATION_CANDIDATES.len());
     }
 
@@ -11294,8 +11294,8 @@ impl Host {
         next("submit: the lists' steps");
         batch.forwards = place::forwards(&air, runs);
         let mut pending_preludes: Vec<(usize, PreludeJob)> = Vec::new();
-        // (`VICTORY_PRELUDE_BESIDE=1`: recorded by the kept threads beside all
-        // that follows, up to the sending.)
+        // (Unless `VICTORY_PRELUDE_BESIDE=0`: recorded by the kept threads
+        // beside all that follows, up to the sending.)
         let mut preludes = prelude_beside::begin(runs);
         for (run_idx, list) in runs.iter().enumerate() {
             let prelude_uploads = list.has_prelude_uploads.load(Ordering::Relaxed);

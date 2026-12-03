@@ -1,5 +1,5 @@
 //! A submission's preludes recorded beside the rest of its preparing
-//! (`VICTORY_PRELUDE_BESIDE=1`, off by default; live, read once a submission).
+//! (`VICTORY_PRELUDE_BESIDE`, on unless `=0` since landing6; live, read once a submission).
 //!
 //! What a prelude records is settled when its list is planned, in order
 //! ([`HostList::prepare_prelude`]: the states are moved and the barriers made
@@ -44,7 +44,7 @@ fn on() -> bool {
         return on;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    crate::live_once!("VICTORY_PRELUDE_BESIDE", ON, |live| crate::live::var_os(&live, "VICTORY_PRELUDE_BESIDE").is_some_and(|v| v == "1"))
+    crate::live_once!("VICTORY_PRELUDE_BESIDE", ON, |live| crate::live::var_os(&live, "VICTORY_PRELUDE_BESIDE").is_none_or(|v| v != "0"))
 }
 
 /// Since the last line: submissions with preludes recorded so; their preludes;
