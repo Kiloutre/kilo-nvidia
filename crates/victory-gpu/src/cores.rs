@@ -165,6 +165,7 @@ static PROCESS_SETS: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
 pub(crate) fn place_process() {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask, SetProcessDefaultCpuSets};
     static ONCE: std::sync::Once = std::sync::Once::new();
+    measure_complexes();
     ONCE.call_once(|| {
         let Some((big, rest)) = halves() else {
             tracing::info!("no larger cache on a part of 16 logical processors or more: the process is not placed");
@@ -220,6 +221,153 @@ pub(crate) fn place_process() {
         });
         if let Err(error) = watch {
             tracing::warn!(%error, "the runtime's background compiles stay on the frames' cores");
+        }
+    });
+}
+
+/// The physical cores under each of `caches` (mask, bytes), as `sets` (id, class, logical
+/// processor, core index) name them: per cache, its mask and one set per core (the core's
+/// lowest logical processor), in order of logical processor.
+fn complexes(sets: &[(u32, u8, u8, u8)], caches: &[(usize, u32)]) -> Vec<(usize, Vec<(u32, u8)>)> {
+    caches
+        .iter()
+        .map(|&(mask, _)| {
+            let mut under: Vec<(u32, u8, u8, u8)> =
+                sets.iter().copied().filter(|s| u32::from(s.2) < usize::BITS && mask >> s.2 & 1 != 0).collect();
+            under.sort_by_key(|s| s.2);
+            let mut cores: Vec<(u32, u8)> = Vec::new();
+            let mut seen: Vec<u8> = Vec::new();
+            for s in under {
+                if !seen.contains(&s.3) {
+                    seen.push(s.3);
+                    cores.push((s.0, s.2));
+                }
+            }
+            (mask, cores)
+        })
+        .filter(|(_, cores)| !cores.is_empty())
+        .collect()
+}
+
+/// A fixed chain of dependent integer steps (each needs the one before), as one core runs it:
+/// its time in ms says the core's clock. `steps` of them after a short warm-up.
+fn spin_ms(steps: u64) -> f64 {
+    let mut v = std::hint::black_box(0x2545_f491_4f6c_dd1du64);
+    let mut run = |n: u64| {
+        for i in 0..n {
+            v = v.rotate_left(23).wrapping_add(i) ^ (v >> 17);
+            v = v.wrapping_mul(0xd6e8_feb8_6659_fd93);
+        }
+        std::hint::black_box(v);
+    };
+    run(steps / 8);
+    let began = std::time::Instant::now();
+    run(steps);
+    began.elapsed().as_secs_f64() * 1000.0
+}
+
+/// Of a complex's cores' times: the fastest, the median and the slowest.
+fn spread(times: &[f64]) -> Option<(f64, f64, f64)> {
+    let mut sorted: Vec<f64> = times.iter().copied().filter(|t| t.is_finite() && *t > 0.0).collect();
+    if sorted.is_empty() {
+        return None;
+    }
+    sorted.sort_by(f64::total_cmp);
+    Some((sorted[0], sorted[sorted.len() / 2], sorted[sorted.len() - 1]))
+}
+
+/// How far apart two complexes' fastest cores are, as a part of the slower one's time.
+fn apart(a: f64, b: f64) -> f64 {
+    if a > 0.0 && b > 0.0 { (a - b).abs() / a.max(b) } else { 0.0 }
+}
+
+/// Once, at startup, on a thread of its own: where there are two or more last-level caches (a
+/// Ryzen's core complexes, the 5900X's two CCDs), each complex's speed, measured core by core
+/// with the same fixed work (best of three looks a core), logged at info under
+/// `victory_gpu::cores`. Nothing is placed by it: the measurement is for deciding whether placing
+/// the submitting thread on the faster complex is worth a test (the review
+/// `analysis/inspect-new-layers-20261203.md`, row P3). `VICTORY_CCD_MEASURE=0`: not measured.
+fn measure_complexes() {
+    use windows_sys::Win32::System::Kernel::PROCESSOR_NUMBER;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcessorNumberEx, GetCurrentThread, SetThreadSelectedCpuSets};
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if std::env::var_os("VICTORY_CCD_MEASURE").is_some_and(|v| v == "0") {
+            return;
+        }
+        let caches = last_level_caches();
+        let found = complexes(&cpu_sets(), &caches);
+        if found.len() < 2 {
+            tracing::info!(complexes = found.len(), "one last-level cache: no complexes' speeds to compare (VICTORY_CCD_MEASURE)");
+            return;
+        }
+        let measuring = std::thread::Builder::new().name("victory-ccd-measure".to_owned()).spawn(move || {
+            // (About 4 ms a look on a 4-5 GHz core.)
+            const STEPS: u64 = 4_000_000;
+            let began = std::time::Instant::now();
+            let mut misplaced = 0u32;
+            let mut per_complex: Vec<(usize, Vec<(u8, f64)>)> = Vec::new();
+            for (mask, cores) in &found {
+                let mut times = Vec::new();
+                for &(id, lp) in cores {
+                    // SAFETY: our own thread and one of the system's own set ids.
+                    if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), &id, 1) } == 0 {
+                        continue;
+                    }
+                    let mut best = f64::INFINITY;
+                    for _ in 0..3 {
+                        // (Moved there at its next turn.)
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        let ms = spin_ms(STEPS);
+                        let mut on = PROCESSOR_NUMBER { Group: 0, Number: 0, Reserved: 0 };
+                        // SAFETY: a plain query into a structure of ours.
+                        unsafe { GetCurrentProcessorNumberEx(&mut on) };
+                        if on.Group != 0 || on.Number != lp {
+                            misplaced += 1;
+                            continue;
+                        }
+                        best = best.min(ms);
+                    }
+                    if best.is_finite() {
+                        times.push((lp, best));
+                    }
+                }
+                per_complex.push((*mask, times));
+            }
+            let mut fastest: Vec<f64> = Vec::new();
+            for (i, (mask, times)) in per_complex.iter().enumerate() {
+                let only: Vec<f64> = times.iter().map(|t| t.1).collect();
+                let Some((best, median, slowest)) = spread(&only) else {
+                    tracing::info!(complex = i, mask = %format!("{mask:#x}"), "a complex's speed could not be measured (VICTORY_CCD_MEASURE)");
+                    continue;
+                };
+                fastest.push(best);
+                let each: Vec<String> = times.iter().map(|(lp, ms)| format!("{lp}:{ms:.2}")).collect();
+                tracing::info!(
+                    complex = i,
+                    mask = %format!("{mask:#x}"),
+                    cores = times.len(),
+                    fastest_ms = format_args!("{best:.2}"),
+                    median_ms = format_args!("{median:.2}"),
+                    slowest_ms = format_args!("{slowest:.2}"),
+                    each = %each.join(" "),
+                    "a complex's speed: ms for the same fixed work on each core, best of three looks; lower is faster (VICTORY_CCD_MEASURE)"
+                );
+            }
+            if let &[a, b, ..] = &fastest[..] {
+                tracing::info!(
+                    complex_0_ms = format_args!("{a:.2}"),
+                    complex_1_ms = format_args!("{b:.2}"),
+                    apart = format_args!("{:.3}", apart(a, b)),
+                    faster = if a <= b { 0 } else { 1 },
+                    misplaced,
+                    took_ms = began.elapsed().as_millis() as u64,
+                    "the complexes' fastest cores compared (VICTORY_CCD_MEASURE; nothing is placed by it)"
+                );
+            }
+        });
+        if let Err(error) = measuring {
+            tracing::warn!(%error, "the complexes' speeds are not measured");
         }
     });
 }
@@ -692,6 +840,34 @@ pub(crate) mod log {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn complexes_take_one_set_per_core_under_each_cache() {
+        // Two complexes of 3 cores, 2 logical processors a core (as a 5900X's halves, smaller):
+        // logical processors 0-5 under the first cache, 6-11 under the second.
+        let sets: Vec<(u32, u8, u8, u8)> = (0u8..12).map(|lp| (256 + u32::from(lp), 0, lp, lp / 2)).collect();
+        let caches = [(0x03f, 32 << 20), (0xfc0, 32 << 20)];
+        let found = complexes(&sets, &caches);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].1, vec![(256, 0), (258, 2), (260, 4)]);
+        assert_eq!(found[1].1, vec![(262, 6), (264, 8), (266, 10)]);
+        // A cache with no set under it is left out.
+        assert_eq!(complexes(&sets, &[(0x03f, 1), (1 << 40, 1)]).len(), 1);
+    }
+
+    #[test]
+    fn spread_and_apart() {
+        assert_eq!(spread(&[3.0, 1.0, 2.0, f64::INFINITY]), Some((1.0, 2.0, 3.0)));
+        assert_eq!(spread(&[]), None);
+        assert!((apart(130.0, 185.0) - 55.0 / 185.0).abs() < 1e-9);
+        assert_eq!(apart(0.0, 1.0), 0.0);
+    }
+
+    #[test]
+    fn the_fixed_work_takes_time() {
+        let ms = spin_ms(1_000_000);
+        assert!(ms > 0.0 && ms < 1000.0, "{ms}");
+    }
 
     #[test]
     fn the_fast_cores_are_those_of_the_best_class_if_there_is_a_worse_one() {
