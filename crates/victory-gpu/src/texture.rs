@@ -143,7 +143,7 @@ pub(crate) fn trim_spare_linear() {
     let spare = std::mem::take(&mut all.0);
     all.1 = 0;
     drop(all);
-    drop(spare); // The D3D12 objects go outside the lock.
+    crate::host::sweep_free::let_go(spare); // The D3D12 objects go outside the lock.
 }
 
 /// A device-local buffer of `total` bytes shaders may write, in the common

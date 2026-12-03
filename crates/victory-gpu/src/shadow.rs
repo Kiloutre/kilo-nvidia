@@ -4068,7 +4068,7 @@ pub(crate) fn trim_snapshot_pool(pressured: bool) {
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let gone = pool.sweep(crate::host::coarse_ms(), pressured, critical);
     drop(pool);
-    drop(gone);
+    crate::host::sweep_free::let_go_all(gone);
 }
 
 #[cfg(test)]

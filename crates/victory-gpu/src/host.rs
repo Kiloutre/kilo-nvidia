@@ -953,6 +953,9 @@ fn sweep() {
     every_done(&mut every);
     // (Each part timed, and what none names: [`sweep_time`].)
     let mut timed = sweep_time::Sweep::begin(crate::residency::pressured());
+    // (With `VICTORY_SWEEP_FREE_ASIDE=1`, read once a sweep: what it lets go is dropped on a
+    // thread of its own, [`sweep_free`].)
+    let _aside = sweep_free::During::begin();
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     timed.part(Stage::Residency, crate::residency::refresh);
@@ -1695,6 +1698,8 @@ const INTEGRATION_CANDIDATES: &[(&str, &str)] = &[
     ("VICTORY_SPLIT_CHECK", "0"),
     // integ14 (live): a host list that did not close is closed empty instead of ending the run
     ("VICTORY_CLOSE_RECOVER", "1"),
+    // integ15 (live, read once a sweep): what the sweep lets go is dropped on a thread of its own
+    ("VICTORY_SWEEP_FREE_ASIDE", "0"),
 ];
 
 /// [`INTEGRATION_CANDIDATES`] as `NAME=value` (`NAME=[default]` when unset), from `value` (an
@@ -2105,6 +2110,7 @@ mod tests {
         assert!(line.contains("VICTORY_TITLE_SPANS=[1]"), "{line}");
         assert!(line.contains("VICTORY_SPLIT_CHECK=[0]"), "{line}");
         assert!(line.contains("VICTORY_CLOSE_RECOVER=[1]"), "{line}");
+        assert!(line.contains("VICTORY_SWEEP_FREE_ASIDE=[0]"), "{line}");
         assert_eq!(line.split(' ').count(), super::INTEGRATION_CANDIDATES.len());
     }
 
@@ -3984,7 +3990,7 @@ fn trim_spare_uploads() {
     let most = spare_trim_to(keeps_under_pressure(), crate::residency::critical_commit());
     for spare in &UPLOAD_SPARE {
         let freed = spare.lock().unwrap_or_else(|e| e.into_inner()).trim_to(most);
-        drop(freed); // Release D3D12 objects outside the lock.
+        sweep_free::let_go_all(freed); // Release D3D12 objects outside the lock.
     }
 }
 
@@ -4056,7 +4062,7 @@ pub fn trim_spare_chunks() -> u64 {
     ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
     ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
-    drop(freed);
+    sweep_free::let_go_all(freed);
     bytes
 }
 
@@ -5390,8 +5396,8 @@ fn deflist_sweep(pressed: bool) {
     let steps = STEP_SPARES.0.lock().unwrap_or_else(|e| e.into_inner()).tick(&policies.steps, now, pressed);
     let ranges = RANGE_SPARES.lock().unwrap_or_else(|e| e.into_inner()).tick(&policies.ranges, now, pressed);
     // Freed outside the pools' locks.
-    drop(steps);
-    drop(ranges);
+    sweep_free::let_go_all(steps);
+    sweep_free::let_go_all(ranges);
 }
 
 /// For the memory line: bytes of steps and ranges host lists held at their
@@ -8395,6 +8401,7 @@ fn recycled(
 mod send;
 mod splitcheck;
 mod sweep_time;
+pub(crate) mod sweep_free;
 pub(crate) use send::{goes_as_words, own as own_sends, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
