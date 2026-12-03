@@ -112,6 +112,7 @@ fn send_joining(
         beside_compare: level >= 2 && flown,
         started,
         take_here: level >= 3,
+        seen: None,
     };
     // (A compare is of a submission sent ahead, as `Host::card_before` hands it over.)
     host.card_record(take, None, flown, join).expect("a plan")

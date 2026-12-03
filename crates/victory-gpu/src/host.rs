@@ -1661,6 +1661,8 @@ const INTEGRATION_CANDIDATES: &[(&str, &str)] = &[
     ("VICTORY_PRELUDE_BESIDE", "1"),
     // landing7 (live): a title write has only the refreshes that meet what it wrote made again
     ("VICTORY_TITLE_SPANS", "1"),
+    // integ14 (live): a diagnostic of the split's sends against what their take saw (counts only)
+    ("VICTORY_SPLIT_CHECK", "0"),
 ];
 
 /// [`INTEGRATION_CANDIDATES`] as `NAME=value` (`NAME=[default]` when unset), from `value` (an
@@ -2069,6 +2071,7 @@ mod tests {
         assert!(line.contains("VICTORY_BDD_MEMO=[1048576]"), "{line}");
         assert!(line.contains("VICTORY_PRELUDE_BESIDE=[1]"), "{line}");
         assert!(line.contains("VICTORY_TITLE_SPANS=[1]"), "{line}");
+        assert!(line.contains("VICTORY_SPLIT_CHECK=[0]"), "{line}");
         assert_eq!(line.split(' ').count(), super::INTEGRATION_CANDIDATES.len());
     }
 
@@ -6042,6 +6045,20 @@ fn split_send() -> bool {
         && host_made().is_some_and(|host| host.relay_copying().is_some())
 }
 
+/// `VICTORY_SPLIT_CHECK=1` ([`splitcheck`]): of a copy sent without memory of the submission's
+/// own, the hash of its `ranges` on its CPU side, if [`Host::card_record`] reads them there
+/// itself (`snapshot_card_ranges`: not streamed, no shared staging side); `None` otherwise.
+fn split_read_hash(shadow: &crate::shadow::Shadow, ranges: &[(usize, usize)], streamed: bool) -> Option<u64> {
+    let (staging, _, _) = shadow.card_sides()?;
+    if streamed || ranges.is_empty() || staging.is_some() {
+        return None;
+    }
+    // SAFETY: as the sender's own read of these ranges (`snapshot_card_ranges`): the ranges were
+    // taken from this copy and lie in it. (A refresh of the line's thread may write them while
+    // they are read: that is what is checked, and the hash then differs.)
+    Some(splitcheck::hash_ranges(ranges, |at, into| unsafe { shadow.card_read(at, into.as_mut_ptr(), into.len()) }))
+}
+
 /// Declared ranges passed from [`Host::card_take`] to [`Host::card_record`].
 /// When recording synchronously on the same thread ([`Host::card_before`]) and
 /// no picked writes need merging, borrows directly from the caller's slice so
@@ -6118,6 +6135,9 @@ struct CardTake<'a> {
     /// Deferred, but taken here, in the hand-over (`VICTORY_CARD_COPY_ASYNC=3`): only the
     /// recording goes beside.
     take_here: bool,
+    /// Published, with `VICTORY_SPLIT_CHECK=1`: what the take saw, for the sender's recording
+    /// ([`splitcheck`]).
+    seen: Option<splitcheck::Seen>,
 }
 
 /// Returns sorted, coalesced ranges for `ranges`: borrows `ranges` directly
@@ -8340,6 +8360,7 @@ fn recycled(
     Some((buffer, data))
 }
 mod send;
+mod splitcheck;
 pub(crate) use send::{goes_as_words, own as own_sends, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
@@ -9107,7 +9128,30 @@ impl Host {
         };
         // Recorded later by the thread that sends, behind submissions
         // published earlier: nothing may go to the queue here.
-        self.card_take_prepared(card_declared, looked, order, false, false)
+        let mut take = self.card_take_prepared(card_declared, looked, order, false, false)?;
+        if splitcheck::on() {
+            take.seen = Some(Self::split_seen(&take));
+        }
+        Some(take)
+    }
+
+    /// `VICTORY_SPLIT_CHECK=1`: what a published submission's take saw ([`splitcheck`]): which
+    /// copies had their "before" hashes, and the bytes of those the sender will read itself.
+    fn split_seen(take: &CardTake<'_>) -> splitcheck::Seen {
+        use std::sync::Arc;
+        let mut seen = splitcheck::Seen::default();
+        let key = |shadow: &Arc<crate::shadow::Shadow>| Arc::as_ptr(shadow) as usize;
+        for shadow in take.dirty.iter().map(|d| &d.0).chain(take.declared.iter().map(|d| &d.0)).chain(take.looked.iter(&take.declared).map(|l| &l.0)) {
+            seen.before(key(shadow), shadow.card_has_before());
+        }
+        if take.own.is_none() {
+            for (i, (shadow, ranges)) in take.dirty.iter().enumerate() {
+                if let Some(hash) = split_read_hash(shadow, ranges, take.streamed.as_ref().is_some_and(|s| s.get(i) == Some(&true))) {
+                    seen.bytes(key(shadow), hash);
+                }
+            }
+        }
+        seen
     }
 
     fn card_take_prepared<'a>(
@@ -9194,6 +9238,7 @@ impl Host {
             beside_compare: false,
             started,
             take_here: false,
+            seen: None,
         })
     }
 
@@ -9217,7 +9262,22 @@ impl Host {
             beside_compare,
             started,
             take_here,
+            seen,
         } = take;
+        // (`VICTORY_SPLIT_CHECK=1`: what the take saw against now, before anything is read.)
+        if let Some(seen) = &seen {
+            let find = |key: usize| dirty.iter().enumerate().find(|(_, d)| Arc::as_ptr(&d.0) as usize == key);
+            let all = || dirty.iter().map(|d| &d.0).chain(declared.iter().map(|d| &d.0)).chain(looked.iter(&declared).map(|l| &l.0));
+            let found = splitcheck::compare(
+                seen,
+                |key| all().any(|s| Arc::as_ptr(s) as usize == key && s.card_has_before()),
+                |key| {
+                    let (i, (shadow, ranges)) = find(key)?;
+                    split_read_hash(shadow, ranges, streamed.as_ref().is_some_and(|s| s.get(i) == Some(&true)))
+                },
+            );
+            splitcheck::count(found);
+        }
         let was_streamed = |i: usize| streamed.as_ref().is_some_and(|s| s.get(i) == Some(&true));
         let shared = CARD_SHARED.get()?;
         let mut used: Vec<(bool, Prelude)> = Vec::new();
@@ -17654,6 +17714,7 @@ impl Meter {
         crate::shadow::class_line(frames);
         crate::descriptor::sync_line(frames);
         late_line(frames);
+        splitcheck::line();
         crate::queue::behind_line(frames);
         crate::streamline::line(frames);
         crate::resource::slot_evict_line();
