@@ -1700,8 +1700,8 @@ const INTEGRATION_CANDIDATES: &[(&str, &str)] = &[
     ("VICTORY_CLOSE_RECOVER", "1"),
     // landing9 (live, read once a sweep): what the sweep lets go is dropped on a thread of its own
     ("VICTORY_SWEEP_FREE_ASIDE", "1"),
-    // integ16 (live, read once a look): the idle-texture walks take smaller parts, bounded in time
-    ("VICTORY_IDLE_WALK_PAGED", "0"),
+    // landing10 (live, read once a look): the idle-texture walks take smaller parts, bounded in time
+    ("VICTORY_IDLE_WALK_PAGED", "1"),
 ];
 
 /// [`INTEGRATION_CANDIDATES`] as `NAME=value` (`NAME=[default]` when unset), from `value` (an
@@ -2113,7 +2113,7 @@ mod tests {
         assert!(line.contains("VICTORY_SPLIT_CHECK=[0]"), "{line}");
         assert!(line.contains("VICTORY_CLOSE_RECOVER=[1]"), "{line}");
         assert!(line.contains("VICTORY_SWEEP_FREE_ASIDE=[1]"), "{line}");
-        assert!(line.contains("VICTORY_IDLE_WALK_PAGED=[0]"), "{line}");
+        assert!(line.contains("VICTORY_IDLE_WALK_PAGED=[1]"), "{line}");
         assert_eq!(line.split(' ').count(), super::INTEGRATION_CANDIDATES.len());
     }
 

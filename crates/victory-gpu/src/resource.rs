@@ -4076,9 +4076,10 @@ pub(crate) fn let_go_idle() {
     if !crate::live_once!("VICTORY_TEXTURE_SWEEP", ON, |live| crate::live::var_os(&live, "VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return;
     }
-    // (`VICTORY_IDLE_WALK_PAGED`, live, read once a look: both walks over
+    // (`VICTORY_IDLE_WALK_PAGED`, on since landing10 (s39: the look 8.4 ->
+    // 2.5 ms median), `=0` as before; live, read once a look: both walks over
     // the table take smaller parts, bounded in time, [`walk_part`].)
-    let paged = crate::asked_for!("VICTORY_IDLE_WALK_PAGED");
+    let paged = crate::toggled!("VICTORY_IDLE_WALK_PAGED");
     let part_began = std::time::Instant::now();
     // Copies replaced by ones with more levels, as any let go.
     {
@@ -4566,7 +4567,7 @@ pub(crate) fn idle_walk_said() -> String {
         .collect();
     format!(
         "idle resources let go, by part (VICTORY_IDLE_WALK_PAGED {}): {}; looked at {} streamed-out and {} in the walk of {} textures",
-        if crate::asked_for!("VICTORY_IDLE_WALK_PAGED") { "on" } else { "off" },
+        if crate::toggled!("VICTORY_IDLE_WALK_PAGED") { "on" } else { "off" },
         parts.join(", "),
         WALK_LOOKED[0].swap(0, Relaxed),
         WALK_LOOKED[1].swap(0, Relaxed),
