@@ -1,5 +1,108 @@
 # VIctory on NVIDIA
 
+> [!IMPORTANT]
+> ## Built and tuned on one PC. Read this first.
+>
+> | | |
+> | --- | --- |
+> | **GPU** | **NVIDIA GeForce RTX 5070 Ti, 16 GB VRAM** |
+> | **CPU** | **AMD Ryzen 9 5900X, 12 cores / 24 threads** |
+> | **RAM** | **32 GB** |
+> | **OS** | **Windows 11** |
+>
+> - **32 GB of RAM is the minimum.** The game process alone commits about
+>   **23.5 GiB** and keeps about **19.5 GiB** resident. With less RAM it pages
+>   heavily.
+> - **12 GB of VRAM is probably okay.** We measured about **11.1 GiB** dedicated
+>   plus about **2.1 GiB** shared at Series X settings, 1440p, DLSS quality.
+>   We have **not tested a 12 GB card**, so "probably" is a guess from these numbers.
+> - Other GPUs and CPUs were not targets. Nothing here was tuned or checked on them.
+
+## Measurements
+
+Three separate launches on the PC above, on 2026-12-03. Each one is the
+same fixed kitchen scene (below), **120 s measured after reaching the world**.
+Settings: F1 menu at Series X, 1440p, DLSS quality, frame generation off, ray
+tracing off. All memory figures are for the game process only (game and layer
+share one process), in GiB.
+
+| | Run 1 (play build) | Run 2 | Run 3 |
+| --- | --- | --- | --- |
+| Frame time, median of per-second medians | 43.9 ms | 43.6 ms | 45.5 ms |
+| Frame time, p95 (median of per-second p95) | 57.4 ms | 71.2 ms | 71.0 ms |
+| Frame time, p99 (median of per-second p99) | 64.5 ms | 95.3 ms | 85.8 ms |
+| FPS (the layer's fps line, median) | 22.5 | 21.1 | 20.7 |
+| Seconds with a frame of 100 ms or more (of about 117) | 2 | 45 | 18 |
+| Seconds with a frame of 250 ms or more | 0 | 1 | 0 |
+| Seconds with a frame of 1000 ms or more | 0 | 1 | 0 |
+| Longest frame | 247 ms | 1341 ms | 139 ms |
+| Private commit, median / peak | 23.11 / 23.19 | 23.67 / 23.78 | 23.58 / 23.87 |
+| Working set, median / peak | 19.26 / 19.46 | 19.53 / 19.70 | 19.54 / 19.75 |
+| Private working set, median / peak | 8.44 / 8.51 | 8.69 / 8.80 | 8.68 / 8.87 |
+| GPU dedicated, median | 10.80 | 11.16 | 11.13 |
+| GPU shared, median | 1.95 | 2.08 | 2.08 |
+| Hard faults in 120 s | 557 | 463 | 548 |
+| Draws per frame (median) | 7676 | 7193 | 7996 |
+| Launch to world | 79 s | 83 s | 78 s |
+
+- **Run 1** is the current play build (landing 11). **Runs 2 and 3** are
+  integration builds that hold extra, not yet landed, switches; they are
+  shown to give a sense of the spread between launches.
+- **Private commit** is the memory the process has promised to back with RAM or
+  the page file. It is a guarantee, not RAM in use. **Working set** is what is
+  resident in RAM now, including shared and mapped pages. **Private working
+  set** is the resident part that belongs to this process alone.
+- The camera is fixed, so the scene is the same every time, but numbers still
+  move by about 1.5 ms between launches. Treat small differences as noise.
+  These are descriptive numbers from one PC, not a benchmark suite.
+
+## The test scene: the kitchen
+
+![The kitchen test scene with the layer's performance overlay](docs/kitchen-bench.jpg)
+
+*A frame from run 3. The panel on the left is the layer's own overlay (frame
+times, draws, game commit, working set, VRAM, host RAM).*
+
+The camera is pinned to the same spot for every run, in an indoor kitchen in
+story mode. The camera reads back like this (held for 322 s, no drift):
+
+| | |
+| --- | --- |
+| World position (x, y, z) | **-16.60, -26.47, 7.60** |
+| Forward vector | **0.82, -0.56, -0.15** |
+| Field of view | 47.8 degrees |
+| In-game clock | frozen at 08:03:07 |
+
+These come from the title's own camera frame: the pinned 64-byte frame decoded
+into a world position (the raw position plus the sector offset) and a forward
+vector.
+
+## Automation tools
+
+- **Launch** (`launch.py`): starts the game in the background through this
+  layer, muted, with the window kept behind other windows and no focus taken.
+  Each run gets its own folder with the settings, input file, play log and
+  video. A frozen copy of a save can be used so every run starts from the same
+  place.
+- **Input** (`keys.py`, `nav.py`): the layer reads a key file
+  (`VICTORY_KEYS_FILE`) every 50 ms. Each line is a key and how long to hold it.
+  The keys reach the title as keyboard keys and as the first pad's buttons, with
+  or without focus, so no desktop input is needed. `nav.py` reads the screen
+  from memory, pixel templates and the play log, and presses what is needed to
+  go from the main menu into the world.
+- **Camera control** (`camfreeze.py`): the title writes its camera in two places
+  each frame. The tool replaces those two calls with no-ops in process memory
+  only (never the exe on disk) and writes a saved camera frame (a preset),
+  so the camera stays at one spot whatever the player does. `restore` puts the
+  original bytes back, and the tool verifies them before and after.
+- **Live switches and A/B** (`live.py`, `abrun.py`): `live.py` changes the
+  layer's switches and shaders while the game runs, reading and writing small
+  files in the run folder, and `live.py compare` alternates two settings and
+  reports the frame times of each. `abrun.py` runs two builds in alternating
+  launches (A B B A) from the same save and reports each metric.
+
+---
+
 > **Reporting a problem?** Please attach **both** logs from the run that went
 > wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
 > bar of File Explorer for the default paths below. With `VICTORY_HOME` set,
