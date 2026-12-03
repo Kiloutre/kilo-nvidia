@@ -52,9 +52,28 @@ share one process), in GiB.
   the page file. It is a guarantee, not RAM in use. **Working set** is what is
   resident in RAM now, including shared and mapped pages. **Private working
   set** is the resident part that belongs to this process alone.
-- The camera is fixed, so the scene is the same every time, but numbers still
-  move by about 1.5 ms between launches. Treat small differences as noise.
-  These are descriptive numbers from one PC, not a benchmark suite.
+- **Each column is a single launch.** The median frame time is steady between
+  launches (within about 1.5 ms). The spike figures (p95, p99, seconds with a
+  frame of 100 ms or more, and the longest frame) swing much more, so the
+  differences between columns in those rows are mostly not differences between
+  builds.
+- **The window starts on arrival in the kitchen**, while the scene may still be
+  loading. In run 2 it kept loading for about a minute: p95 was 80–86 ms in the
+  first minute and 60–70 ms after it, and almost all of its slow seconds fall
+  in that first minute. Run 1 eased from 63 to 53 ms. Run 3 stayed near 71 ms
+  throughout. Run 3 was also launched with a memory switch that has since been
+  parked, so part of its gap may come from the build; one launch cannot tell.
+- **"Longest frame" is one event.** Run 2's 1,341 ms is a single freeze 57 s
+  into the window; take it as "a freeze can happen", not a property of that
+  build.
+- **The camera is fixed, but the scene is not identical.** Draws per frame
+  ranged from 7,193 to 7,996 at the same view, because what is loaded and
+  visible differs between launches.
+- Memory did not explain the spread: run 1 had the least free RAM on the PC
+  and the fewest spikes, and hard faults were similar in all three.
+- These are descriptive numbers from one PC, not a benchmark suite. A fairer
+  spike comparison would measure from about 60 s after arrival and repeat
+  each build.
 
 ## The test scene: the kitchen
 
