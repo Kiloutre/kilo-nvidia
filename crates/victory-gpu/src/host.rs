@@ -1477,6 +1477,19 @@ pub fn on_failure(report: fn(&str) -> !) {
     let _ = ON_FAILURE.set(report);
 }
 
+/// A host list that did not close is reset and closed empty ([`HostList::close_empty`]) instead
+/// of ending the run: on by default, `VICTORY_CLOSE_RECOVER=0` ends the run as before. No such
+/// failure was seen in the 27 Bench runs of 2026-12-02/03; this is insurance for the one
+/// submission it would lose.
+fn close_recover() -> bool {
+    crate::toggled!("VICTORY_CLOSE_RECOVER")
+}
+
+/// Host lists closed empty after a failed close ([`HostList::close_empty`]), in the run.
+static CLOSE_RECOVERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Past this many in a run, a failed close ends it again.
+const CLOSE_RECOVER_MOST: u64 = 1000;
+
 /// Ends the run on a host GPU failure: what failed, the removal reason and
 /// the debug layer's first error, if any (`VICTORY_D3D12_DEBUG=1` in a
 /// diagnostics build names the command).
@@ -1663,6 +1676,8 @@ const INTEGRATION_CANDIDATES: &[(&str, &str)] = &[
     ("VICTORY_TITLE_SPANS", "1"),
     // integ14 (live): a diagnostic of the split's sends against what their take saw (counts only)
     ("VICTORY_SPLIT_CHECK", "0"),
+    // integ14 (live): a host list that did not close is closed empty instead of ending the run
+    ("VICTORY_CLOSE_RECOVER", "1"),
 ];
 
 /// [`INTEGRATION_CANDIDATES`] as `NAME=value` (`NAME=[default]` when unset), from `value` (an
@@ -2072,6 +2087,7 @@ mod tests {
         assert!(line.contains("VICTORY_PRELUDE_BESIDE=[1]"), "{line}");
         assert!(line.contains("VICTORY_TITLE_SPANS=[1]"), "{line}");
         assert!(line.contains("VICTORY_SPLIT_CHECK=[0]"), "{line}");
+        assert!(line.contains("VICTORY_CLOSE_RECOVER=[1]"), "{line}");
         assert_eq!(line.split(' ').count(), super::INTEGRATION_CANDIDATES.len());
     }
 
@@ -12303,11 +12319,46 @@ impl HostList {
             }
         }
         // SAFETY: our list.
-        if let Err(e) = unsafe { self.list.Close() } {
+        if let Err(e) = unsafe { self.list.Close() }
+            && !self.close_empty(&e, close_recover())
+        {
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
         }
+    }
+
+    /// The list did not close (`e`: a command recorded into it was invalid, 0x80070057): with
+    /// `recover` ([`close_recover`]) it is reset with its own allocator and closed empty, so its
+    /// work is left out of this one submission instead of ending the run. Whether it is closed
+    /// now. Not with `recover` off, after [`CLOSE_RECOVER_MOST`] such lists, or if it does not
+    /// close empty either: the caller then fails as before.
+    fn close_empty(&self, e: &windows::core::Error, recover: bool) -> bool {
+        if !recover {
+            return false;
+        }
+        let n = CLOSE_RECOVERED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n > CLOSE_RECOVER_MOST {
+            return false;
+        }
+        let allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the list was not submitted since its last reset (it is being closed for that),
+        // and this is the allocator it was reset with; nothing of it runs on the card.
+        let empty = unsafe { self.list.Reset(&allocator.0, None).and_then(|()| self.list.Close()) };
+        drop(allocator);
+        if let Err(again) = empty {
+            tracing::error!(error = %again, first = %e, "a host command list that did not close did not close empty either");
+            return false;
+        }
+        if n <= 20 || n.is_power_of_two() {
+            tracing::error!(
+                error = %e,
+                so_far = n,
+                "a host command list did not close: a command recorded into it was invalid; it was reset and closed empty, \
+                 its work left out of this submission, and the run goes on (VICTORY_CLOSE_RECOVER=0 ends the run instead)"
+            );
+        }
+        true
     }
 
     /// `work` finds, on a thread of ours, refreshes that belong at this
@@ -23791,3 +23842,36 @@ void main(uint3 tid : SV_DispatchThreadID) {
     }
 }
 
+
+#[cfg(test)]
+mod close_recover_tests {
+    use super::*;
+
+    /// A list D3D12 refuses to close (here: closed already, which a second `Close` refuses, as
+    /// it refuses a list with an invalid command) is reset and closed empty with the switch on,
+    /// and is then an ordinary closed list; with it off it is left for the caller to fail.
+    #[test]
+    fn a_list_that_did_not_close_is_closed_empty() {
+        let Some(host) = host() else { return };
+        let list = host.new_list().expect("a list");
+        // SAFETY: our own open list, never submitted.
+        unsafe { list.list.Close() }.expect("the first close");
+        // SAFETY: as above; closed already, so refused.
+        let e = unsafe { list.list.Close() }.expect_err("a second close is refused");
+        let before = CLOSE_RECOVERED.load(Ordering::Relaxed);
+        assert!(!list.close_empty(&e, false), "off: not recovered");
+        assert_eq!(CLOSE_RECOVERED.load(Ordering::Relaxed), before, "off: not counted");
+        assert!(list.close_empty(&e, true), "on: closed empty");
+        assert!(CLOSE_RECOVERED.load(Ordering::Relaxed) > before, "counted");
+        println!("a refused close ({e}) was recovered: the list closed empty");
+        // Closed now: refused again, and an ordinary reset opens it for the next recording.
+        // SAFETY: our own list, never submitted; its own allocator.
+        unsafe {
+            assert!(list.list.Close().is_err());
+            let allocator = list.allocator.lock().unwrap_or_else(|e| e.into_inner());
+            allocator.0.Reset().expect("the allocator resets");
+            list.list.Reset(&allocator.0, None).expect("the list resets");
+            list.list.Close().expect("and closes");
+        }
+    }
+}
