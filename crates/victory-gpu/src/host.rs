@@ -1659,8 +1659,8 @@ const INTEGRATION_CANDIDATES: &[(&str, &str)] = &[
     ("VICTORY_COVERED_REFRESH", "1"),
     // landing6 (live): a submission's preludes recorded by the kept threads beside its preparing
     ("VICTORY_PRELUDE_BESIDE", "1"),
-    // titlespans (live): a title write has only the refreshes that meet what it wrote made again
-    ("VICTORY_TITLE_SPANS", "0"),
+    // landing7 (live): a title write has only the refreshes that meet what it wrote made again
+    ("VICTORY_TITLE_SPANS", "1"),
 ];
 
 /// [`INTEGRATION_CANDIDATES`] as `NAME=value` (`NAME=[default]` when unset), from `value` (an
@@ -2068,8 +2068,7 @@ mod tests {
         assert!(line.contains("VICTORY_SUBMIT_SPLIT=[1]"), "{line}");
         assert!(line.contains("VICTORY_BDD_MEMO=[1048576]"), "{line}");
         assert!(line.contains("VICTORY_PRELUDE_BESIDE=[1]"), "{line}");
-        // titlespans: off until decided.
-        assert!(line.contains("VICTORY_TITLE_SPANS=[0]"), "{line}");
+        assert!(line.contains("VICTORY_TITLE_SPANS=[1]"), "{line}");
         assert_eq!(line.split(' ').count(), super::INTEGRATION_CANDIDATES.len());
     }
 
@@ -15314,7 +15313,7 @@ impl Batch {
 
     /// Before a step that writes title memory: pending refreshes are done
     /// first, and textures are checked again after it; copies too, with
-    /// `VICTORY_TITLE_SPANS=1` those it writes ([`Batch::note_written`]).
+    /// `VICTORY_TITLE_SPANS` (unless `=0`) those it writes ([`Batch::note_written`]).
     fn title_written(&mut self) {
         self.flush();
         self.behind.title_write(self.ahead.iter().filter(|_| self.front).map(|(&copy, &(from, to, _))| (copy, from, to)));
@@ -22163,6 +22162,12 @@ mod refresh_tests {
         let batch = Batch::reused();
         crate::live::menu_set("VICTORY_TITLE_SPANS", "");
         assert!(!batch.title_spans);
+        batch.give_back();
+        // Unset, it is on (since landing7), unless the environment says 0.
+        let batch = Batch::reused();
+        if std::env::var_os("VICTORY_TITLE_SPANS").is_none() {
+            assert!(batch.title_spans, "on by default");
+        }
         batch.give_back();
     }
 

@@ -5,7 +5,7 @@
 //! forgotten, and what is refreshed behind it goes over its copies once more, in a flush of its
 //! own: some 25 a frame, 2.8-3.0 ms, while such a write is some 3.5 KB (runs s27, s31).
 //!
-//! With `VICTORY_TITLE_SPANS=1` (off by default; live, read once a submission) a title write has
+//! Unless `VICTORY_TITLE_SPANS=0` (on by default since landing7; live, read once a submission) a title write has
 //! only those refreshes made again that meet what it wrote ([`super::Batch::add`]). What it wrote
 //! is noted where the write is made, joined copies as one, with the blocks of the title's other
 //! views of those pages. All is forgotten as before where that cannot be said (a page of very many
@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 #[cfg(windows)]
 pub(super) fn on() -> bool {
-    crate::asked_for!("VICTORY_TITLE_SPANS")
+    crate::toggled!("VICTORY_TITLE_SPANS")
 }
 
 /// The hull of `[from, to)`'s intersections with `written`, if it meets any.
