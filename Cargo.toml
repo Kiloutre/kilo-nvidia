@@ -75,3 +75,12 @@ debug = "line-tables-only"
 
 [profile.diag]
 inherits = "release"
+
+# Most-optimized build for the dev box (Ryzen 9 5900X): fat LTO and one
+# codegen unit. Slow to compile; built with RUSTFLAGS="-C target-cpu=znver3"
+# into its own target folder. Not the iteration profile; panic is unchanged.
+[profile.max]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+debug = "line-tables-only"
